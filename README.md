@@ -22,7 +22,7 @@ Skyfall replaces continuous cloud video streaming with a **token-first multi-lan
 - **Passive Screen Watchers (0% Idle GPU):** Diff-gated `tab_text`, `ocr_text`, and `visual_change` triggers with zero idle timers and automatic one-shot completion.
 - **Zero-Knowledge Secret Relay:** Copies credentials/API keys from a source tab to a target input after explicit approval and immediately wipes the clipboard — secret values never touch an LLM context.
 - **Multi-Monitor 60 Hz Overlays:** Per-display click-through overlays (`WDA_EXCLUDEFROMCAPTURE`) with ambient state edge glow, spring-damped pointer with instant human-mouse-override fade, frosted spotlight guides, and `#1..#N` UIA control badges.
-- **Fail-Closed Privacy Shield:** Auto-pauses capture on password managers (1Password, Bitwarden, KeePass) and UAC prompts, blacks out password fields pixel-for-pixel pre-JPEG, and supports manual pause/resume + `Esc×2` hard stop.
+- **Fail-Closed Privacy Shield & Reliability Guards:** Auto-pauses capture on password managers (1Password, Bitwarden, KeePass) and UAC prompts, blacks out password fields pixel-for-pixel pre-JPEG, protects clicks with `<1 ms` `state_id` stale-UI checks + 0-token post-action fill verification, persists a redacted local audit log (`~/.freefall/audit.jsonl`), enforces hard per-task L4 Vision budget caps, and offers a 1-click **Read-Only Scope** + `Esc×2` hard stop.
 
 ## Quick Start (Windows 10/11)
 

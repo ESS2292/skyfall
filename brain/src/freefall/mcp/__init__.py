@@ -661,6 +661,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         tab_id: int | None = None,
         tab_query: str | None = None,
         tab_index: int | None = None,
+        expected_state_id: str | None = None,
         source_tab: str | None = None,
         source_query: str | None = None,
         target_tab: str | None = None,
@@ -708,6 +709,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             payload["tabQuery"] = tab_query
         if tab_index is not None:
             payload["tabIndex"] = int(tab_index)
+        if expected_state_id is not None:
+            payload["expectedStateId"] = str(expected_state_id)
         res = await _call_desktop_bridge("/v1/browser", payload, method="POST", timeout=10.0)
         if not res:
             raise ValueError("Could not reach Skyfall Desktop bridge.")
@@ -830,6 +833,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             "watcher_events",
             "native_host_status",
             "native_host_install",
+            "scope_get",
+            "scope_read_only",
+            "scope_read_write",
+            "audit_recent",
         ],
         query: str | None = None,
         flow: Literal["render", "capture"] | None = None,
@@ -885,6 +892,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         elif action.startswith("native_host_"):
             sub = "install" if action == "native_host_install" else "status"
             res = await _call_desktop_bridge("/v1/native-host", {"action": sub}, method="POST", timeout=10.0)
+        elif action == "scope_get":
+            res = await _call_desktop_bridge("/v1/scope", method="GET", timeout=5.0)
+        elif action == "scope_read_only":
+            res = await _call_desktop_bridge("/v1/scope", {"readOnly": True}, method="POST", timeout=5.0)
+        elif action == "scope_read_write":
+            res = await _call_desktop_bridge("/v1/scope", {"readOnly": False}, method="POST", timeout=5.0)
+        elif action == "audit_recent":
+            params = {"limit": int(index)} if index is not None else {"limit": 40}
+            res = await _call_desktop_bridge("/v1/audit", method="GET", params=params, timeout=5.0)
         elif action.startswith("audio_"):
             sub = action.replace("audio_", "")
             payload = {"action": sub}

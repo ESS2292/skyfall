@@ -94,6 +94,9 @@ class DesktopBridge {
     onOcr,
     onWatcher,
     onNativeHost,
+    onGetScope,
+    onSetScope,
+    onAudit,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -128,6 +131,9 @@ class DesktopBridge {
       onOcr,
       onWatcher,
       onNativeHost,
+      onGetScope,
+      onSetScope,
+      onAudit,
     };
   }
 
@@ -204,6 +210,36 @@ class DesktopBridge {
           body = { ...queryParams, ...parsedBody };
         } catch (err) {
           return send(400, { ok: false, error: err.message || "bad_request" });
+        }
+      }
+
+      // Optional Read-Only Scope enforcement (off by default; blocks all mutating routes cleanly when enabled)
+      if (method === "POST" && this.handlers.onGetScope) {
+        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr"]);
+        if (!readOnlyAllowedPost.has(pathname)) {
+          const actionLow = String(body.action || "").toLowerCase();
+          const isReadOnlySubAction =
+            (pathname === "/v1/browser" && (!actionLow || actionLow === "status" || actionLow === "inspect" || actionLow === "read")) ||
+            (pathname === "/v1/workspaces" && (!actionLow || actionLow === "list")) ||
+            (pathname === "/v1/workflows" && (!actionLow || actionLow === "list" || actionLow === "export")) ||
+            (pathname === "/v1/audio" && (!actionLow || actionLow === "list")) ||
+            (pathname === "/v1/clipboard" && (!actionLow || actionLow === "history" || actionLow === "word_count" || actionLow === "extract_urls")) ||
+            (pathname === "/v1/routines" && (!actionLow || actionLow === "list")) ||
+            (pathname === "/v1/watcher" && (!actionLow || actionLow === "list" || actionLow === "events")) ||
+            (pathname === "/v1/native-host" && (!actionLow || actionLow === "status"));
+          if (!isReadOnlySubAction) {
+            try {
+              const scopeState = await this.handlers.onGetScope();
+              if (scopeState && scopeState.readOnly) {
+                return send(403, {
+                  ok: false,
+                  error: "read_only_scope",
+                  readOnly: true,
+                  reply: "Skyfall is in Read-Only Scope. Turn off Read-Only to execute mutating actions.",
+                });
+              }
+            } catch {}
+          }
         }
       }
 
@@ -415,6 +451,25 @@ class DesktopBridge {
         }
         if (pathname === "/v1/native-host") {
           const out = this.handlers.onNativeHost ? await this.handlers.onNativeHost({ method, ...body }) : { ok: true, installed: false };
+          return send(200, out);
+        }
+        if (pathname === "/v1/scope") {
+          if (method === "GET") {
+            const out = this.handlers.onGetScope ? await this.handlers.onGetScope(body) : { ok: true, readOnly: false };
+            return send(200, out);
+          }
+          if (body.readOnly !== undefined && body.readOnly !== null && typeof body.readOnly !== "boolean") {
+            return send(400, { ok: false, error: "readOnly must be a boolean or omitted" });
+          }
+          const out = this.handlers.onSetScope
+            ? await this.handlers.onSetScope({ readOnly: body.readOnly })
+            : { ok: false, error: "unhandled" };
+          return send(200, out);
+        }
+        if (pathname === "/v1/audit") {
+          const rawLimit = body.limit !== undefined && body.limit !== null && body.limit !== "" ? Number(body.limit) : 40;
+          const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 40;
+          const out = this.handlers.onAudit ? await this.handlers.onAudit({ limit }) : { ok: true, entries: [] };
           return send(200, out);
         }
         return send(404, { ok: false, error: "not_found" });

@@ -46,6 +46,7 @@ const { MetricsTracker } = require("./metrics");
 const { NativeMessagingInstaller } = require("./native-messaging");
 const { AudioController, ClipboardEngine, FrameDiffGate, OnDemandCapturePump, RoutineScheduler, WorkspaceManager } = require("./os-power");
 const { runParallelBatch, splitCompoundCommand } = require("./parallel-runner");
+const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = require("./phase7-guard");
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { classifyCommand } = require("./router");
 const { SecretRelayEngine } = require("./secret-relay");
@@ -87,6 +88,9 @@ let l4CapturePump = null;
 let secretRelay = null;
 let screenWatcher = null;
 let nativeMessaging = null;
+let auditLedger = null;
+let visionBudget = null;
+let readOnlyScope = false;
 let lastRendererFrameAt = 0;
 let bridgeReplyCollector = null;
 
@@ -545,6 +549,7 @@ function triggerHardStop(source = "escape") {
   isBusy = false;
   brainTaskActive = false;
   if (l4CapturePump) l4CapturePump.stop();
+  if (visionBudget) visionBudget.endTask();
   closePendingConfirm(false, "stopped");
   sendOverlay({ kind: "draw", op: "clear" });
   sendOverlay({ kind: "numbers", elements: [] });
@@ -986,8 +991,9 @@ async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild
 
     if (route.kind === "uia_point" || route.kind === "uia_click_named") {
       await refreshUiaSnapshot();
+      const preStateId = computeStateId(lastUiaSnapshot);
       const found = await uia.find({ query: route.query });
-      const top = found && found.ok && found.matches && found.matches[0];
+      let top = found && found.ok && found.matches && found.matches[0];
       if (top && top.score >= 70) {
         if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
           sendOverlay({ kind: "cursor", state: "working", x: top.cx, y: top.cy, ripple: true, label: `Here: "${top.title}"` });
@@ -1005,6 +1011,19 @@ async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild
             sendBar({ type: "say", text: `Cancelled clicking "${top.title}".` });
             return { ok: false, error: "denied" };
           }
+          // State-bound stale-click check after approval: re-scan once if UI shifted while waiting
+          await refreshUiaSnapshot();
+          const stateCheck = verifyStateId(preStateId, lastUiaSnapshot);
+          if (stateCheck.stale) {
+            const refound = await uia.find({ query: route.query });
+            const retop = refound && refound.ok && refound.matches && refound.matches[0];
+            if (!retop || retop.score < 70) {
+              sendBar({ type: "say", text: `UI changed before clicking "${top.title}"; aborted safely to avoid a misclick.` });
+              recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "stale state aborted" });
+              return { ok: false, lane: "L1", error: "stale_state" };
+            }
+            top = retop;
+          }
         }
         const res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
         sendBar({ type: "say", text: res.ok ? `Clicked "${top.title}" instantly (${Date.now() - t0} ms)` : `Couldn't click "${top.title}": ${res.error}` });
@@ -1013,7 +1032,7 @@ async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild
           atlasMemory.rememberAppHint(lastUiaSnapshot.appName, route.query, top.title, { role: top.role });
         }
         if (res.ok && workflows) workflows.recordRecentAction(clean, { lane: "L1", ok: true });
-        return { ok: res.ok, lane: "L1" };
+        return { ok: res.ok, lane: "L1", stateId: preStateId };
       }
 
       // Auto-fallback from L1 UIA to L2 Browser Companion Extension (first!) or CDP!
@@ -1236,6 +1255,7 @@ async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild
     return { ok: false, lane: "L4", error: "privacy_shielded" };
   }
   brainTaskActive = true;
+  if (visionBudget) visionBudget.beginTask(cfg.tokenMode || "eco");
   if (l4CapturePump) {
     await l4CapturePump.captureOnce({ force: true }).catch(() => {});
     l4CapturePump.start();
@@ -1266,6 +1286,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   isBusy = false;
   brainTaskActive = false;
   if (l4CapturePump) l4CapturePump.stop();
+  if (visionBudget) visionBudget.endTask();
   sessionTargetApp = null;
   sessionIsLocal = false;
   if (brain) await brain.stop();
@@ -1310,11 +1331,13 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       isBusy = false;
       brainTaskActive = false;
       if (l4CapturePump) l4CapturePump.stop();
+      if (visionBudget) visionBudget.endTask();
       sendOverlay({ kind: "cursor", state: "done" });
     } else if (data.state === "stopped" || data.state === "failed") {
       isBusy = false;
       brainTaskActive = false;
       if (l4CapturePump) l4CapturePump.stop();
+      if (visionBudget) visionBudget.endTask();
       sendOverlay({ kind: "cursor", state: data.state === "failed" ? "error" : "paused" });
     }
     sendBar({ type: "task", task: data });
@@ -1324,6 +1347,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
     isBusy = false;
     brainTaskActive = false;
     if (l4CapturePump) l4CapturePump.stop();
+    if (visionBudget) visionBudget.endTask();
     sendOverlay({ kind: "cursor", state: "error", detail: data.message || "" });
     sendBar({ type: "error", code: data.code, message: data.message });
   });
@@ -1383,6 +1407,21 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   brain.on("msg:computer.commands", async (data) => {
     const cmds = Array.isArray(data.cmds) ? data.cmds : [];
     if (!cmds.length) return;
+    if (readOnlyScope) {
+      brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: "read_only_scope" })));
+      return;
+    }
+    if (visionBudget) {
+      const estTok = (store && store.getAll().tokenMode) === "max" ? 2100 : 1100;
+      const check = visionBudget.consumeStep(cmds.length, estTok);
+      if (!check.allowed) {
+        brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: "vision_budget_exceeded" })));
+        sendBar({ type: "say", text: `Stopped automatically: ${check.reason}.` });
+        recordAndPushMetric({ lane: "L4", action: "vision budget guard", ok: false, elapsedMs: 0, detail: check.reason });
+        triggerHardStop("vision_budget");
+        return;
+      }
+    }
     isBusy = true;
     const t0 = Date.now();
     try {
@@ -1458,6 +1497,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   sessionIsLocal = providerLow.startsWith("ollama:") || providerLow.startsWith("lmstudio:");
   brainTaskActive = false;
   if (l4CapturePump) l4CapturePump.stop();
+  if (visionBudget) visionBudget.endTask();
 
   const currentSettings = store.getAll();
   if (desktopBridge) desktopBridge.setBrainPort(brain.port);
@@ -1651,6 +1691,9 @@ function handleBridgeStatus() {
     ocr: { lane: "L1.5", ready: Boolean(uia) },
     watcher: screenWatcher ? screenWatcher.stats() : { activeCount: 0, recentEventsCount: 0 },
     nativeMessaging: nativeMessaging ? nativeMessaging.status() : { installed: false },
+    scope: { readOnly: Boolean(readOnlyScope) },
+    audit: auditLedger ? auditLedger.stats() : { persistedCount: 0 },
+    visionBudget: visionBudget ? visionBudget.stats() : null,
     tokens: metrics
       ? (() => {
           const snap = metrics.snapshot(1);
@@ -1730,9 +1773,21 @@ async function handleBridgeBrowser(body = {}) {
           text: body.text,
           submit: Boolean(body.submit),
           direction: body.direction,
+          ...(body.expectedStateId ? { expectedStateId: String(body.expectedStateId) } : {}),
           ...tabTarget,
         })
       : await actActiveTab(cdpPort, { action, id: body.id, query: body.query, text: body.text });
+    if (extConnected && res && res.staleState && !body.id && body.query) {
+      // Stale-state auto-recovery: re-query once against the live DOM when targeting by label
+      res = await extensionBridge.request("dom.act", {
+        action,
+        query: body.query,
+        text: body.text,
+        submit: Boolean(body.submit),
+        direction: body.direction,
+        ...tabTarget,
+      });
+    }
   }
   const ok = Boolean(res && res.ok);
   if (ok && workflows) {
@@ -2150,6 +2205,37 @@ async function handleBridgeNativeHost(body = {}) {
     };
   }
   return { ok: false, error: `Unknown native-host action: ${action}` };
+}
+
+function handleBridgeGetScope() {
+  return { ok: true, readOnly: Boolean(readOnlyScope) };
+}
+
+function handleBridgeSetScope({ readOnly } = {}) {
+  if (typeof readOnly === "boolean") {
+    readOnlyScope = readOnly;
+  } else {
+    readOnlyScope = !readOnlyScope;
+  }
+  if (readOnlyScope) {
+    triggerHardStop("read_only_scope");
+  }
+  return {
+    ok: true,
+    readOnly: Boolean(readOnlyScope),
+    reply: readOnlyScope
+      ? "Read-Only Scope enabled — inspection/OCR active, all clicks and mutations blocked."
+      : "Read-Only Scope disabled — live desktop and browser actions enabled.",
+  };
+}
+
+function handleBridgeAudit({ limit = 40 } = {}) {
+  return {
+    ok: true,
+    entries: auditLedger ? auditLedger.recent(limit) : [],
+    stats: auditLedger ? auditLedger.stats() : { persistedCount: 0 },
+    visionBudget: visionBudget ? visionBudget.stats() : null,
+  };
 }
 
 async function handleBridgeTabs({ browser = "", hwnd = 0 } = {}) {
@@ -2941,7 +3027,9 @@ app.whenReady().then(async () => {
   const userDataDir = app.getPath("userData");
   store = new SettingsStore(userDataDir, safeStorage);
   workflows = new WorkflowStore(userDataDir);
-  metrics = new MetricsTracker();
+  auditLedger = new AuditLedger();
+  visionBudget = new VisionBudgetGuard();
+  metrics = new MetricsTracker(60, { auditLedger });
   atlasMemory = new AtlasMemoryClient({ userDataDir });
   workspaces = new WorkspaceManager(userDataDir);
   audioCtrl = new AudioController({ scriptDir: userDataDir });
@@ -2964,6 +3052,14 @@ app.whenReady().then(async () => {
     getIntervalMs: () => ((store && store.getAll().tokenMode) === "balanced" ? 450 : 750),
     diffGate: frameDiffGate,
     sendFrame: (buf, shot) => {
+      if (visionBudget) {
+        const frameCheck = visionBudget.consumeFrame();
+        if (!frameCheck.allowed) {
+          sendBar({ type: "say", text: `Stopped automatically: ${frameCheck.reason}.` });
+          triggerHardStop("vision_budget");
+          return 0;
+        }
+      }
       const d = activeDisplay || resolveCurrentDisplay();
       const frameWidth = Math.max(2, Math.round((shot && shot.width) || d.screenWidth));
       const frameHeight = Math.max(2, Math.round((shot && shot.height) || d.screenHeight));
@@ -3143,6 +3239,9 @@ app.whenReady().then(async () => {
     onOcr: handleBridgeOcr,
     onWatcher: handleBridgeWatcher,
     onNativeHost: handleBridgeNativeHost,
+    onGetScope: handleBridgeGetScope,
+    onSetScope: handleBridgeSetScope,
+    onAudit: handleBridgeAudit,
   });
   try {
     await desktopBridge.start();

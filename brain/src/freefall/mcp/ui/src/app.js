@@ -5,7 +5,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Skyfall", version: "2.5.0" }, {});
+const app = new App({ name: "Skyfall", version: "2.6.0" }, {});
 
 let state = {
   status: null,
@@ -77,6 +77,7 @@ const controlsStrip = $("controls-strip");
 
 const toggleGlow = $("toggle-glow");
 const togglePill = $("toggle-pill");
+const toggleReadOnly = $("toggle-readonly");
 const speedButtons = Array.from(document.querySelectorAll(".mini-opt[data-speed]"));
 const tokenModeButtons = Array.from(document.querySelectorAll(".mini-opt[data-token-mode]"));
 const extStatusDesc = $("ext-status-desc");
@@ -264,6 +265,9 @@ function renderVisuals() {
   const v = state.visuals || {};
   toggleGlow.checked = v.edgeGlow !== false;
   togglePill.checked = v.statusPill !== false;
+  if (toggleReadOnly) {
+    toggleReadOnly.checked = Boolean(state.status?.scope?.readOnly);
+  }
   const sp = v.cursorSpeed === "deliberate" ? "deliberate" : "fast";
   for (const btn of speedButtons) {
     const active = btn.dataset.speed === sp;
@@ -297,8 +301,9 @@ function renderVisuals() {
     const ocrReady = state.status?.ocr?.ready !== false;
     const activeWatchers = Number(state.status?.watcher?.activeCount ?? state.watchers.length) || 0;
     const wfCount = Array.isArray(state.workflows) ? state.workflows.length : 0;
+    const audited = Number(state.status?.audit?.persistedCount) || 0;
     const gpuIdle = state.status?.capturePump?.running ? "L4 vision streaming" : "0% idle GPU";
-    powerStatusDesc.textContent = `${ocrReady ? "OCR Lane 1.5 ready" : "OCR standby"} · ${activeWatchers} watch${activeWatchers === 1 ? "" : "es"} · ${wfCount} playbook${wfCount === 1 ? "" : "s"} · ${gpuIdle}`;
+    powerStatusDesc.textContent = `${ocrReady ? "OCR Lane 1.5 ready" : "OCR standby"} · ${activeWatchers} watch${activeWatchers === 1 ? "" : "es"} · ${wfCount} playbook${wfCount === 1 ? "" : "s"} · ${audited} audited · ${gpuIdle}`;
     if (btnStopWatchers) {
       btnStopWatchers.classList.toggle("hidden", activeWatchers === 0);
     }
@@ -821,6 +826,16 @@ toggleGlow.addEventListener("change", () => {
 togglePill.addEventListener("change", () => {
   runToolAction("skyfall_visuals", { status_pill: togglePill.checked }, togglePill.checked ? "Status pill on." : "Status pill off.");
 });
+
+if (toggleReadOnly) {
+  toggleReadOnly.addEventListener("change", () => {
+    runToolAction(
+      "skyfall_os",
+      { action: toggleReadOnly.checked ? "scope_read_only" : "scope_read_write" },
+      toggleReadOnly.checked ? "Read-only scope enabled." : "Live write scope enabled.",
+    );
+  });
+}
 
 for (const btn of speedButtons) {
   btn.addEventListener("click", () => {

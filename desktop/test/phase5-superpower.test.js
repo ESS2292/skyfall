@@ -90,7 +90,7 @@ test("Phase 5 #1: extension content.js prioritizes <main>/modal over 150-link si
   vm.runInNewContext(src, sandbox);
 
   const helper = sandbox.__SKYFALL_DOM_HELPER__;
-  assert.equal(helper.version, "2.0.0");
+  assert.match(helper.version, /^2\./);
 
   // 1) inspect(10) MUST surface <main> buttons ahead of 150 sidebar nav links!
   const inspected = helper.inspect(10);

@@ -14,9 +14,10 @@ const ECO_VISION_TOKENS_PER_STEP = 1100;
 const MAX_VISION_TOKENS_PER_STEP = 2100;
 
 class MetricsTracker {
-  constructor(maxTimeline = 60) {
+  constructor(maxTimeline = 60, { auditLedger = null } = {}) {
     this.maxTimeline = maxTimeline;
-    this.timeline = [];
+    this.auditLedger = auditLedger || null;
+    this.timeline = this.auditLedger ? this.auditLedger.recent(maxTimeline) : [];
     this.laneCounts = { L0: 0, L1: 0, "L1.5": 0, L2: 0, L3: 0, L4: 0 };
     this.latenciesMs = [];
     this.savedUsd = 0;
@@ -65,6 +66,9 @@ class MetricsTracker {
     };
     this.timeline.unshift(entry);
     if (this.timeline.length > this.maxTimeline) this.timeline.pop();
+    if (this.auditLedger) {
+      this.auditLedger.append(entry);
+    }
     return entry;
   }
 

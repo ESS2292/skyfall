@@ -6,7 +6,7 @@
 //     and auto-scrolls off-screen controls into view before acting.
 
 (() => {
-  const HELPER_VERSION = "2.0.0";
+  const HELPER_VERSION = "2.2.0";
   if (globalThis.__SKYFALL_DOM_HELPER__ && globalThis.__SKYFALL_DOM_HELPER__.version === HELPER_VERSION) {
     return;
   }
@@ -266,6 +266,22 @@
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
+  function computePageStateId() {
+    const raw = `${location.origin}${location.pathname}|${document.title || ""}|${cacheEpoch}`;
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      h ^= raw.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function readElementValue(el) {
+    if (!el) return "";
+    if (el.isContentEditable) return String(el.textContent || "");
+    return String(el.value !== undefined ? el.value : "");
+  }
+
   globalThis.__SKYFALL_DOM_HELPER__ = {
     version: HELPER_VERSION,
 
@@ -273,6 +289,7 @@
       const items = collectElements(Math.max(5, Math.min(80, Number(limit) || 50)));
       return {
         ok: true,
+        stateId: computePageStateId(),
         title: document.title || "",
         url: location.href,
         count: items.length,
@@ -297,6 +314,7 @@
       const text = String((root && root.innerText) || "").replace(/\n{3,}/g, "\n\n").trim().slice(0, cap);
       return {
         ok: true,
+        stateId: computePageStateId(),
         title: document.title || "",
         url: location.href,
         chars: text.length,
@@ -306,16 +324,26 @@
 
     act(params = {}) {
       const action = String(params.action || "click").toLowerCase();
+      const currentStateId = computePageStateId();
+      if (params.expectedStateId && String(params.expectedStateId) !== currentStateId) {
+        return {
+          ok: false,
+          staleState: true,
+          expectedStateId: String(params.expectedStateId),
+          currentStateId,
+          error: "Page state changed before action; re-inspect required.",
+        };
+      }
       if (action === "scroll") {
         const dy = Number(params.dy ?? (params.direction === "up" ? -520 : 520));
         window.scrollBy({ top: dy, behavior: "smooth" });
-        return { ok: true, action: "scroll", dy };
+        return { ok: true, action: "scroll", dy, stateId: currentStateId };
       }
 
       const preferEditable = action === "fill" || action === "type";
       const { item, cacheHit } = findTarget({ id: params.id, query: params.query, preferEditable });
       if (!item || !item.el) {
-        return { ok: false, error: `No matching control for "${params.query || ("@" + params.id)}"` };
+        return { ok: false, error: `No matching control for "${params.query || ("@" + params.id)}"`, stateId: currentStateId };
       }
       if (isSensitiveField(item.el)) {
         return { ok: false, error: "Blocked: refusing to automate password or payment fields." };
@@ -327,19 +355,40 @@
 
       if (action === "focus") {
         item.el.focus();
-        return { ok: true, action: "focus", matchedName: item.name, cacheHit, scrolledIntoView };
+        const verified = document.activeElement === item.el;
+        return { ok: true, action: "focus", matchedName: item.name, cacheHit, scrolledIntoView, verified, stateId: currentStateId };
       }
       if (action === "fill" || action === "type") {
+        const want = String(params.text || "");
         item.el.focus();
-        setNativeValue(item.el, String(params.text || ""));
+        setNativeValue(item.el, want);
+        // 0-token post-action verify: if a controlled React/Vue input dropped the write, retry once cleanly
+        let got = readElementValue(item.el);
+        let retried = false;
+        if (want.length > 0 && got !== want && !got.includes(want)) {
+          retried = true;
+          item.el.focus();
+          setNativeValue(item.el, want);
+          got = readElementValue(item.el);
+        }
+        const verified = want.length === 0 ? got.length === 0 : got === want || got.includes(want);
         if (params.submit) {
           item.el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
           if (item.el.form) item.el.form.requestSubmit?.();
         }
-        return { ok: true, action: "fill", matchedName: item.name, cacheHit, scrolledIntoView };
+        return {
+          ok: true,
+          action: "fill",
+          matchedName: item.name,
+          cacheHit,
+          scrolledIntoView,
+          verified,
+          retried,
+          stateId: computePageStateId(),
+        };
       }
       item.el.click();
-      return { ok: true, action: "click", matchedName: item.name, cacheHit, scrolledIntoView };
+      return { ok: true, action: "click", matchedName: item.name, cacheHit, scrolledIntoView, verified: true, stateId: computePageStateId() };
     },
   };
 })();

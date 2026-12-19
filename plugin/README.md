@@ -18,6 +18,7 @@ Silent, local-first Windows desktop and browser automation built natively for **
 ## Safety Guardrails
 
 - **Privacy Shield:** Automatically pauses capture on password managers (1Password, Bitwarden, KeePass) and UAC prompts, blacks out password fields fail-closed before capture, and supports one-click manual pause/resume.
+- **State-Bound Verification & Runaway Caps:** `<1 ms` `state_id` stale-click protection on UIA & Browser DOM actions, 0-token post-action fill verification, optional **Read-Only Scope**, persistent redacted audit log (`~/.freefall/audit.jsonl`), and hard per-task Vision step/frame/token caps.
 - **Hard Stop:** Press `Esc` twice within 1 second (or click **Stop**) to abort active tasks, clear overlays, and release held keys.
 - **Loopback Authentication:** Desktop and extension bridges bind strictly to `127.0.0.1` with 256-bit Bearer tokens.
 

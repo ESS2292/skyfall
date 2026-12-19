@@ -39,7 +39,7 @@ jobs:
         shell: powershell
         working-directory: brain
         run: |
-          .\.venv\Scripts\pytest.exe tests/test_mcp_phase6.py tests/test_mcp_observe_fallback.py tests/test_mcp_tool_errors.py tests/test_mcp_decide_label.py tests/test_mcp_task_outcome.py tests/test_server.py -q
+          .\.venv\Scripts\pytest.exe tests/test_mcp_phase7.py tests/test_mcp_phase6.py tests/test_mcp_observe_fallback.py tests/test_mcp_tool_errors.py tests/test_mcp_decide_label.py tests/test_mcp_task_outcome.py tests/test_server.py -q
 
       - name: Install Desktop dependencies
         shell: powershell
@@ -50,7 +50,7 @@ jobs:
         shell: powershell
         working-directory: desktop
         run: |
-          node --test test/apex-v2.test.js test/desktop-bridge.test.js test/phase1-zero-token.test.js test/phase2-3-power.test.js test/phase4-capture.test.js test/phase5-superpower.test.js test/phase6-upgrades.test.js test/skyfall-engine.test.js test/skyfall.test.js
+          node --test test/apex-v2.test.js test/desktop-bridge.test.js test/phase1-zero-token.test.js test/phase2-3-power.test.js test/phase4-capture.test.js test/phase5-superpower.test.js test/phase6-upgrades.test.js test/phase7-reliability.test.js test/skyfall-engine.test.js test/skyfall.test.js
 
       - name: Validate plugin manifest JSON & structure
         shell: powershell
