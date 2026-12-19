@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "skyfall-desktop": {
+      "command": "python",
+      "args": [
+        "-m",
+        "freefall",
+        "mcp"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

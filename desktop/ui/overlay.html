@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';" />
+  <title>Skyfall for Antigravity Overlay</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: transparent;
+      user-select: none;
+      pointer-events: none;
+      font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ---------- 1. GPU-Accelerated Per-Monitor Ambient Screen-Edge Glow ---------- */
+    #edge-glow {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: opacity;
+      z-index: 1;
+    }
+    #edge-glow.active { opacity: 1; }
+    #edge-glow.disabled { opacity: 0 !important; }
+
+    #edge-glow::before,
+    #edge-glow::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 0;
+      pointer-events: none;
+    }
+    /* Crisp translucent hairline rim around the display edge */
+    #edge-glow::before {
+      border: 2px solid var(--glow-rim, rgba(138, 180, 248, 0.72));
+      box-shadow:
+        inset 0 0 22px var(--glow-inner, rgba(96, 165, 250, 0.38)),
+        inset 0 0 64px var(--glow-outer, rgba(129, 140, 248, 0.22));
+      animation: edgeBreathe 2.8s ease-in-out infinite;
+    }
+    /* Subtle luminous corner wash for visual depth */
+    #edge-glow::after {
+      background:
+        radial-gradient(60% 18% at 50% 0%, var(--glow-top, rgba(138, 180, 248, 0.22)), transparent 75%),
+        radial-gradient(60% 14% at 50% 100%, var(--glow-bottom, rgba(129, 140, 248, 0.14)), transparent 75%);
+      animation: edgeBreathe 2.8s ease-in-out infinite reverse;
+    }
+
+    #edge-glow.state-listening {
+      --glow-rim: rgba(138, 180, 248, 0.75);
+      --glow-inner: rgba(96, 165, 250, 0.36);
+      --glow-outer: rgba(129, 140, 248, 0.20);
+      --glow-top: rgba(138, 180, 248, 0.24);
+      --glow-bottom: rgba(129, 140, 248, 0.14);
+    }
+    #edge-glow.state-working,
+    #edge-glow.state-thinking {
+      --glow-rim: rgba(147, 197, 253, 0.86);
+      --glow-inner: rgba(96, 165, 250, 0.44);
+      --glow-outer: rgba(167, 139, 250, 0.26);
+      --glow-top: rgba(147, 197, 253, 0.28);
+      --glow-bottom: rgba(167, 139, 250, 0.18);
+    }
+    #edge-glow.state-guide {
+      --glow-rim: rgba(56, 189, 248, 0.85);
+      --glow-inner: rgba(56, 189, 248, 0.40);
+      --glow-outer: rgba(138, 180, 248, 0.22);
+      --glow-top: rgba(56, 189, 248, 0.25);
+      --glow-bottom: rgba(56, 189, 248, 0.12);
+    }
+    #edge-glow.state-paused,
+    #edge-glow.state-waiting {
+      --glow-rim: rgba(251, 191, 36, 0.78);
+      --glow-inner: rgba(245, 158, 11, 0.32);
+      --glow-outer: rgba(251, 191, 36, 0.16);
+      --glow-top: rgba(251, 191, 36, 0.20);
+      --glow-bottom: rgba(245, 158, 11, 0.10);
+    }
+    #edge-glow.state-done {
+      --glow-rim: rgba(74, 222, 128, 0.80);
+      --glow-inner: rgba(52, 211, 153, 0.30);
+      --glow-outer: rgba(16, 185, 129, 0.14);
+      --glow-top: rgba(74, 222, 128, 0.20);
+      --glow-bottom: rgba(52, 211, 153, 0.10);
+    }
+    #edge-glow.state-error {
+      --glow-rim: rgba(248, 113, 113, 0.85);
+      --glow-inner: rgba(239, 68, 68, 0.34);
+      --glow-outer: rgba(248, 113, 113, 0.18);
+      --glow-top: rgba(248, 113, 113, 0.22);
+      --glow-bottom: rgba(239, 68, 68, 0.10);
+    }
+    @keyframes edgeBreathe {
+      0%, 100% { opacity: 0.74; }
+      50% { opacity: 1; }
+    }
+
+    /* ---------- 2. Optional Top-Center Translucent Skyfall Status Pill ---------- */
+    #status-pill {
+      position: fixed;
+      top: 14px;
+      left: 50%;
+      transform: translate3d(-50%, -12px, 0) scale(0.95);
+      opacity: 0;
+      pointer-events: none;
+      z-index: 50;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      height: 34px;
+      padding: 0 13px 0 11px;
+      border-radius: 999px;
+      background: rgba(17, 19, 25, 0.78);
+      backdrop-filter: blur(26px) saturate(185%);
+      -webkit-backdrop-filter: blur(26px) saturate(185%);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      box-shadow:
+        0 14px 36px rgba(0, 0, 0, 0.48),
+        0 0 0 1px rgba(138, 180, 248, 0.16),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      color: #f3f5fa;
+      font-size: 12px;
+      font-weight: 500;
+      letter-spacing: -0.005em;
+      white-space: nowrap;
+      max-width: min(560px, 84vw);
+      transition:
+        opacity 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+        transform 0.30s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform, opacity;
+    }
+    #status-pill.visible {
+      opacity: 1;
+      transform: translate3d(-50%, 0, 0) scale(1);
+    }
+    #status-pill.disabled {
+      opacity: 0 !important;
+      transform: translate3d(-50%, -12px, 0) scale(0.95) !important;
+    }
+    .pill-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #8ab4f8;
+      box-shadow: 0 0 10px rgba(138, 180, 248, 0.85);
+      flex-shrink: 0;
+      animation: dotPulse 1.4s ease-in-out infinite;
+    }
+    #status-pill.state-done .pill-dot {
+      background: #4ade80;
+      box-shadow: 0 0 10px rgba(74, 222, 128, 0.85);
+      animation: none;
+    }
+    #status-pill.state-paused .pill-dot,
+    #status-pill.state-waiting .pill-dot {
+      background: #fbbf24;
+      box-shadow: 0 0 10px rgba(251, 191, 36, 0.85);
+    }
+    #status-pill.state-error .pill-dot {
+      background: #f87171;
+      box-shadow: 0 0 10px rgba(248, 113, 113, 0.85);
+      animation: none;
+    }
+    #status-pill.state-guide .pill-dot {
+      background: #38bdf8;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.9);
+    }
+    @keyframes dotPulse {
+      0%, 100% { transform: scale(1); opacity: 0.95; }
+      50% { transform: scale(1.25); opacity: 0.55; }
+    }
+    .pill-title {
+      font-weight: 650;
+      color: #ffffff;
+    }
+    .pill-sep {
+      width: 1px;
+      height: 12px;
+      background: rgba(255, 255, 255, 0.16);
+      flex-shrink: 0;
+    }
+    .pill-detail {
+      color: rgba(230, 236, 248, 0.84);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 320px;
+    }
+    .pill-hint {
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: rgba(186, 198, 220, 0.72);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 6px;
+      padding: 2px 6px;
+      flex-shrink: 0;
+    }
+
+    /* ---------- SVG & Layer Stacks ---------- */
+    #spotlight-svg, #trail-svg, #ink-svg {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+    #spotlight-svg { z-index: 5; }
+    #trail-svg { z-index: 10; }
+    #ink-svg { z-index: 15; }
+    #badges-layer, #cards-layer {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      z-index: 20;
+    }
+
+    /* ---------- 3. Frosted macOS-Style Glass Annotations & Badges ---------- */
+    .num-badge {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      background: rgba(17, 19, 25, 0.80);
+      backdrop-filter: blur(18px) saturate(165%);
+      -webkit-backdrop-filter: blur(18px) saturate(165%);
+      color: #c2dcff;
+      border: 1px solid rgba(168, 199, 250, 0.55);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      box-shadow:
+        0 6px 18px rgba(0, 0, 0, 0.46),
+        0 0 12px rgba(96, 165, 250, 0.25),
+        inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      animation: badgePop 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: opacity 0.22s ease, transform 0.22s ease;
+    }
+    @keyframes badgePop {
+      from { opacity: 0; transform: translate(-50%, -50%) scale(0.84); }
+      to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+    }
+
+    .glass-card {
+      position: absolute;
+      max-width: 368px;
+      background: rgba(17, 19, 25, 0.78);
+      backdrop-filter: blur(24px) saturate(175%);
+      -webkit-backdrop-filter: blur(24px) saturate(175%);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      color: #f5f7fc;
+      border-radius: 15px;
+      padding: 11px 15px;
+      font-size: 13px;
+      font-weight: 450;
+      line-height: 1.48;
+      box-shadow:
+        0 20px 48px rgba(0, 0, 0, 0.52),
+        0 0 0 1px rgba(138, 180, 248, 0.18),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      white-space: pre-wrap;
+      animation: cardSpring 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: opacity 0.24s ease, transform 0.24s ease;
+    }
+    .glass-card.fading-out,
+    .num-badge.fading-out {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.96);
+    }
+    .glass-card .card-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #93c5fd;
+      margin-bottom: 4px;
+    }
+    .glass-card .card-kicker::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #8ab4f8;
+      box-shadow: 0 0 8px rgba(138, 180, 248, 0.9);
+    }
+    @keyframes cardSpring {
+      from { opacity: 0; transform: translateY(7px) scale(0.94); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    /* Smooth SVG stroke draw-in & halo breathing */
+    .ink-draw {
+      transition: opacity 0.24s ease;
+    }
+    .ink-draw.fading-out {
+      opacity: 0;
+    }
+    @keyframes haloPulse {
+      0%, 100% { stroke-opacity: 0.95; stroke-width: 2.8; }
+      50% { stroke-opacity: 0.45; stroke-width: 5.2; }
+    }
+    .halo-pulse { animation: haloPulse 1.45s ease-in-out infinite; }
+
+    /* ---------- 4. Skyfall Glass-Rimmed Independent AI Cursor ---------- */
+    #cursor-wrap {
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 40;
+      transform: translate3d(-160px, -160px, 0);
+      transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      opacity: 0;
+      will-change: transform, opacity;
+    }
+    #cursor-wrap.visible { opacity: 1; }
+    #cursor-wrap.human-override {
+      opacity: 0 !important;
+      transition: opacity 0.16s ease-out;
+    }
+
+    #cursor-body {
+      transform-origin: 4px 4px;
+      transition: transform 0.12s ease-out;
+      will-change: transform;
+    }
+    #cursor-wrap.human-override #cursor-body {
+      transform: scale(0.84);
+    }
+
+    .cursor-aura {
+      position: absolute;
+      left: -12px;
+      top: -12px;
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      background: radial-gradient(circle, var(--cursor-aura, rgba(138, 180, 248, 0.40)) 0%, transparent 70%);
+      pointer-events: none;
+      animation: auraBreath 2.6s ease-in-out infinite;
+    }
+    @keyframes auraBreath {
+      0%, 100% { transform: scale(0.92); opacity: 0.72; }
+      50% { transform: scale(1.16); opacity: 1; }
+    }
+
+    .cursor-tag {
+      position: absolute;
+      left: 26px;
+      top: 19px;
+      background: rgba(17, 19, 25, 0.80);
+      backdrop-filter: blur(22px) saturate(175%);
+      -webkit-backdrop-filter: blur(22px) saturate(175%);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #f5f7fc;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.005em;
+      white-space: nowrap;
+      box-shadow:
+        0 10px 28px rgba(0, 0, 0, 0.50),
+        0 0 0 1px rgba(138, 180, 248, 0.18),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+
+    .cursor-ring, .cursor-ring-2 {
+      position: absolute;
+      left: -14px;
+      top: -14px;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 2px solid #93c5fd;
+      opacity: 0;
+    }
+    .cursor-ring-2 { border-color: rgba(167, 139, 250, 0.85); }
+    @keyframes ripple {
+      0% { transform: scale(0.32); opacity: 0.95; }
+      100% { transform: scale(3.2); opacity: 0; }
+    }
+    .cursor-ring.pulse { animation: ripple 0.52s cubic-bezier(0.16, 1, 0.3, 1); }
+    .cursor-ring-2.pulse { animation: ripple 0.72s cubic-bezier(0.16, 1, 0.3, 1) 0.07s; }
+
+    @keyframes shimmerGlow {
+      0%, 100% { filter: drop-shadow(0 2px 8px rgba(96, 165, 250, 0.72)); }
+      50% { filter: drop-shadow(0 2px 18px rgba(167, 139, 250, 0.96)); }
+    }
+    #cursor-wrap.thinking svg { animation: shimmerGlow 1.05s infinite ease-in-out; }
+
+    @keyframes shake {
+      0%, 100% { margin-left: 0; }
+      25% { margin-left: -6px; }
+      75% { margin-left: 6px; }
+    }
+    #cursor-wrap.error { animation: shake 0.26s ease-in-out 2; }
+  </style>
+</head>
+<body>
+  <div id="edge-glow" aria-hidden="true"></div>
+
+  <div id="status-pill" aria-hidden="true">
+    <span class="pill-dot"></span>
+    <span id="pill-title" class="pill-title">Skyfall</span>
+    <span id="pill-sep" class="pill-sep" style="display:none;"></span>
+    <span id="pill-detail" class="pill-detail" style="display:none;"></span>
+    <span class="pill-hint">Esc×2</span>
+  </div>
+
+  <svg id="spotlight-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  <svg id="trail-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  <svg id="ink-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div id="badges-layer"></div>
+  <div id="cards-layer"></div>
+
+  <div id="cursor-wrap">
+    <div id="cursor-aura" class="cursor-aura"></div>
+    <div id="cursor-ring" class="cursor-ring"></div>
+    <div id="cursor-ring-2" class="cursor-ring-2"></div>
+    <div id="cursor-body">
+      <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+        <defs>
+          <linearGradient id="skyGrad" x1="3" y1="3" x2="25" y2="25" gradientUnits="userSpaceOnUse">
+            <stop id="grad-stop-1" offset="0%" stop-color="#C2DCFF" />
+            <stop id="grad-stop-2" offset="55%" stop-color="#6FA8FF" />
+            <stop id="grad-stop-3" offset="100%" stop-color="#5B78E8" />
+          </linearGradient>
+          <linearGradient id="glassSheen" x1="4" y1="3" x2="18" y2="16" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58" />
+            <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0" />
+          </linearGradient>
+          <filter id="cursorShadow" x="-30%" y="-30%" width="180%" height="180%">
+            <feDropShadow dx="0" dy="3" stdDeviation="3.2" flood-color="#3B82F6" flood-opacity="0.45" />
+          </filter>
+        </defs>
+        <!-- Crisp Skyfall glass-rimmed directional pointer -->
+        <path
+          id="cursor-shape"
+          d="M4.2 3.2L26.2 12.6C27.1 13.0 27.0 14.3 26.0 14.6L16.5 17.2L13.7 26.4C13.4 27.4 12.1 27.5 11.7 26.6L3.4 4.5C3.1 3.7 3.6 2.9 4.2 3.2Z"
+          fill="url(#skyGrad)"
+          stroke="rgba(255,255,255,0.94)"
+          stroke-width="1.65"
+          stroke-linejoin="round"
+          filter="url(#cursorShadow)"
+        />
+        <!-- Specular macOS glass sheen -->
+        <path
+          d="M5.6 5.2L21.5 12.2L14.8 14.3L5.6 5.2Z"
+          fill="url(#glassSheen)"
+        />
+        <!-- Inner state glyph badge (check / pause / alert) -->
+        <g id="cursor-glyph" style="display:none;"></g>
+      </svg>
+    </div>
+    <div id="cursor-tag" class="cursor-tag" style="display:none;"></div>
+  </div>
+
+  <script src="./overlay.js"></script>
+</body>
+</html>

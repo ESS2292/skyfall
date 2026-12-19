@@ -1,0 +1,18 @@
+{
+  "name": "skyfall-marketplace",
+  "owner": {
+    "name": "Emilio",
+    "url": "https://github.com/ESS2292"
+  },
+  "plugins": [
+    {
+      "name": "skyfall",
+      "source": {
+        "url": "https://github.com/ESS2292/skyfall/releases/download/v2.5.0/skyfall-plugin-v2.5.0.zip",
+        "sha256": "bff24535a6a1fb73a2c5845ddd13eaacfc7fc6b9f510f97f0a93a08fbfc0f1c7"
+      },
+      "description": "Zero-token Windows desktop & browser automation for Antigravity: deep native UIA, built-in Windows OCR Lane 1.5, background Chrome/Edge/Brave DOM & tab control, passive screen watchers, local playbooks, and a native Control Panel.",
+      "version": "2.5.0"
+    }
+  ]
+}

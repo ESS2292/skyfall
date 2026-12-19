@@ -1,0 +1,19 @@
+{
+  "name": "skyfall-desktop",
+  "version": "0.1.0",
+  "description": "Skyfall Windows-first desktop shell (Electron + koffi Win32 + native C# UIA + Freefall Brain)",
+  "main": "src/main.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "smoke": "node scripts/smoke-e2e.js"
+  },
+  "dependencies": {
+    "koffi": "^3.5.0",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
+  }
+}

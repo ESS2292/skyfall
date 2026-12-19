@@ -1,0 +1,21 @@
+{
+  "name": "skyfall",
+  "displayName": "Skyfall for Antigravity",
+  "version": "2.5.0",
+  "description": "Zero-token Windows desktop & browser automation for Antigravity: deep native UIA, built-in Windows OCR Lane 1.5, background Chrome/Edge/Brave DOM & tab control, passive screen watchers, local playbooks, and a native Control Panel.",
+  "author": {
+    "name": "Emilio",
+    "url": "https://github.com/ESS2292"
+  },
+  "homepage": "https://github.com/ESS2292/skyfall",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ESS2292/skyfall"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Skyfall Control Panel",
+    "Close duplicate browser tabs and keep only the first 3",
+    "What is on my screen right now?"
+  ]
+}

@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';" />
+  <title>Skyfall</title>
+  <link rel="stylesheet" href="./bar.css" />
+</head>
+<body>
+  <div id="shell" class="shell state-idle">
+    <!-- Antigravity-Styled Floating Composer Row -->
+    <div class="bar-row">
+      <div class="drag-grip" title="Drag to move Skyfall">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.5L20 19.5L12 15.2L4 19.5L12 2.5Z" fill="currentColor" />
+          </svg>
+        </span>
+        <span id="status-dot" class="dot offline"></span>
+        <span class="brand">Skyfall</span>
+      </div>
+
+      <div class="input-wrap">
+        <input
+          id="prompt-input"
+          type="text"
+          placeholder="Type a Skyfall command (or talk in Antigravity)…"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <canvas id="wave-canvas" class="hidden" width="48" height="20" title="Voice level"></canvas>
+        <button id="send-btn" class="send-btn" title="Send command (Enter)" type="button" aria-label="Send">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+        </button>
+      </div>
+
+      <div class="actions">
+        <button id="mic-btn" class="icon-btn" title="Voice lives in Antigravity (click to switch to Antigravity)" type="button" aria-label="Switch to Antigravity voice">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+        </button>
+        <button id="live-btn" class="pill-btn" title="Switch to Antigravity for Live Voice Call" type="button">
+          <span class="live-dot"></span>Antigravity Voice
+        </button>
+        <button id="stop-btn" class="stop-btn" title="Stop everything immediately (or press Esc twice)" type="button">Stop</button>
+        <button id="center-btn" class="icon-btn" title="AI plans, shortcuts &amp; settings" type="button" aria-label="Open menu">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Plain-English Mode & Connected AI Plan Strip -->
+    <div class="meta-row">
+      <div class="mode-group" role="group" aria-label="How Skyfall acts">
+        <button class="mode-btn" data-mode="dry-run" type="button" title="Shows what Skyfall would do without clicking">Preview</button>
+        <button class="mode-btn active" data-mode="background" type="button" title="Clicks buttons in the background without moving your mouse">Hands-Free</button>
+        <button class="mode-btn" data-mode="drive" type="button" title="Controls your mouse &amp; keyboard — move or type anytime to take over">Full Control</button>
+        <button class="mode-btn" data-mode="guide" type="button" title="Spotlights where to click while you stay in control">Guide Me</button>
+      </div>
+
+      <div class="status-pills">
+        <button id="shield-pill" class="status-pill shield" type="button" title="Privacy protection status — click for Privacy &amp; Settings">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span id="shield-label">Protected</span>
+        </button>
+        <button id="plan-pill" class="status-pill plan cta" type="button" title="Choose or switch your connected AI subscription">
+          <span id="plan-dot" class="plan-dot"></span>
+          <span id="plan-label">Connect Your AI</span>
+          <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Quick Action Chips -->
+    <div id="quick-row" class="quick-row">
+      <button id="chip-tour" class="chip" type="button">Quick Tour</button>
+      <button id="chip-numbers" class="chip" type="button">Label Screen</button>
+      <button id="chip-browser" class="chip" type="button">Browser Helper</button>
+      <button id="chip-activity" class="chip subtle" type="button">
+        <span id="chip-speed">Instant · Ready</span>
+      </button>
+    </div>
+
+    <!-- 1-Click Detected Subscription Welcome Banner (Privacy-First Consent) -->
+    <div id="welcome-banner" class="welcome-banner hidden">
+      <div class="welcome-head">
+        <div>
+          <div class="welcome-title">Your existing AI plans are ready</div>
+          <div class="welcome-sub">Connect in one click — zero API keys or extra charges.</div>
+        </div>
+        <button id="welcome-dismiss" class="ghost-btn compact" type="button">Keep Demo</button>
+      </div>
+      <div id="welcome-actions" class="welcome-actions"></div>
+    </div>
+
+    <!-- Friendly Reply Card -->
+    <div id="reply-box" class="reply-box hidden">
+      <div id="reply-text" class="reply-text"></div>
+      <button id="reply-close" class="reply-close" title="Dismiss" type="button" aria-label="Dismiss">&times;</button>
+    </div>
+
+    <!-- Clean 4-Tab Panel -->
+    <div id="command-center" class="drawer hidden">
+      <div class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="ai" type="button" role="tab">Your AI</button>
+        <button class="tab-btn" data-tab="shortcuts" type="button" role="tab">Shortcuts</button>
+        <button class="tab-btn" data-tab="activity" type="button" role="tab">Activity</button>
+        <button class="tab-btn" data-tab="settings" type="button" role="tab">Privacy &amp; Settings</button>
+      </div>
+
+      <!-- TAB 1: Your AI Subscriptions (+ Collapsible Advanced API Keys) -->
+      <div class="tab-panel" data-panel="ai">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Connect Your Existing Subscription</div>
+            <div class="section-sub">Use Gemini (Antigravity), Claude, ChatGPT, Copilot, or local Ollama — no API keys required.</div>
+          </div>
+          <button id="refresh-subs-btn" class="ghost-btn" type="button" title="Re-check signed-in plans">Refresh</button>
+        </div>
+
+        <div id="plan-grid" class="plan-grid">
+          <div class="empty-note">Checking your signed-in AI plans…</div>
+        </div>
+
+        <details id="advanced-keys" class="advanced-box">
+          <summary>Advanced: Use an API key or custom model</summary>
+          <div class="advanced-body">
+            <div class="adv-note">Optional — only needed if you prefer pay-as-you-go API billing. Keys are encrypted and stored only on this PC.</div>
+            <div class="key-row">
+              <select id="key-provider">
+                <option value="gemini">Google Gemini</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openai">OpenAI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="vercel">Vercel AI Gateway</option>
+              </select>
+              <input id="key-value" type="password" placeholder="Paste API key (encrypted on this PC)" />
+              <button id="key-save-btn" class="secondary-btn" type="button">Save Key</button>
+            </div>
+            <div id="key-status" class="muted-line"></div>
+
+            <div class="grid-2">
+              <label class="field">
+                <span>Model Preset</span>
+                <select id="provider-preset">
+                  <option value="fake:demo">Demo Mode (Offline)</option>
+                  <option value="agy:gemini-4-hydrogen-low">Google Gemini (Antigravity) · Hydrogen Fast</option>
+                  <option value="agy:gemini-4-carbon-medium">Google Gemini (Antigravity) · Carbon Balanced</option>
+                  <option value="agy:gemini-4-neon-medium">Google Gemini (Antigravity) · Neon Smartest</option>
+                  <option value="agy:gemini-4-neon-high">Google Gemini (Antigravity) · Neon High</option>
+                  <option value="gemini-sub:auto">Google Gemini Subscription · Auto</option>
+                  <option value="claude-sub:haiku">Claude Subscription · Fast</option>
+                  <option value="chatgpt:">ChatGPT Subscription · Auto</option>
+                  <option value="copilot-sub:auto">GitHub Copilot · Auto</option>
+                  <option value="gemini:gemini-2.5-flash">Google API · Gemini 2.5 Flash</option>
+                  <option value="openai:gpt-5.4">OpenAI API · GPT-5.4</option>
+                  <option value="anthropic:claude-haiku-4-5">Anthropic API · Claude Haiku</option>
+                  <option value="anthropic:claude-sonnet-4-5">Anthropic API · Claude Sonnet</option>
+                  <option value="openrouter:anthropic/claude-haiku-4.5">OpenRouter · Claude Haiku</option>
+                  <option value="deepseek:deepseek-chat">DeepSeek API</option>
+                  <option value="custom">Custom model…</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Exact Model ID</span>
+                <input id="provider-custom" type="text" placeholder="e.g. agy:gemini-4-hydrogen-low" />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label class="field">
+                <span>Voice Transcription</span>
+                <select id="stt-select">
+                  <option value="agy:gemini-4-hydrogen-low">Antigravity Voice (Google Plan · Free)</option>
+                  <option value="off">Off (or Live Voice)</option>
+                  <option value="openai:gpt-4o-mini-transcribe">OpenAI Transcribe</option>
+                  <option value="whisper-local">Local Whisper (Private)</option>
+                  <option value="parakeet:v3">On-Device Parakeet</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Safety Checker</span>
+                <select id="decider-select">
+                  <option value="local">Built-in Local Safety (Free)</option>
+                  <option value="openai:gpt-5.4-mini">OpenAI Safety Check</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="adv-footer">
+              <button id="apply-reconnect-btn" class="primary-btn" type="button">Connect Custom Model</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- TAB 2: Shortcuts -->
+      <div class="tab-panel hidden" data-panel="shortcuts">
+        <div class="section-head">
+          <div>
+            <div class="section-title">One-Click Shortcuts</div>
+            <div class="section-sub">Record a routine once, then replay it anytime in milliseconds.</div>
+          </div>
+        </div>
+        <div class="inline-row">
+          <input id="wf-name" type="text" placeholder="Shortcut name (e.g. morning setup)" />
+          <button id="wf-record-btn" class="primary-btn" type="button">Record Steps</button>
+        </div>
+        <div class="list-box" id="wf-list"></div>
+      </div>
+
+      <!-- TAB 3: Activity -->
+      <div class="tab-panel hidden" data-panel="activity">
+        <div class="stat-grid">
+          <div class="stat-card"><div class="stat-val" id="m-zero">100%</div><div class="stat-lbl">Handled Instantly</div></div>
+          <div class="stat-card"><div class="stat-val" id="m-p50">0 ms</div><div class="stat-lbl">Typical Speed</div></div>
+          <div class="stat-card"><div class="stat-val" id="m-saved">$0.00</div><div class="stat-lbl">Est. Saved</div></div>
+          <div class="stat-card"><div class="stat-val" id="m-time">0.0 s</div><div class="stat-lbl">Time Saved</div></div>
+        </div>
+        <div class="list-box" id="timeline-list">
+          <div class="empty-note">Your recent actions will appear here. Try clicking "Quick Tour" or "Label Screen".</div>
+        </div>
+      </div>
+
+      <!-- TAB 4: Privacy & Settings -->
+      <div class="tab-panel hidden" data-panel="settings">
+        <div class="grid-2">
+          <label class="field">
+            <span>Active Screen</span>
+            <select id="display-select">
+              <option value="auto">Follow my active window</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Single-App Privacy Lock</span>
+            <div class="inline-row tight">
+              <select id="private-app-select" class="flex-1">
+                <option value="">All apps (passwords hidden)</option>
+              </select>
+              <button id="refresh-win-btn" class="ghost-btn compact" type="button" title="Refresh open apps">↻</button>
+            </div>
+          </label>
+        </div>
+
+        <div class="switch-list">
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">Auto-pause for sensitive apps</div>
+              <div class="switch-sub">Pauses automatically on 1Password, Bitwarden, KeePass &amp; Windows security prompts.</div>
+            </div>
+            <input id="chk-shield" type="checkbox" class="toggle-input" checked />
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">Ask before high-risk actions</div>
+              <div class="switch-sub">Always asks you before sending messages, deleting files, paying, or closing apps.</div>
+            </div>
+            <input id="chk-confirm" type="checkbox" class="toggle-input" checked />
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">Responses: Antigravity Voice Only</div>
+              <div class="switch-sub">Skyfall Desktop local TTS &amp; mic are permanently off so Antigravity owns all voice calls cleanly.</div>
+            </div>
+            <input id="chk-speak" type="checkbox" class="toggle-input" disabled />
+          </label>
+
+          <div class="switch-row">
+            <div>
+              <div class="switch-title">Antigravity Voice Persona</div>
+              <div class="switch-sub">Voice used by Gemini Live &amp; Gemini Neural TTS replies.</div>
+            </div>
+            <select id="voice-select">
+              <option value="Kore">Kore (Calm &amp; Clear)</option>
+              <option value="Puck">Puck (Upbeat)</option>
+              <option value="Zephyr">Zephyr (Bright)</option>
+              <option value="Aoede">Aoede (Smooth)</option>
+              <option value="Charon">Charon (Deep)</option>
+              <option value="Fenrir">Fenrir (Crisp)</option>
+            </select>
+          </div>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">Allow Full Control mode</div>
+              <div class="switch-sub">Lets Skyfall move your mouse &amp; type — move or press Esc twice to take over instantly.</div>
+            </div>
+            <input id="chk-drive" type="checkbox" class="toggle-input" />
+          </label>
+
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">Allow PowerShell commands</div>
+              <div class="switch-sub">Run fast local commands starting with "!" — always requires your approval first.</div>
+            </div>
+            <input id="chk-shell" type="checkbox" class="toggle-input" checked />
+          </label>
+        </div>
+
+        <div class="helper-card">
+          <div class="helper-head">
+            <div>
+              <div class="switch-title">Browser Helper</div>
+              <div class="switch-sub">Lets Skyfall click web buttons accurately without guessing pixels.</div>
+            </div>
+            <span id="browser-status" class="mini-pill muted">Not connected</span>
+          </div>
+          <div class="inline-row">
+            <button id="cdp-launch-chrome" class="secondary-btn" type="button">Open Connected Chrome</button>
+            <button id="cdp-launch-edge" class="secondary-btn" type="button">Open Connected Edge</button>
+            <button id="cdp-scan-btn" class="ghost-btn" type="button">Check Tabs</button>
+          </div>
+          <div id="cdp-list" class="mini-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="./bar.js"></script>
+</body>
+</html>

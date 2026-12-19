@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none';" />
+  <title>Skyfall Approval</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      padding: 6px;
+      font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      color: #fdfdfe;
+      user-select: none;
+    }
+    .panel {
+      width: 100%;
+      height: 100%;
+      background: linear-gradient(180deg, rgba(20, 22, 27, 0.99), rgba(18, 19, 23, 0.99));
+      border: 1px solid rgba(253, 214, 99, 0.55);
+      border-radius: 16px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 24px 52px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    }
+    .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .hdr-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #fdd663;
+    }
+    .hdr-sub {
+      font-size: 11.5px;
+      color: #7d818e;
+      margin-top: 2px;
+    }
+    .app-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(138, 180, 248, 0.13);
+      color: #a8c7fa;
+      border: 1px solid rgba(138, 180, 248, 0.32);
+      white-space: nowrap;
+    }
+    .warn {
+      font-size: 11.5px;
+      color: #f28b82;
+      background: rgba(242, 139, 130, 0.12);
+      border: 1px solid rgba(242, 139, 130, 0.34);
+      border-radius: 10px;
+      padding: 6px 10px;
+      display: none;
+    }
+    .summary {
+      flex: 1;
+      overflow-y: auto;
+      background: #0d0e12;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 11px;
+      padding: 11px 13px;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: #fdfdfe;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .timer {
+      font-size: 11.5px;
+      color: #7d818e;
+    }
+    .btns {
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      font-family: inherit;
+      border: none;
+      border-radius: 9px;
+      padding: 8px 15px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #deny-btn {
+      background: #23262f;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #fdfdfe;
+    }
+    #deny-btn:hover { background: #2b2f3a; }
+    #allow-btn {
+      background: #8ab4f8;
+      color: #0d1117;
+    }
+    #allow-btn:hover { background: #a8c7fa; }
+    #allow-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <div class="hdr">
+      <div>
+        <div class="hdr-title">Approve This Action?</div>
+        <div class="hdr-sub">Review carefully before Skyfall proceeds.</div>
+      </div>
+      <span id="app-pill" class="app-pill">Active window</span>
+    </div>
+    <div id="hidden-warn" class="warn">Heads up: hidden characters were found and revealed in brackets below.</div>
+    <div id="summary" class="summary"></div>
+    <div class="footer">
+      <span id="timer" class="timer">Auto-cancels in 24s</span>
+      <div class="btns">
+        <button id="deny-btn" type="button">Cancel (Esc)</button>
+        <button id="allow-btn" type="button" disabled>Allow Once</button>
+      </div>
+    </div>
+  </div>
+  <script src="./approval.js"></script>
+</body>
+</html>

@@ -1,0 +1,3194 @@
+"use strict";
+
+/**
+ * Skyfall Apex (v2) — Electron Main Process Coordinator (Windows-First).
+ * Integrates:
+ *  - Multi-Monitor 60Hz Click-Through Overlays (one per connected display, WDA_EXCLUDEFROMCAPTURE)
+ *  - 5-Lane Hybrid Router (L0 Instant/Workflows, L1 Fuzzy UIA, L2 Live Browser CDP, L3 Confirmed Shell, L4 Vision Brain)
+ *  - Privacy Shield (auto-pauses capture on 1Password/Bitwarden/KeePass/UAC + pixel password blackout)
+ *  - Six-Clock Latency & Savings Telemetry + Parameterized Workflow Recorder/Replay
+ *  - Hardened Local Python Brain (WebSocket + mutual HMAC-SHA256 + MCP server)
+ *  - Global Ctrl+Space toggle + Esc×2 kill switch + Drive-mode user takeover monitor
+ */
+
+const {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  clipboard,
+  desktopCapturer,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  screen,
+  session,
+  shell,
+  safeStorage,
+} = require("electron");
+const http = require("node:http");
+const path = require("node:path");
+
+// Zero audio render/capture contention: Skyfall Desktop is a completely silent background engine.
+// All spoken responses and microphone input live natively inside Antigravity.
+app.commandLine.appendSwitch("mute-audio");
+app.commandLine.appendSwitch("disable-speech-api");
+
+const { AtlasMemoryClient } = require("./atlas-memory");
+const { BrainClient } = require("./brain-client");
+const { actActiveTab, discoverTabs, inspectActiveTab, launchCdpBrowser } = require("./cdp-lane");
+const { DesktopBridge } = require("./desktop-bridge");
+const { normalizeDisplay, physicalToOverlayCss, pickDisplayForRect } = require("./displays");
+const { CommandExecutor, mapFrameToScreen } = require("./executor");
+const { ExtensionBridge } = require("./extension-bridge");
+const { revealHiddenChars } = require("./guard");
+const { MetricsTracker } = require("./metrics");
+const { NativeMessagingInstaller } = require("./native-messaging");
+const { AudioController, ClipboardEngine, FrameDiffGate, OnDemandCapturePump, RoutineScheduler, WorkspaceManager } = require("./os-power");
+const { runParallelBatch, splitCompoundCommand } = require("./parallel-runner");
+const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
+const { classifyCommand } = require("./router");
+const { SecretRelayEngine } = require("./secret-relay");
+const { SettingsStore } = require("./secrets");
+const { checkShellCommand, executeConfirmedShell } = require("./shell-lane");
+const {
+  detectAllSubscriptions,
+  findAgyBin,
+  formatPlanLabel,
+  isSubscriptionSpec,
+  launchSubscriptionSignIn,
+  openVisiblePowerShell,
+  resolveAutoConnectProvider,
+} = require("./subscriptions");
+const { UiaClient } = require("./uia-client");
+const { ScreenWatcher } = require("./watcher");
+const { createWin32Driver } = require("./win32");
+const { WorkflowStore } = require("./workflows");
+
+const SMOKE_MODE = process.argv.includes("--smoke");
+
+let win32 = null;
+let uia = null;
+let brain = null;
+let executor = null;
+let store = null;
+let workflows = null;
+let metrics = null;
+let tray = null;
+let desktopBridge = null;
+let extensionBridge = null;
+let atlasMemory = null;
+let workspaces = null;
+let audioCtrl = null;
+let clipboardEngine = null;
+let routineScheduler = null;
+let frameDiffGate = null;
+let l4CapturePump = null;
+let secretRelay = null;
+let screenWatcher = null;
+let nativeMessaging = null;
+let lastRendererFrameAt = 0;
+let bridgeReplyCollector = null;
+
+let barWin = null;
+let approvalWin = null;
+const overlayWindows = new Map(); // displayId -> { win, display }
+
+let pendingConfirm = null; // { confirmId, openedAt, timer, summary, resolveLocal }
+let activeMode = "background";
+let currentLabel = "Idle";
+let activeTask = null;
+let lastUiaSnapshot = null;
+let lastFrameMapping = null;
+let lastCapturedFrame = null;
+let activeDisplay = null;
+let autoPrivacyShieldState = { shielded: false, reason: null };
+let manualShieldPaused = false;
+let privacyShieldState = {
+  shielded: false,
+  paused: false,
+  autoShielded: false,
+  shieldEnabled: true,
+  reason: null,
+};
+let uiaPollTimer = null;
+let keyPollTimer = null;
+let lastEscDown = false;
+let lastEscTapAt = 0;
+let isBusy = false;
+let brainTaskActive = false;
+let sessionTargetApp = null;
+let sessionIsLocal = false;
+let numbersVisible = false;
+let lastSubscriptions = null;
+let subscriptionsDetectInFlight = null;
+let connectInFlight = null;
+
+async function detectSubscriptionsCoalesced() {
+  if (!subscriptionsDetectInFlight) {
+    subscriptionsDetectInFlight = detectAllSubscriptions()
+      .then((subs) => {
+        lastSubscriptions = subs;
+        return subs;
+      })
+      .finally(() => {
+        subscriptionsDetectInFlight = null;
+      });
+  }
+  return subscriptionsDetectInFlight;
+}
+
+function hardenWindow(win) {
+  win.webContents.on("will-navigate", (ev) => ev.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.setAudioMuted(true);
+  win.setContentProtection(true);
+  if (win32) {
+    try {
+      win32.excludeWindowFromCapture(win.getNativeWindowHandle());
+    } catch {}
+  }
+}
+
+function getEffectiveShieldState() {
+  const cfg = store ? store.getAll() : { privacyShield: true };
+  const autoShielded = Boolean(autoPrivacyShieldState && autoPrivacyShieldState.shielded);
+  const paused = Boolean(manualShieldPaused);
+  const shielded = paused || autoShielded;
+  const reason = paused
+    ? "Paused by user (Privacy Shield)"
+    : autoShielded
+      ? autoPrivacyShieldState.reason
+      : null;
+  return {
+    shielded,
+    paused,
+    autoShielded,
+    shieldEnabled: cfg.privacyShield !== false,
+    reason,
+  };
+}
+
+function syncShieldToBrain(snap = lastUiaSnapshot) {
+  if (!brain || !brain.verified) return;
+  const cfg = store ? store.getAll() : {};
+  const ptr = win32 ? win32.getCursorPos() : { x: 0, y: 0 };
+  const statePayload = {
+    held: win32 ? win32.heldNames() : [],
+    frontmost_app: (snap && snap.appName) || null,
+    pointer: ptr,
+    drive_consent: Boolean(cfg.driveConsent),
+  };
+  if (privacyShieldState.shielded && privacyShieldState.reason) {
+    const cleanReason = String(privacyShieldState.reason)
+      .replace(/[\x00-\x1f\x7f]/g, " ")
+      .trim()
+      .slice(0, 180);
+    if (cleanReason) statePayload.frames_held = cleanReason;
+  }
+  brain.sendClientState(statePayload);
+}
+
+function sendBar(event) {
+  if (bridgeReplyCollector && event && event.type === "say" && event.text) {
+    bridgeReplyCollector.push(String(event.text));
+  }
+  if (barWin && !barWin.isDestroyed()) {
+    barWin.webContents.send("bar:event", event);
+  }
+}
+
+function getNormalizedDisplays() {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d, idx) => normalizeDisplay({ ...d, isPrimary: d.id === primaryId }, idx));
+}
+
+function resolveCurrentDisplay() {
+  const all = getNormalizedDisplays();
+  const target = store ? store.getAll().displayTarget : "auto";
+  if (target && target !== "auto") {
+    const exact = all.find((d) => String(d.id) === String(target));
+    if (exact) return exact;
+  }
+  if (lastUiaSnapshot && lastUiaSnapshot.frame) {
+    return pickDisplayForRect(all, lastUiaSnapshot.frame);
+  }
+  return all.find((d) => d.isPrimary) || all[0];
+}
+
+function getVisualConfig(cfg = store ? store.getAll() : {}) {
+  return {
+    edgeGlow: cfg.edgeGlow !== false,
+    statusPill: cfg.statusPill !== false,
+    cursorSpeed: cfg.cursorSpeed === "deliberate" ? "deliberate" : "fast",
+    tokenMode: cfg.tokenMode === "balanced" || cfg.tokenMode === "max" ? cfg.tokenMode : "eco",
+  };
+}
+
+function broadcastVisualConfig() {
+  const visuals = getVisualConfig();
+  for (const [, { win }] of overlayWindows) {
+    if (!win.isDestroyed()) {
+      win.webContents.send("overlay:cmd", { kind: "visual_config", ...visuals });
+    }
+  }
+}
+
+let aiCursorActiveUntil = 0;
+let lastPolledMouse = null;
+
+function createAllOverlays() {
+  for (const [, entry] of overlayWindows) {
+    try {
+      if (!entry.win.isDestroyed()) entry.win.close();
+    } catch {}
+  }
+  overlayWindows.clear();
+
+  const displays = getNormalizedDisplays();
+  for (const d of displays) {
+    const win = new BrowserWindow({
+      x: d.logicalX,
+      y: d.logicalY,
+      width: d.logicalWidth,
+      height: d.logicalHeight,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: false,
+      focusable: false,
+      skipTaskbar: true,
+      hasShadow: false,
+      alwaysOnTop: true,
+      show: true,
+      webPreferences: {
+        preload: path.join(__dirname, "preload-overlay.js"),
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+      },
+    });
+    win.setAlwaysOnTop(true, "screen-saver");
+    win.setIgnoreMouseEvents(true, { forward: true });
+    hardenWindow(win);
+    win.loadFile(path.join(__dirname, "..", "ui", "overlay.html"));
+    win.webContents.once("did-finish-load", () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send("overlay:cmd", { kind: "visual_config", ...getVisualConfig() });
+      }
+    });
+    overlayWindows.set(d.id, { win, display: d });
+  }
+  activeDisplay = resolveCurrentDisplay();
+}
+
+/**
+ * Routes a physical-pixel overlay command to the exact monitor overlay that owns those pixels,
+ * converting global physical coordinates to local overlay CSS pixels.
+ */
+function sendOverlay(cmd) {
+  if (!cmd) return;
+  if (cmd.kind === "visual_config" || cmd.kind === "human_override") {
+    for (const [, { win }] of overlayWindows) {
+      if (!win.isDestroyed()) win.webContents.send("overlay:cmd", cmd);
+    }
+    if (cmd.kind === "human_override") aiCursorActiveUntil = 0;
+    return;
+  }
+  if (cmd.kind === "ambient") {
+    const targetDisp = activeDisplay || resolveCurrentDisplay();
+    for (const [id, { win }] of overlayWindows) {
+      if (win.isDestroyed()) continue;
+      if (!targetDisp || id === targetDisp.id || cmd.state === "idle" || cmd.state === "clear") {
+        win.webContents.send("overlay:cmd", cmd);
+      } else {
+        win.webContents.send("overlay:cmd", { kind: "ambient", state: "idle" });
+      }
+    }
+    return;
+  }
+  if (cmd.kind === "draw" && (cmd.op === "clear" || cmd.op === "erase")) {
+    for (const [, { win }] of overlayWindows) {
+      if (!win.isDestroyed()) win.webContents.send("overlay:cmd", cmd);
+    }
+    return;
+  }
+
+  if (cmd.kind === "numbers") {
+    const elems = Array.isArray(cmd.elements) ? cmd.elements : [];
+    for (const [, { win, display }] of overlayWindows) {
+      if (win.isDestroyed()) continue;
+      const localElems = elems
+        .filter((e) => e.cx >= display.originX && e.cx <= display.originX + display.screenWidth && e.cy >= display.originY && e.cy <= display.originY + display.screenHeight)
+        .map((e) => {
+          const p = physicalToOverlayCss(e.cx, e.cy, display);
+          return { n: e.n, cx: p.x, cy: p.y };
+        });
+      win.webContents.send("overlay:cmd", { kind: "numbers", elements: localElems });
+    }
+    return;
+  }
+
+  const all = getNormalizedDisplays();
+  let refRect = null;
+  if (cmd.rect) refRect = cmd.rect;
+  else if (typeof cmd.x === "number" && typeof cmd.y === "number") refRect = { x: cmd.x, y: cmd.y, w: 2, h: 2 };
+  else if (typeof cmd.x2 === "number" && typeof cmd.y2 === "number") refRect = { x: cmd.x2, y: cmd.y2, w: 2, h: 2 };
+
+  const targetDisp = refRect ? pickDisplayForRect(all, refRect) : activeDisplay || all[0];
+  if (!targetDisp) return;
+  const entry = overlayWindows.get(targetDisp.id);
+  if (!entry || entry.win.isDestroyed()) return;
+
+  // Hide cursor on other monitors when cursor jumps to a new monitor
+  if (cmd.kind === "cursor") {
+    if (cmd.state && cmd.state !== "idle" && cmd.state !== "done" && cmd.state !== "paused") {
+      aiCursorActiveUntil = Date.now() + 5500;
+      try {
+        lastPolledMouse = win32 ? win32.getCursorPos() : null;
+      } catch {}
+    } else if (cmd.state === "idle") {
+      aiCursorActiveUntil = 0;
+    }
+    if (typeof cmd.x === "number") {
+      for (const [id, other] of overlayWindows) {
+        if (id !== targetDisp.id && !other.win.isDestroyed()) {
+          other.win.webContents.send("overlay:cmd", { kind: "hide_cursor" });
+        }
+      }
+    }
+  }
+
+  const localCmd = { ...cmd };
+  const convPt = (px, py) => physicalToOverlayCss(px, py, targetDisp);
+  const scale = targetDisp.scale || 1;
+  if (typeof cmd.x === "number" && typeof cmd.y === "number") {
+    const p = convPt(cmd.x, cmd.y);
+    localCmd.x = p.x;
+    localCmd.y = p.y;
+  }
+  if (typeof cmd.r === "number") localCmd.r = cmd.r / scale;
+  if (typeof cmd.x1 === "number" && typeof cmd.y1 === "number") {
+    const p1 = convPt(cmd.x1, cmd.y1);
+    localCmd.x1 = p1.x;
+    localCmd.y1 = p1.y;
+  }
+  if (typeof cmd.x2 === "number" && typeof cmd.y2 === "number") {
+    const p2 = convPt(cmd.x2, cmd.y2);
+    localCmd.x2 = p2.x;
+    localCmd.y2 = p2.y;
+  }
+  if (cmd.rect) {
+    const p = convPt(cmd.rect.x, cmd.rect.y);
+    localCmd.rect = { x: p.x, y: p.y, w: cmd.rect.w / scale, h: cmd.rect.h / scale };
+  }
+  if (Array.isArray(cmd.points)) {
+    localCmd.points = cmd.points.map((pt) => convPt(pt.x, pt.y));
+  }
+  entry.win.webContents.send("overlay:cmd", localCmd);
+}
+
+function createBarWindow() {
+  const d = screen.getPrimaryDisplay();
+  const width = 636;
+  const height = 148;
+  barWin = new BrowserWindow({
+    x: Math.round(d.workArea.x + (d.workArea.width - width) / 2),
+    y: d.workArea.y + 16,
+    width,
+    height,
+    icon: path.join(__dirname, "..", "assets", "skyfall.ico"),
+    frame: false,
+    transparent: true,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload-bar.js"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+  barWin.setAlwaysOnTop(true, "pop-up-menu");
+  hardenWindow(barWin);
+  barWin.loadFile(path.join(__dirname, "..", "ui", "bar.html"));
+}
+
+function createApprovalWindow() {
+  const d = screen.getPrimaryDisplay();
+  const width = 460;
+  const height = 300;
+  approvalWin = new BrowserWindow({
+    x: Math.round(d.workArea.x + (d.workArea.width - width) / 2),
+    y: Math.round(d.workArea.y + 132),
+    width,
+    height,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload-approval.js"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  approvalWin.setAlwaysOnTop(true, "screen-saver");
+  hardenWindow(approvalWin);
+  approvalWin.loadFile(path.join(__dirname, "..", "ui", "approval.html"));
+}
+
+function createTrayIcon() {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">` +
+    `<rect width="16" height="16" rx="4" fill="#0B1020"/>` +
+    `<path d="M2.5 12.5 L8 2.5 L13.5 12.5 L8 9.6 Z" fill="#38BDF8"/>` +
+    `</svg>`;
+  const icon = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`);
+  tray = new Tray(icon);
+  tray.setToolTip("Skyfall Engine — Silent Background Mode (Controlled from Antigravity)");
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: "Focus Antigravity",
+        click: () => {
+          if (uia) uia.focusApp({ query: "Antigravity", selfPid: process.pid }).catch(() => {});
+        },
+      },
+      { label: "Toggle Legacy Skyfall Bar (Ctrl+Space)", click: () => toggleBarVisibility() },
+      { label: "Toggle Privacy Shield Pause", click: () => handleBridgeSetShield({}) },
+      { label: "Run Live Demo", click: () => runShowcaseDemo() },
+      { label: "STOP All Actions (Esc × 2)", click: () => triggerHardStop("tray") },
+      { type: "separator" },
+      { label: "Quit Skyfall", click: () => app.quit() },
+    ])
+  );
+  tray.on("click", () => toggleBarVisibility());
+}
+
+function toggleBarVisibility() {
+  if (!barWin || barWin.isDestroyed()) return;
+  if (barWin.isVisible()) {
+    barWin.hide();
+    barWin.setSkipTaskbar(true);
+  } else {
+    barWin.setSkipTaskbar(false);
+    barWin.show();
+    barWin.focus();
+  }
+}
+
+function closePendingConfirm(approved, reason = "") {
+  if (!pendingConfirm) return;
+  const { confirmId, timer, resolveLocal } = pendingConfirm;
+  clearTimeout(timer);
+  pendingConfirm = null;
+  if (approvalWin && !approvalWin.isDestroyed()) approvalWin.hide();
+  if (resolveLocal) {
+    resolveLocal(Boolean(approved));
+  } else if (brain && brain.verified) {
+    brain.sendConfirmReply(confirmId, Boolean(approved));
+  }
+  sendBar({ type: "confirm.resolved", confirmId, approved: Boolean(approved), reason });
+}
+
+function openApprovalPrompt({ confirm_id, summary, countdown_s = 24, appLabel = null, resolveLocal = null }) {
+  closePendingConfirm(false, "superseded");
+  const ttlSec = Math.max(5, Math.min(Number(countdown_s) || 24, 30));
+  const vis = revealHiddenChars(summary || "");
+  const appName = appLabel || (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active window";
+
+  const timer = setTimeout(() => closePendingConfirm(false, "timeout"), ttlSec * 1000);
+  pendingConfirm = {
+    confirmId: String(confirm_id),
+    openedAt: Date.now(),
+    timer,
+    summary: vis.text,
+    resolveLocal,
+  };
+
+  if (approvalWin && !approvalWin.isDestroyed()) {
+    approvalWin.webContents.send("approval:prompt", {
+      confirmId: String(confirm_id),
+      appName,
+      summary: vis.text,
+      hasHidden: vis.hasHidden,
+      countdownSec: ttlSec,
+      settleMs: 450,
+    });
+    approvalWin.show();
+    approvalWin.focus();
+  }
+}
+
+function requestLocalApproval({ summary, appLabel = "Skyfall Local Guard", countdownSec = 24 }) {
+  return new Promise((resolve) => {
+    openApprovalPrompt({
+      confirm_id: `local_${Date.now()}`,
+      summary,
+      countdown_s: countdownSec,
+      appLabel,
+      resolveLocal: resolve,
+    });
+  });
+}
+
+function triggerHardStop(source = "escape") {
+  const released = executor ? executor.abort() : [];
+  isBusy = false;
+  brainTaskActive = false;
+  if (l4CapturePump) l4CapturePump.stop();
+  closePendingConfirm(false, "stopped");
+  sendOverlay({ kind: "draw", op: "clear" });
+  sendOverlay({ kind: "numbers", elements: [] });
+  sendOverlay({ kind: "cursor", state: "paused" });
+  numbersVisible = false;
+  if (brain && brain.verified) {
+    brain.sendInputNack(source === "user-input" ? "user-input" : "escape", [], released);
+    brain.stopLive();
+  }
+  sendBar({ type: "stopped", source, released });
+  return released;
+}
+
+function startGlobalKeyMonitor() {
+  if (!win32) return;
+  keyPollTimer = setInterval(() => {
+    try {
+      const escNow = win32.isEscapeDown();
+      if (escNow && !lastEscDown) {
+        const now = Date.now();
+        if (now - lastEscTapAt <= 1000) {
+          lastEscTapAt = 0;
+          triggerHardStop("escape");
+        } else {
+          lastEscTapAt = now;
+          sendOverlay({ kind: "draw", op: "clear" });
+          sendOverlay({ kind: "numbers", elements: [] });
+          numbersVisible = false;
+          sendBar({ type: "single_escape" });
+        }
+      }
+      lastEscDown = escNow;
+
+      if (isBusy && activeMode === "drive" && win32.isAnyUserKeyDown()) {
+        triggerHardStop("user-input");
+      }
+
+      // Instant Skyfall human-mouse-override fade when user moves physical mouse while AI cursor is visible
+      if (!isBusy && aiCursorActiveUntil > Date.now() && typeof win32.getCursorPos === "function") {
+        const pt = win32.getCursorPos();
+        if (pt && lastPolledMouse) {
+          const moved = Math.hypot(pt.x - lastPolledMouse.x, pt.y - lastPolledMouse.y);
+          if (moved > 28) {
+            aiCursorActiveUntil = 0;
+            sendOverlay({ kind: "human_override", detail: "Mouse moved" });
+          }
+        }
+        if (pt) lastPolledMouse = pt;
+      }
+    } catch {}
+  }, 40);
+}
+
+async function refreshUiaSnapshot() {
+  if (!uia) return null;
+  try {
+    const cfg = store.getAll();
+    const targetPid = cfg.captureMode === "app" && cfg.targetApp && cfg.targetApp.pid ? Number(cfg.targetApp.pid) : 0;
+    const snap = await uia.snapshot({ selfPid: process.pid, targetPid, maxElements: 96 });
+    if (snap && snap.ok) {
+      lastUiaSnapshot = snap;
+      activeDisplay = resolveCurrentDisplay();
+      autoPrivacyShieldState = evaluatePrivacyShield({
+        appName: snap.appName,
+        windowTitle: snap.windowTitle,
+        shieldEnabled: cfg.privacyShield !== false,
+        customBlockedApps: cfg.customBlockedApps || [],
+      });
+      privacyShieldState = getEffectiveShieldState();
+
+      if (executor) {
+        executor.setContext({
+          elements: snap.elements || [],
+          windowId: snap.windowId || "",
+          passwordRects: snap.passwordRects || [],
+        });
+      }
+      sendBar({
+        type: "uia.update",
+        appName: snap.appName || "",
+        windowTitle: snap.windowTitle || "",
+        elementCount: (snap.elements || []).length,
+        passwordRects: snap.passwordRects || [],
+        privateFrame: cfg.captureMode === "app" ? snap.frame : null,
+        shield: privacyShieldState,
+        activeDisplay,
+      });
+      if (numbersVisible) {
+        sendOverlay({ kind: "numbers", elements: (snap.elements || []).slice(0, 48) });
+      }
+      syncShieldToBrain(snap);
+      return snap;
+    }
+  } catch {}
+  return null;
+}
+
+function recordAndPushMetric(entry) {
+  metrics.record(entry);
+  sendBar({ type: "metrics.update", metrics: metrics.snapshot() });
+}
+
+async function runShowcaseDemo() {
+  const t0 = Date.now();
+  const snap = (await refreshUiaSnapshot()) || lastUiaSnapshot;
+  const elems = (snap && snap.elements) || [];
+  const d = activeDisplay || getNormalizedDisplays()[0];
+  const sample = elems[Math.min(2, elems.length - 1)] || {
+    n: 1,
+    title: "Active Control",
+    x: d.originX + Math.round(d.screenWidth * 0.38),
+    y: d.originY + Math.round(d.screenHeight * 0.3),
+    w: 180,
+    h: 48,
+    cx: d.originX + Math.round(d.screenWidth * 0.38) + 90,
+    cy: d.originY + Math.round(d.screenHeight * 0.3) + 24,
+  };
+
+  sendBar({ type: "say", text: "Skyfall Preview: ambient edge glow, glass cursor, frosted annotations, and background UIA." });
+  sendOverlay({ kind: "ambient", state: "working", label: "Skyfall · Active", detail: "Previewing visual layer", ttlMs: 4800 });
+  sendOverlay({ kind: "cursor", state: "working", x: sample.cx - 240, y: sample.cy + 150, label: "Gliding to target…" });
+  await new Promise((r) => setTimeout(r, 420));
+  sendOverlay({ kind: "cursor", state: "guide", x: sample.cx, y: sample.cy, ripple: true, label: `Found "${sample.title || "Control"}"` });
+  sendOverlay({
+    kind: "spotlight",
+    rect: { x: sample.x, y: sample.y, w: sample.w, h: sample.h },
+    label: `Skyfall Guide: "${sample.title || "Target"}" — click hands-free or move your mouse anytime to take over.`,
+    ttlMs: 4200,
+  });
+  sendOverlay({
+    kind: "draw",
+    op: "arrow",
+    x1: sample.cx - 180,
+    y1: sample.cy + 125,
+    x2: sample.cx - 18,
+    y2: sample.cy + 16,
+    color: "cyan",
+    ttlMs: 4200,
+  });
+  if (elems.length) {
+    sendOverlay({ kind: "numbers", elements: elems.slice(0, 20) });
+    setTimeout(() => {
+      if (!numbersVisible) sendOverlay({ kind: "numbers", elements: [] });
+    }, 4200);
+  }
+  setTimeout(() => {
+    sendOverlay({ kind: "cursor", state: "done", label: "Ready" });
+  }, 4250);
+  recordAndPushMetric({ lane: "L0", action: "skyfall preview", ok: true, elapsedMs: Date.now() - t0, detail: "Edge glow + glass cursor + spotlight" });
+  return { ok: true };
+}
+
+/**
+ * Master 5-Lane Dispatch Pipeline:
+ * Workflows -> L0 Instant -> L1 Fuzzy UIA -> L2 Live Browser CDP -> L3 Confirmed Shell -> L4 Vision Brain
+ */
+async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild = false } = {}) {
+  const clean = String(rawText || "").trim();
+  if (!clean) return { ok: false };
+  const t0 = Date.now();
+  const cfg = store.getAll();
+
+  // Compound command automatic parallel fan-out (`mute youtube tab; workspace coding; set volume 60`)
+  if (!fromWorkflow && !isBatchChild) {
+    const parts = splitCompoundCommand(clean);
+    if (parts.length > 1) {
+      const batchRes = await runParallelBatch(parts, {
+        classify: classifyCommand,
+        executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true }),
+      });
+      sendBar({ type: "say", text: batchRes.reply });
+      recordAndPushMetric({
+        lane: "L0",
+        action: clean,
+        ok: batchRes.ok || batchRes.partialOk,
+        elapsedMs: batchRes.elapsedMs,
+        detail: `${batchRes.succeeded}/${batchRes.total} (${batchRes.parallelCount} parallel)`,
+      });
+      return { ...batchRes, lane: "L0" };
+    }
+  }
+
+  if (!fromWorkflow && workflows && workflows.recording) {
+    workflows.recordStep(clean);
+  }
+
+  // 0) Saved Parameterized Workflow Replay (zero tokens!)
+  if (!fromWorkflow && workflows) {
+    const wfMatch = workflows.match(clean);
+    if (wfMatch) {
+      sendBar({ type: "say", text: `Running shortcut "${wfMatch.workflow.name}" (${wfMatch.resolvedSteps.length} step${wfMatch.resolvedSteps.length === 1 ? "" : "s"})…` });
+      for (const step of wfMatch.resolvedSteps) {
+        const r = await dispatchUserCommand(step, { fromWorkflow: true });
+        if (!r || !r.ok) return r;
+      }
+      return { ok: true, lane: "L0", workflow: wfMatch.workflow.name };
+    }
+  }
+
+  const route = classifyCommand(clean);
+
+  // Fail-closed when user paused desktop actions via Privacy Shield (except read-only tab list).
+  if (manualShieldPaused && !(route && route.kind === "browser_tabs_list")) {
+    const msg = "Skyfall is paused by Privacy Shield. Resume Privacy Shield to run desktop actions.";
+    sendBar({ type: "say", text: msg });
+    return { ok: false, lane: (route && route.lane) || "L0", error: "privacy_shield_paused" };
+  }
+
+  // ---------- Lane 0: Instant Local Execution (~1-15ms, $0) ----------
+  if (route && route.lane === "L0") {
+    if (route.kind === "showcase_demo") return runShowcaseDemo();
+
+    if (route.kind === "type_text") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        sendBar({ type: "say", text: `${modeWord}: would type "${route.text}"` });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: type` });
+        return { ok: true, lane: "L0" };
+      }
+      const escaped = route.text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const res = await executor.executeOne({ cmd_id: `type_${Date.now()}`, line: `type "${escaped}"` }, activeMode);
+      sendBar({ type: "say", text: res.ok ? `Typed "${route.text.slice(0, 40)}" (${Date.now() - t0} ms)` : `Blocked typing: ${res.error}` });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: "type" });
+      if (res.ok && workflows) workflows.recordRecentAction(clean, { lane: "L0", ok: true });
+      return { ok: res.ok, lane: "L0" };
+    }
+
+    if (route.kind === "workspace_list" || route.kind === "workspace_save" || route.kind === "workspace_apply") {
+      const wsRes = await handleBridgeWorkspaces({
+        action: route.kind.replace("workspace_", ""),
+        name: route.name || "",
+      });
+      const msg = (wsRes && wsRes.reply) || (wsRes && wsRes.ok ? `Workspaces: ${(wsRes.workspaces || []).map((w) => w.name).join(", ")}` : (wsRes && wsRes.error) || "Workspace failed");
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(wsRes && wsRes.ok), elapsedMs: Date.now() - t0, detail: msg });
+      if (wsRes && wsRes.ok && workflows) workflows.recordRecentAction(clean, { lane: "L0", ok: true });
+      return { ...(wsRes || { ok: false }), lane: "L0" };
+    }
+
+    if (route.kind === "audio_list" || route.kind === "audio_switch" || route.kind === "audio_volume" || route.kind === "audio_mute") {
+      const aRes = await handleBridgeAudio({
+        action: route.kind.replace("audio_", ""),
+        flow: route.flow,
+        query: route.query,
+        level: route.level,
+        muted: route.muted,
+      });
+      const msg = (aRes && aRes.reply) || (aRes && aRes.ok ? "Audio updated" : (aRes && aRes.error) || "Audio action failed");
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(aRes && aRes.ok), elapsedMs: Date.now() - t0, detail: msg });
+      if (aRes && aRes.ok && workflows) workflows.recordRecentAction(clean, { lane: "L0", ok: true });
+      return { ...(aRes || { ok: false }), lane: "L0" };
+    }
+
+    if (route.kind === "clipboard_op") {
+      const cRes = await handleBridgeClipboard({ action: route.action });
+      const msg = (cRes && cRes.reply) || (cRes && cRes.ok ? `${cRes.count || 0} clipboard items` : (cRes && cRes.error) || "Clipboard failed");
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(cRes && cRes.ok), elapsedMs: Date.now() - t0, detail: route.action });
+      return { ...(cRes || { ok: false }), lane: "L0" };
+    }
+
+    if (route.kind === "routine_op") {
+      const rRes = await handleBridgeRoutines(route);
+      const msg = (rRes && rRes.reply) || (rRes && rRes.ok ? `${(rRes.routines || []).length} scheduled routines` : (rRes && rRes.error) || "Routine error");
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(rRes && rRes.ok), elapsedMs: Date.now() - t0, detail: route.action });
+      return { ...(rRes || { ok: false }), lane: "L0" };
+    }
+
+    if (route.kind === "atlas_sync") {
+      const syncRes = route.action === "compile_recent"
+        ? await handleBridgeWorkflows({ action: "compile_recent", name: route.name })
+        : await handleBridgeAtlas({ action: "sync" });
+      const msg = (syncRes && syncRes.reply) || (syncRes && syncRes.ok ? "Synced workflows with Memory Atlas" : (syncRes && syncRes.error) || "Atlas sync failed");
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(syncRes && syncRes.ok), elapsedMs: Date.now() - t0, detail: route.action });
+      return { ...(syncRes || { ok: false }), lane: "L0" };
+    }
+
+    if (route.kind === "browser_tabs_list") {
+      const extRes = extensionBridge && extensionBridge.isConnected()
+        ? await extensionBridge.request("tabs.list", { currentWindowOnly: true })
+        : null;
+      const res = extRes && extRes.ok ? extRes : await uia.browserTabs({ browser: route.browser || "", selfPid: process.pid });
+      const tabs = res && res.ok && Array.isArray(res.tabs) ? res.tabs : [];
+      const msg = tabs.length
+        ? `${tabs.length} open browser tab${tabs.length === 1 ? "" : "s"}: ${tabs
+            .slice(0, 12)
+            .map((t) => `${t.index}. ${t.title}${t.selected ? " (active)" : ""}`)
+            .join(", ")}`
+        : "No open Chrome, Edge, or Brave tabs found.";
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: extRes && extRes.ok ? "L2" : "L0", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: `${tabs.length} tabs` });
+      return { ok: Boolean(res && res.ok), lane: extRes && extRes.ok ? "L2" : "L0", data: res };
+    }
+
+    if (route.kind === "browser_tabs_close") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        sendBar({ type: "say", text: `${modeWord}: would close browser tab(s) matching "${clean}"` });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: close tabs` });
+        return { ok: true, lane: "L0" };
+      }
+      const extRes = extensionBridge && extensionBridge.isConnected()
+        ? await extensionBridge.request("tabs.close", {
+            keepFirst: route.keepFirst,
+            index: route.index,
+            indices: route.indices,
+            activeOnly: route.activeOnly,
+            query: route.query,
+          })
+        : null;
+      const res =
+        extRes && extRes.ok
+          ? extRes
+          : await uia.closeBrowserTabs({
+              keepFirst: route.keepFirst,
+              index: route.index,
+              indices: route.indices,
+              activeOnly: route.activeOnly,
+              query: route.query,
+              browser: route.browser || "",
+              selfPid: process.pid,
+            });
+      let msg;
+      if (res && res.ok) {
+        const closed = Number(res.closedCount) || 0;
+        const titles = Array.isArray(res.closedTitles) ? res.closedTitles : [];
+        const remaining = Array.isArray(res.remainingTabs) ? res.remainingTabs.length : 0;
+        if (closed > 0) {
+          const preview = titles.slice(0, 4).join(", ") + (titles.length > 4 ? ", …" : "");
+          msg = `Closed ${closed} tab${closed === 1 ? "" : "s"} (${preview}). ${remaining} tab${remaining === 1 ? "" : "s"} remaining.`;
+        } else {
+          msg = `No tabs needed closing (${remaining} tab${remaining === 1 ? "" : "s"} open).`;
+        }
+      } else {
+        msg = `Couldn't close tabs: ${(res && res.error) || "no matching browser tabs found"}`;
+      }
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: msg });
+      return { ok: Boolean(res && res.ok), lane: "L0", data: res };
+    }
+
+    if (route.kind === "browser_tabs_select") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        sendBar({ type: "say", text: `${modeWord}: would switch browser tab (${clean})` });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: select tab` });
+        return { ok: true, lane: "L0" };
+      }
+      const res = await uia.selectBrowserTab({
+        index: route.index,
+        query: route.query,
+        browser: route.browser || "",
+        selfPid: process.pid,
+      });
+      const msg =
+        res && res.ok && res.tab
+          ? `Switched to tab #${res.tab.index}: ${res.tab.title}`
+          : `Couldn't switch browser tab: ${(res && res.error) || "tab not found"}`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: msg });
+      return { ok: Boolean(res && res.ok), lane: "L0", data: res };
+    }
+
+    if (route.kind === "show_numbers") {
+      const snap = await refreshUiaSnapshot();
+      numbersVisible = true;
+      const elems = (snap && snap.elements ? snap.elements : []).slice(0, 48);
+      sendOverlay({ kind: "numbers", elements: elems });
+      sendBar({ type: "say", text: `Labeled ${elems.length} buttons on screen. Type "click 3" or press Esc to hide.` });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${elems.length} buttons` });
+      return { ok: true, lane: "L0" };
+    }
+
+    if (route.kind === "clear_overlay") {
+      numbersVisible = false;
+      sendOverlay({ kind: "draw", op: "clear" });
+      sendOverlay({ kind: "numbers", elements: [] });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: "Cleared screen" });
+      return { ok: true, lane: "L0" };
+    }
+
+    if (route.kind === "focus_app") {
+      const res = await uia.focusApp({ query: route.query, selfPid: process.pid });
+      const msg = res.ok ? `Switched to ${res.appName} (${res.title})` : `Couldn't find an open window matching "${route.query}"`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: msg });
+      return { ok: Boolean(res.ok), lane: "L0" };
+    }
+
+    if (route.kind === "chord") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        sendBar({ type: "say", text: `${modeWord}: would press ${route.chord} (${route.label})` });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: ${route.chord}` });
+        return { ok: true, lane: "L0" };
+      }
+      const res = await executor.executeOne({ cmd_id: `l0_${Date.now()}`, line: `press ${route.chord}` }, activeMode);
+      sendBar({ type: "say", text: res.ok ? `${route.label} — done instantly (${Date.now() - t0} ms)` : `Blocked: ${res.error}` });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: route.chord });
+      return { ok: res.ok, lane: "L0" };
+    }
+
+    if (route.kind === "scroll") {
+      const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true, label: "Scroll here" });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: activeMode });
+        return { ok: true, lane: "L0" };
+      }
+      win32.scroll(route.dx, route.dy);
+      recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Scrolled` });
+      return { ok: true, lane: "L0" };
+    }
+
+    if (route.kind === "open") {
+      const res = await executor.executeOne({ cmd_id: `open_${Date.now()}`, line: `open "${route.target}"` }, activeMode === "guide" ? "background" : activeMode);
+      if (res.ok) {
+        sendBar({ type: "say", text: `Opened ${route.target} (${Date.now() - t0} ms)` });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: route.target });
+        return { ok: true, lane: "L0" };
+      }
+      // If not in local allowlist, fall through to Vision Brain or app focus!
+    }
+  }
+
+  // ---------- Lane 1: Native Windows UIA Zero-Mouse Grounding (~15-40ms, $0) ----------
+  if (route && route.lane === "L1") {
+    if (route.kind === "uia_number") {
+      numbersVisible = false;
+      sendOverlay({ kind: "numbers", elements: [] });
+      const res = await executor.executeOne({ cmd_id: `num_${Date.now()}`, line: `${route.action} #${route.n}` }, activeMode);
+      sendBar({ type: "say", text: res.ok ? `Clicked #${route.n} (${Date.now() - t0} ms)` : `Couldn't click #${route.n}: ${res.error}` });
+      recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: res.observed?.via || res.error });
+      return { ok: res.ok, lane: "L1" };
+    }
+
+    if (route.kind === "uia_point" || route.kind === "uia_click_named") {
+      await refreshUiaSnapshot();
+      const found = await uia.find({ query: route.query });
+      const top = found && found.ok && found.matches && found.matches[0];
+      if (top && top.score >= 70) {
+        if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
+          sendOverlay({ kind: "cursor", state: "working", x: top.cx, y: top.cy, ripple: true, label: `Here: "${top.title}"` });
+          sendOverlay({ kind: "spotlight", rect: { x: top.x, y: top.y, w: top.w, h: top.h }, label: `"${top.title}" (#${top.n})` });
+          sendBar({ type: "say", text: `Highlighted "${top.title}" on screen (${Date.now() - t0} ms).` });
+          recordAndPushMetric({ lane: "L1", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Highlighted "${top.title}"` });
+          return { ok: true, lane: "L1" };
+        }
+        if (route.risky && cfg.confirmations !== false) {
+          const ok = await requestLocalApproval({
+            summary: `Click "${top.title}" (${top.role}) in ${(lastUiaSnapshot && lastUiaSnapshot.appName) || "this app"}`,
+            appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+          });
+          if (!ok) {
+            sendBar({ type: "say", text: `Cancelled clicking "${top.title}".` });
+            return { ok: false, error: "denied" };
+          }
+        }
+        const res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+        sendBar({ type: "say", text: res.ok ? `Clicked "${top.title}" instantly (${Date.now() - t0} ms)` : `Couldn't click "${top.title}": ${res.error}` });
+        recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: top.title });
+        if (res.ok && atlasMemory && lastUiaSnapshot) {
+          atlasMemory.rememberAppHint(lastUiaSnapshot.appName, route.query, top.title, { role: top.role });
+        }
+        if (res.ok && workflows) workflows.recordRecentAction(clean, { lane: "L1", ok: true });
+        return { ok: res.ok, lane: "L1" };
+      }
+
+      // Auto-fallback from L1 UIA to L2 Browser Companion Extension (first!) or CDP!
+      if (route.kind === "uia_click_named" && activeMode !== "guide" && activeMode !== "dry-run") {
+        if (extensionBridge && extensionBridge.isConnected()) {
+          try {
+            const extRes = await extensionBridge.request("dom.act", { action: "click", query: route.query });
+            if (extRes && extRes.ok) {
+              sendBar({ type: "say", text: `Clicked "${extRes.matchedName || route.query}" via Browser Companion (${Date.now() - t0} ms · 0 tokens)` });
+              recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${extRes.matchedName || route.query}${extRes.cacheHit ? " (cache)" : ""}` });
+              return { ok: true, lane: "L2" };
+            }
+          } catch {}
+        }
+        try {
+          const cdpRes = await actActiveTab(cfg.cdpPort || 9222, { action: "click", query: route.query });
+          if (cdpRes && cdpRes.ok) {
+            sendBar({ type: "say", text: `Clicked "${cdpRes.matchedName || route.query}" in your browser (${Date.now() - t0} ms)` });
+            recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: cdpRes.matchedName || route.query });
+            return { ok: true, lane: "L2" };
+          }
+        } catch {}
+      }
+
+      // Lane 1.5: Built-in Windows WinRT OCR fallback (<40 ms, 0 tokens, 0 extra RAM) before escalating to L4 Vision Brain!
+      if (uia && !privacyShieldState.shielded && !manualShieldPaused) {
+        try {
+          const shot = await handleBridgeScreenshot();
+          if (shot && shot.ok && !shot.shielded && shot.jpegBase64) {
+            const d = activeDisplay || resolveCurrentDisplay();
+            const ocrRes = await uia.ocr({
+              jpegBase64: shot.jpegBase64,
+              query: route.query,
+              originX: d.originX,
+              originY: d.originY,
+              screenWidth: d.screenWidth,
+              screenHeight: d.screenHeight,
+            });
+            const oTop = ocrRes && ocrRes.ok && ocrRes.matches && ocrRes.matches[0];
+            if (oTop && oTop.score >= 72) {
+              if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
+                sendOverlay({ kind: "cursor", state: "working", x: oTop.cx, y: oTop.cy, ripple: true, label: `OCR: "${oTop.text}"` });
+                sendOverlay({ kind: "spotlight", rect: { x: oTop.x, y: oTop.y, w: oTop.w, h: oTop.h }, label: `OCR "${oTop.text}"` });
+                sendBar({ type: "say", text: `Highlighted "${oTop.text}" via Windows OCR (${Date.now() - t0} ms · 0 tokens).` });
+                recordAndPushMetric({ lane: "L1.5", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `OCR highlight "${oTop.text}"` });
+                return { ok: true, lane: "L1.5" };
+              }
+              if (route.risky && cfg.confirmations !== false) {
+                const ok = await requestLocalApproval({
+                  summary: `Click on-screen text "${oTop.text}" (Windows OCR) in ${(lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App"}`,
+                  appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+                });
+                if (!ok) {
+                  sendBar({ type: "say", text: `Cancelled clicking "${oTop.text}".` });
+                  return { ok: false, lane: "L1.5", error: "denied" };
+                }
+              }
+              if (activeMode === "drive" && cfg.driveConsent && !getEffectiveShieldState().shielded) {
+                await win32.borrowAndAct(oTop.cx, oTop.cy, (ix, iy) => win32.clickAt(ix, iy, "left", 1));
+                sendOverlay({ kind: "cursor", state: "working", x: oTop.cx, y: oTop.cy, ripple: true, label: `OCR: "${oTop.text}"` });
+                sendBar({ type: "say", text: `Clicked "${oTop.text}" via Windows OCR (${Date.now() - t0} ms · 0 tokens)` });
+                recordAndPushMetric({ lane: "L1.5", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `OCR "${oTop.text}"` });
+                if (workflows) workflows.recordRecentAction(clean, { lane: "L1.5", ok: true });
+                return { ok: true, lane: "L1.5" };
+              }
+            }
+          }
+        } catch {}
+      }
+      // Otherwise escalate seamlessly to Lane 4 (Vision Brain)!
+    }
+  }
+
+  // ---------- Lane 2: Everyday Chrome Companion Extension + Live Browser CDP (<20ms, 0 tokens!) ----------
+  if (route && route.lane === "L2") {
+    const port = cfg.cdpPort || 9222;
+    const extConnected = Boolean(extensionBridge && extensionBridge.isConnected());
+    try {
+      if (route.kind === "ext_close_duplicates") {
+        if (!extConnected) {
+          sendBar({ type: "say", text: "Load the Skyfall Browser Companion extension in Chrome (pair code in the Visuals view) to close duplicate tabs by URL in <15ms." });
+          return { ok: false, lane: "L2", error: "extension_not_connected" };
+        }
+        const res = await extensionBridge.request("tabs.close", { duplicates: true });
+        const msg = res && res.ok
+          ? res.closedCount > 0
+            ? `Closed ${res.closedCount} duplicate tab${res.closedCount === 1 ? "" : "s"} (${Date.now() - t0} ms · 0 tokens).`
+            : "No duplicate tabs found."
+          : `Couldn't close duplicates: ${(res && res.error) || "unknown error"}`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
+      }
+      if (route.kind === "ext_group_tabs") {
+        if (!extConnected) {
+          sendBar({ type: "say", text: "Connect the Skyfall Browser Companion extension in Chrome to group tabs instantaneously." });
+          return { ok: false, lane: "L2", error: "extension_not_connected" };
+        }
+        const res = await extensionBridge.request("tabs.group", { query: route.query, title: route.query });
+        const msg = res && res.ok
+          ? `Grouped ${res.groupedCount} "${route.query}" tab${res.groupedCount === 1 ? "" : "s"} (${Date.now() - t0} ms · 0 tokens).`
+          : (res && res.error) || "No matching tabs to group.";
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
+      }
+      if (route.kind === "ext_mute_tab") {
+        if (!extConnected) {
+          sendBar({ type: "say", text: "Connect the Skyfall Browser Companion extension in Chrome to mute individual tabs in the background." });
+          return { ok: false, lane: "L2", error: "extension_not_connected" };
+        }
+        const res = await extensionBridge.request("tabs.mute", { muted: route.muted, query: route.query });
+        const msg = res && res.ok
+          ? `${res.muted ? "Muted" : "Unmuted"} "${res.title || "tab"}" (${Date.now() - t0} ms · 0 tokens).`
+          : (res && res.error) || "No matching tab.";
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
+      }
+      if (route.kind === "cdp_tabs") {
+        const res = extConnected ? await extensionBridge.request("tabs.list", {}) : await discoverTabs(port);
+        const tabs = (res && res.tabs) || [];
+        const txt = tabs.length
+          ? tabs.map((t, i) => `${i + 1}. ${t.title || t.url}`).join("\n")
+          : `No connected browser tabs found. Pair the Skyfall Browser Companion extension or open Connected Chrome.`;
+        sendBar({ type: "say", text: txt });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: `${tabs.length} tabs` });
+        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
+      }
+      if (route.kind === "cdp_inspect") {
+        const res = extConnected ? await extensionBridge.request("dom.inspect", { limit: 50 }) : await inspectActiveTab(port);
+        if (!res || !res.ok) {
+          sendBar({ type: "say", text: `Browser Companion isn't connected yet: ${(res && res.error) || "not paired"}` });
+          return { ok: false, lane: "L2" };
+        }
+        const preview = (res.elements || []).slice(0, 12).map((e) => `@${e.n} ${e.name || e.role}`).join("\n");
+        sendBar({ type: "say", text: `Found ${res.elements.length} items on this page:\n${preview}` });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${res.elements.length} DOM nodes` });
+        return { ok: true, lane: "L2", data: res };
+      }
+      if (route.kind === "cdp_read") {
+        const res = extConnected ? await extensionBridge.request("dom.read", { maxChars: 2200 }) : await actActiveTab(port, { action: "read" });
+        sendBar({ type: "say", text: res && res.ok ? `${res.title}\n${res.text}` : `Browser read failed: ${(res && res.error) || "not connected"}` });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: (res && res.title) || "" });
+        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
+      }
+      if (route.kind === "cdp_act") {
+        if (activeMode === "guide" || activeMode === "dry-run") {
+          sendBar({ type: "say", text: `[${activeMode}] Would run Browser ${route.action} (${route.query || route.id || route.url})` });
+          return { ok: true, lane: "L2" };
+        }
+        let res;
+        if (extConnected) {
+          res = route.action === "goto"
+            ? await extensionBridge.request("tabs.goto", { url: route.url })
+            : await extensionBridge.request("dom.act", route);
+        } else {
+          res = await actActiveTab(port, route);
+        }
+        sendBar({
+          type: "say",
+          text: res && res.ok
+            ? `Browser ${route.action}: "${res.matchedName || route.url || "@" + route.id}" (${Date.now() - t0} ms · 0 tokens)`
+            : `Browser ${route.action} didn't succeed: ${(res && res.error) || "unknown error"}`,
+        });
+        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: route.action });
+        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
+      }
+    } catch (err) {
+      sendBar({ type: "say", text: `Browser error: ${err.message || err}` });
+      return { ok: false, lane: "L2", error: String(err.message || err) };
+    }
+  }
+
+  // ---------- Lane 3: Confirmed Shell Turbo Lane (explicit user approval required) ----------
+  if (route && route.lane === "L3") {
+    if (cfg.shellLaneEnabled === false) {
+      sendBar({ type: "say", text: "PowerShell commands are turned off in Privacy & Settings." });
+      return { ok: false, lane: "L3", error: "shell_disabled" };
+    }
+    const check = checkShellCommand(route.command);
+    if (!check.allowed) {
+      sendBar({ type: "say", text: `🛑 ${check.reason}` });
+      recordAndPushMetric({ lane: "L3", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: check.reason });
+      return { ok: false, lane: "L3", error: check.reason };
+    }
+    if (activeMode === "guide" || activeMode === "dry-run") {
+      sendBar({ type: "say", text: `[${activeMode}] Would request approval to run PowerShell:\n${route.command}` });
+      return { ok: true, lane: "L3" };
+    }
+    // ALWAYS require explicit approval in the isolated Anti-Clickjack Approval Card!
+    const approved = await requestLocalApproval({
+      summary: `Run PowerShell Command:\n\n${route.command}`,
+      appLabel: "Windows PowerShell",
+    });
+    if (!approved) {
+      sendBar({ type: "say", text: "Command cancelled." });
+      recordAndPushMetric({ lane: "L3", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "Cancelled" });
+      return { ok: false, lane: "L3", error: "denied" };
+    }
+    const execStart = Date.now();
+    const res = await executeConfirmedShell(route.command);
+    const out = res.stdout || res.stderr || `(exit code ${res.exitCode})`;
+    sendBar({ type: "say", text: `Command finished (${Date.now() - execStart} ms):\n${out.slice(0, 900)}` });
+    recordAndPushMetric({ lane: "L3", action: clean, ok: res.ok, elapsedMs: Date.now() - execStart, detail: `exit ${res.exitCode}` });
+    return { ok: res.ok, lane: "L3", output: out };
+  }
+
+  // ---------- Lane 4: Escalate to Streaming Multi-Model Vision Brain ----------
+  if (!brain || !brain.verified) {
+    return { ok: false, lane: "L4", error: "Skyfall is still connecting to your AI plan — try again in a second." };
+  }
+  if (isBusy || brainTaskActive) {
+    sendBar({ type: "say", text: "Skyfall is still working on your last request — click Stop (or press Esc twice) first." });
+    return { ok: false, lane: "L4", error: "busy" };
+  }
+  await refreshUiaSnapshot();
+  if (privacyShieldState.shielded) {
+    sendBar({ type: "say", text: `Paused for privacy (${privacyShieldState.reason}). Switch windows or turn off Privacy Shield to continue.` });
+    return { ok: false, lane: "L4", error: "privacy_shielded" };
+  }
+  brainTaskActive = true;
+  if (l4CapturePump) {
+    await l4CapturePump.captureOnce({ force: true }).catch(() => {});
+    l4CapturePump.start();
+  }
+  brain.sendText(clean);
+  recordAndPushMetric({ lane: "L4", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: brain.brainInfo?.provider || "vision" });
+  return { ok: true, lane: "L4" };
+}
+
+async function connectBrainFromSettings(opts = {}) {
+  if (connectInFlight) {
+    try {
+      await connectInFlight;
+    } catch {}
+  }
+  const run = _connectBrainFromSettingsImpl(opts);
+  connectInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (connectInFlight === run) connectInFlight = null;
+  }
+}
+
+async function _connectBrainFromSettingsImpl(opts = {}) {
+  const cfg = store.getAll();
+  activeMode = cfg.mode || "background";
+  isBusy = false;
+  brainTaskActive = false;
+  if (l4CapturePump) l4CapturePump.stop();
+  sessionTargetApp = null;
+  sessionIsLocal = false;
+  if (brain) await brain.stop();
+  brain = new BrainClient();
+
+  brain.on("log", (line) => sendBar({ type: "brain.log", line }));
+  brain.on("disconnected", (info) => {
+    isBusy = false;
+    brainTaskActive = false;
+    if (l4CapturePump) l4CapturePump.stop();
+    sessionTargetApp = null;
+    sendBar({ type: "brain.disconnected", ...info });
+    sendOverlay({ kind: "cursor", state: "idle" });
+  });
+
+  // Skyfall Desktop is permanently silent (zero TTS / zero audio playback).
+  // All spoken voice replies come exclusively from Antigravity.
+
+  brain.on("msg:computer.label.updated", (data) => {
+    currentLabel = data.label || "Idle";
+    const low = currentLabel.toLowerCase();
+    const state = low.includes("think")
+      ? "thinking"
+      : low.includes("work")
+        ? "working"
+        : low.includes("wait")
+          ? "waiting"
+          : low.includes("pause")
+            ? "paused"
+            : "idle";
+    sendOverlay({ kind: "cursor", state, detail: data.detail || "" });
+    sendBar({ type: "label", label: currentLabel, detail: data.detail || "" });
+  });
+
+  brain.on("msg:say", (data) => {
+    sendBar({ type: "say", text: data.text || "" });
+  });
+
+  brain.on("msg:task.updated", (data) => {
+    activeTask = data;
+    if (data.state === "done") {
+      isBusy = false;
+      brainTaskActive = false;
+      if (l4CapturePump) l4CapturePump.stop();
+      sendOverlay({ kind: "cursor", state: "done" });
+    } else if (data.state === "stopped" || data.state === "failed") {
+      isBusy = false;
+      brainTaskActive = false;
+      if (l4CapturePump) l4CapturePump.stop();
+      sendOverlay({ kind: "cursor", state: data.state === "failed" ? "error" : "paused" });
+    }
+    sendBar({ type: "task", task: data });
+  });
+
+  brain.on("msg:error", (data) => {
+    isBusy = false;
+    brainTaskActive = false;
+    if (l4CapturePump) l4CapturePump.stop();
+    sendOverlay({ kind: "cursor", state: "error", detail: data.message || "" });
+    sendBar({ type: "error", code: data.code, message: data.message });
+  });
+
+  brain.on("msg:confirm.request", (data) => openApprovalPrompt(data));
+
+  brain.on("msg:ink.draw", (data) => {
+    sendOverlay({
+      kind: "draw",
+      op: data.shape === "rect" ? "box" : data.shape,
+      rect: data.params && data.params.w ? data.params : null,
+      x: data.params?.x,
+      y: data.params?.y,
+      r: data.params?.r,
+      x1: data.params?.x1,
+      y1: data.params?.y1,
+      x2: data.params?.x2,
+      y2: data.params?.y2,
+      text: data.params?.text,
+      color: data.color,
+      ttlMs: data.ttl_ms || 5000,
+    });
+  });
+
+  brain.on("msg:computer.safety.started", (data) => {
+    if (data.target && lastFrameMapping) {
+      const pt = mapFrameToScreen(data.target.x, data.target.y, lastFrameMapping);
+      sendOverlay({ kind: "cursor", state: "thinking", x: pt.x, y: pt.y });
+    }
+  });
+
+  brain.on("msg:live.state", (data) => sendBar({ type: "live.state", ...data }));
+  brain.on("msg:live.transcript", (data) => sendBar({ type: "live.transcript", ...data }));
+  brain.on("msg:live.activity", (data) => sendBar({ type: "live.activity", ...data }));
+
+  brain.on("msg:ax.query", async (data) => {
+    const snap = (await refreshUiaSnapshot()) || lastUiaSnapshot;
+    const d = activeDisplay || getNormalizedDisplays()[0];
+    const elements = (snap && snap.elements ? snap.elements : []).map((e) => ({
+      n: e.n,
+      role: e.role,
+      title: e.title,
+      enabled: Boolean(e.enabled),
+      x: e.x,
+      y: e.y,
+      w: e.w,
+      h: e.h,
+    }));
+    brain.sendAxResult({
+      queryId: data.query_id,
+      app: (snap && snap.appName) || null,
+      elements,
+      frame: [d.screenWidth, d.screenHeight],
+    });
+  });
+
+  brain.on("msg:computer.commands", async (data) => {
+    const cmds = Array.isArray(data.cmds) ? data.cmds : [];
+    if (!cmds.length) return;
+    isBusy = true;
+    const t0 = Date.now();
+    try {
+      const results = await executor.executeBatch(cmds, activeMode);
+      brain.sendCommandResults(results);
+      recordAndPushMetric({
+        lane: "L4",
+        action: cmds.map((c) => c.line).join("; "),
+        ok: results.every((r) => r.ok),
+        elapsedMs: Date.now() - t0,
+        detail: `${results.length} step(s)`,
+      });
+      sendBar({ type: "commands.done", count: results.length, ok: results.every((r) => r.ok) });
+    } finally {
+      isBusy = false;
+    }
+  });
+
+  executor = new CommandExecutor({
+    win32,
+    uiaClient: uia,
+    overlaySink: sendOverlay,
+    clipboard,
+    shell,
+    clockNow: () => brain.clockNow(),
+    selfPid: process.pid,
+  });
+
+  const keyEnv = store.buildBrainKeyEnv();
+  const providerSpec = cfg.provider || "fake:demo";
+  // Zero mic/STT contention: Antigravity handles all voice transcription natively.
+  await brain.startBrain({
+    provider: providerSpec,
+    decider: cfg.decider || "local",
+    stt: "off",
+    voiceName: cfg.voiceName || "Kore",
+    keyEnv,
+  });
+
+  const displaysPayload = getNormalizedDisplays().map((d, idx) => ({
+    id: (Number(d.id) >>> 0) || idx + 1,
+    width_pt: d.logicalWidth,
+    height_pt: d.logicalHeight,
+    scale: d.scale,
+    origin: [d.logicalX, d.logicalY],
+  }));
+
+  const boundTargetApp = cfg.captureMode === "app" && cfg.targetApp ? cfg.targetApp.appName : null;
+  const sessionMode = opts.modeOverride || (cfg.provider === "fake:demo" ? "dry-run" : activeMode);
+  const sessionOpts = {
+    displays: displaysPayload,
+    mode: sessionMode,
+    driveConsent: Boolean(cfg.driveConsent),
+    confirmations: Boolean(cfg.confirmations),
+    capture: cfg.captureMode || "screen",
+    targetApp: boundTargetApp,
+    capabilities: ["ax.query", "ax.elements", "draw", "routines"],
+  };
+  let info = null;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    try {
+      info = await brain.connectSession(sessionOpts);
+      break;
+    } catch (err) {
+      const retryable = err && (err.code === "ECONNREFUSED" || /ECONNREFUSED/i.test(String(err.message || "")));
+      if (!retryable || attempt === 14) throw err;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  const providerLow = String(cfg.provider || "").trim().toLowerCase();
+  sessionTargetApp = boundTargetApp;
+  sessionIsLocal = providerLow.startsWith("ollama:") || providerLow.startsWith("lmstudio:");
+  brainTaskActive = false;
+  if (l4CapturePump) l4CapturePump.stop();
+
+  const currentSettings = store.getAll();
+  if (desktopBridge) desktopBridge.setBrainPort(brain.port);
+  sendBar({
+    type: "brain.connected",
+    info,
+    port: brain.port,
+    mode: activeMode,
+    settings: currentSettings,
+    planLabel: formatPlanLabel(currentSettings.provider),
+  });
+  return info;
+}
+
+async function handleBridgeDo({ command, mode }) {
+  const t0 = Date.now();
+  const cfg = store.getAll();
+  if (manualShieldPaused) {
+    return {
+      ok: false,
+      error: "privacy_shield_paused",
+      reply: "Skyfall is paused by Privacy Shield. Resume Privacy Shield to run desktop actions.",
+      elapsedMs: Date.now() - t0,
+    };
+  }
+  if (mode === "drive" && !cfg.driveConsent) {
+    return {
+      ok: false,
+      error: "Full Control (drive) mode is off in Skyfall Privacy & Settings. Use Hands-Free mode or enable Allow Full Control in Skyfall.",
+    };
+  }
+  if (mode && !["dry-run", "background", "drive", "guide"].includes(mode)) {
+    return { ok: false, error: `Invalid mode: ${mode}` };
+  }
+
+  const prevMode = activeMode;
+  const looksLikePointOrGuide = /^(?:point\b|highlight\b|show me\b|demo\b|showcase\b)/i.test(command);
+  // When Antigravity calls /v1/do without an explicit mode, execute immediately in "drive"
+  // (when driveConsent is true) or "background" instead of silently dry-running in Preview mode.
+  const desiredMode =
+    mode ||
+    (looksLikePointOrGuide
+      ? prevMode === "guide"
+        ? "guide"
+        : "background"
+      : cfg.driveConsent
+        ? "drive"
+        : "background");
+  activeMode = desiredMode;
+
+  let switchedBrainMode = false;
+  const isL4Candidate = !classifyCommand(command) && !(workflows && workflows.match(command));
+  if (
+    isL4Candidate &&
+    desiredMode !== "dry-run" &&
+    brain &&
+    brain.verified &&
+    brain.brainInfo &&
+    brain.brainInfo.mode !== desiredMode &&
+    !String(cfg.provider || "").startsWith("fake:")
+  ) {
+    try {
+      store.update({ mode: desiredMode });
+      await connectBrainFromSettings({ modeOverride: desiredMode });
+      switchedBrainMode = true;
+    } catch {}
+  }
+
+  const replies = [];
+  bridgeReplyCollector = replies;
+  try {
+    let waitForBrainTask = null;
+    const activeBrain = brain;
+    if (activeBrain && activeBrain.verified) {
+      waitForBrainTask = new Promise((resolve) => {
+        let settled = false;
+        const finish = (payload) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          activeBrain.removeListener("msg:task.updated", onTask);
+          activeBrain.removeListener("msg:error", onErr);
+          resolve(payload);
+        };
+        const onTask = (d) => {
+          if (d && (d.state === "done" || d.state === "stopped")) finish({ done: true, task: d });
+        };
+        const onErr = (e) => finish({ done: false, error: (e && e.message) || "brain error" });
+        const timer = setTimeout(() => finish({ done: false, timedOut: true }), 25000);
+        activeBrain.on("msg:task.updated", onTask);
+        activeBrain.on("msg:error", onErr);
+      });
+    }
+
+    const res = await dispatchUserCommand(command);
+    if (res && res.ok && res.lane === "L4" && waitForBrainTask) {
+      sendOverlay({ kind: "ambient", state: "thinking", label: "Skyfall · Thinking", detail: command.slice(0, 56) });
+      const outcome = await waitForBrainTask;
+      const ok = Boolean(outcome && outcome.done && !outcome.error);
+      sendOverlay({ kind: "ambient", state: ok ? "done" : "error", detail: (replies[0] || command).slice(0, 56) });
+      return {
+        ok,
+        lane: "L4",
+        mode: desiredMode,
+        elapsedMs: Date.now() - t0,
+        reply: replies.join("\n") || (outcome && outcome.task && (outcome.task.notes || []).join("; ")) || (outcome && outcome.error) || "Completed",
+        task: outcome && outcome.task ? outcome.task : null,
+        appName: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+      };
+    }
+
+    const replyText = replies.join("\n") || (res && res.output) || (res && res.error) || (res && res.ok ? "Done" : "Failed");
+    if (!/^(?:clear|demo|showcase|tour|preview)/i.test(command)) {
+      sendOverlay({
+        kind: "ambient",
+        state: res && res.ok ? "done" : "error",
+        label: res && res.ok ? "Skyfall · Done" : "Skyfall · Attention",
+        detail: replyText.split("\n")[0].slice(0, 60),
+      });
+    }
+    return {
+      ...res,
+      mode: desiredMode,
+      elapsedMs: Date.now() - t0,
+      reply: replyText,
+      appName: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+    };
+  } finally {
+    bridgeReplyCollector = null;
+    if (!switchedBrainMode) activeMode = prevMode;
+  }
+}
+
+async function handleBridgeWindows() {
+  const [snap, wins, nativeTabs, cdp] = await Promise.all([
+    refreshUiaSnapshot().catch(() => lastUiaSnapshot),
+    uia ? uia.windows({ selfPid: process.pid }).catch(() => ({ ok: false, windows: [] })) : { ok: false, windows: [] },
+    uia ? uia.browserTabs({ selfPid: process.pid }).catch(() => ({ ok: false, tabs: [] })) : { ok: false, tabs: [] },
+    discoverTabs(store.getAll().cdpPort || 9222).catch(() => ({ ok: false, tabs: [] })),
+  ]);
+  const cfg = store.getAll();
+  return {
+    ok: true,
+    mode: activeMode,
+    provider: cfg.provider,
+    planLabel: formatPlanLabel(cfg.provider),
+    connected: Boolean(brain && brain.verified),
+    brainPort: brain ? brain.port : null,
+    voiceSilenced: true,
+    micCaptureEnabled: false,
+    shield: getEffectiveShieldState(),
+    activeApp: (snap && snap.appName) || "",
+    windowTitle: (snap && snap.windowTitle) || "",
+    topControls: ((snap && snap.elements) || []).slice(0, 40).map((e) => ({
+      n: e.n,
+      role: e.role,
+      title: e.title,
+      enabled: Boolean(e.enabled),
+    })),
+    openWindows: wins && wins.ok && Array.isArray(wins.windows) ? wins.windows.slice(0, 25) : [],
+    browserTabs: nativeTabs && nativeTabs.ok && Array.isArray(nativeTabs.tabs) ? nativeTabs.tabs : [],
+    cdpTabs: cdp && cdp.ok && Array.isArray(cdp.tabs) ? cdp.tabs.slice(0, 10) : [],
+  };
+}
+
+function handleBridgeStatus() {
+  const cfg = store.getAll();
+  return {
+    running: true,
+    pid: process.pid,
+    voiceSilenced: true,
+    micCaptureEnabled: false,
+    mode: activeMode,
+    provider: cfg.provider,
+    planLabel: formatPlanLabel(cfg.provider),
+    connected: Boolean(brain && brain.verified),
+    brainPort: brain ? brain.port : null,
+    displaysCount: overlayWindows.size,
+    shield: getEffectiveShieldState(),
+    activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+    windowTitle: (lastUiaSnapshot && lastUiaSnapshot.windowTitle) || "",
+    driveConsent: Boolean(cfg.driveConsent),
+    numbersVisible: Boolean(numbersVisible),
+    visuals: getVisualConfig(cfg),
+    extension: extensionBridge ? extensionBridge.getStatus() : { connected: false },
+    atlas: atlasMemory ? atlasMemory.getUiMemorySummary() : { atlasConfigured: false },
+    workspacesCount: workspaces ? workspaces.list().length : 0,
+    routinesCount: routineScheduler ? routineScheduler.list().filter((r) => r.enabled).length : 0,
+    frameDiff: frameDiffGate ? frameDiffGate.stats() : { sent: 0, skipped: 0 },
+    capturePump: l4CapturePump ? l4CapturePump.stats() : null,
+    ocr: { lane: "L1.5", ready: Boolean(uia) },
+    watcher: screenWatcher ? screenWatcher.stats() : { activeCount: 0, recentEventsCount: 0 },
+    nativeMessaging: nativeMessaging ? nativeMessaging.status() : { installed: false },
+    tokens: metrics
+      ? (() => {
+          const snap = metrics.snapshot(1);
+          return {
+            used: snap.tokensUsed,
+            saved: snap.tokensSaved,
+            savingsPct: snap.tokenSavingsPct,
+            zeroTokenPct: snap.zeroTokenPct,
+          };
+        })()
+      : { used: 0, saved: 0, savingsPct: 100, zeroTokenPct: 100 },
+  };
+}
+
+function handleBridgeGetVisuals() {
+  return { ok: true, ...getVisualConfig() };
+}
+
+async function handleBridgeSetVisuals(patch = {}) {
+  const update = {};
+  if (typeof patch.edgeGlow === "boolean") update.edgeGlow = patch.edgeGlow;
+  if (typeof patch.statusPill === "boolean") update.statusPill = patch.statusPill;
+  if (patch.cursorSpeed === "fast" || patch.cursorSpeed === "deliberate") {
+    update.cursorSpeed = patch.cursorSpeed;
+  }
+  if (patch.tokenMode === "eco" || patch.tokenMode === "balanced" || patch.tokenMode === "max") {
+    update.tokenMode = patch.tokenMode;
+  }
+  if (Object.keys(update).length) {
+    store.update(update);
+  }
+  broadcastVisualConfig();
+  if (patch.preview) {
+    runShowcaseDemo().catch(() => {});
+  }
+  return { ok: true, ...getVisualConfig() };
+}
+
+function handleBridgeExtension() {
+  return { ok: true, ...(extensionBridge ? extensionBridge.getStatus() : { connected: false }) };
+}
+
+async function handleBridgeBrowser(body = {}) {
+  const t0 = Date.now();
+  const action = String(body.action || "status").toLowerCase();
+  if (action === "status") return handleBridgeExtension();
+  if (action === "secret_relay") return handleBridgeSecretRelay(body);
+  if (manualShieldPaused && action !== "inspect" && action !== "read") {
+    return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
+  }
+  const extConnected = Boolean(extensionBridge && extensionBridge.isConnected());
+  const cdpPort = store.getAll().cdpPort || 9222;
+  const tabTarget = {};
+  if (body.tabId !== undefined && body.tabId !== null) tabTarget.tabId = Number(body.tabId);
+  if (typeof body.tabQuery === "string" && body.tabQuery.trim()) tabTarget.tabQuery = body.tabQuery.trim().slice(0, 160);
+  if (body.tabIndex !== undefined && body.tabIndex !== null) tabTarget.tabIndex = Number(body.tabIndex);
+
+  let res;
+  if (action === "inspect") {
+    res = extConnected ? await extensionBridge.request("dom.inspect", { limit: body.limit || 50, ...tabTarget }) : await inspectActiveTab(cdpPort);
+  } else if (action === "read") {
+    res = extConnected ? await extensionBridge.request("dom.read", { maxChars: body.maxChars || 2200, ...tabTarget }) : await actActiveTab(cdpPort, { action: "read" });
+  } else if (action === "group_tabs") {
+    res = extConnected ? await extensionBridge.request("tabs.group", { query: body.query || "", title: body.title || body.query || "" }) : { ok: false, error: "extension_not_connected" };
+  } else if (action === "close_duplicates") {
+    res = extConnected ? await extensionBridge.request("tabs.close", { duplicates: true }) : { ok: false, error: "extension_not_connected" };
+  } else if (action === "mute_tab") {
+    res = extConnected ? await extensionBridge.request("tabs.mute", { muted: body.muted, query: body.query || "" }) : { ok: false, error: "extension_not_connected" };
+  } else if (action === "goto") {
+    res = extConnected ? await extensionBridge.request("tabs.goto", { url: body.url, newTab: Boolean(body.newTab), ...tabTarget }) : await actActiveTab(cdpPort, { action: "goto", url: body.url });
+  } else {
+    res = extConnected
+      ? await extensionBridge.request("dom.act", {
+          action,
+          id: body.id,
+          query: body.query,
+          text: body.text,
+          submit: Boolean(body.submit),
+          direction: body.direction,
+          ...tabTarget,
+        })
+      : await actActiveTab(cdpPort, { action, id: body.id, query: body.query, text: body.text });
+  }
+  const ok = Boolean(res && res.ok);
+  if (ok && workflows) {
+    if (action === "close_duplicates") workflows.recordRecentAction("close duplicate tabs", { lane: "L2", ok: true });
+    else if (action === "group_tabs") workflows.recordRecentAction(`group tabs ${body.query || ""}`.trim(), { lane: "L2", ok: true });
+    else if (action === "goto" && body.url) workflows.recordRecentAction(`open ${body.url}`, { lane: "L2", ok: true });
+    else if (action === "click" && body.query) workflows.recordRecentAction(`click ${body.query}`, { lane: "L2", ok: true });
+  }
+  recordAndPushMetric({
+    lane: "L2",
+    action: `browser ${action}${body.query ? ` "${body.query}"` : ""}`,
+    ok,
+    elapsedMs: Date.now() - t0,
+    detail: (res && (res.matchedName || res.title || res.error)) || action,
+  });
+  return { ...(res || { ok: false, error: "browser_action_failed" }), elapsedMs: Date.now() - t0, via: extConnected ? "extension" : "cdp" };
+}
+
+async function handleBridgeSecretRelay(body = {}) {
+  const t0 = Date.now();
+  if (manualShieldPaused) {
+    return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
+  }
+  if (!secretRelay) {
+    return { ok: false, error: "secret_relay_unavailable" };
+  }
+  const res = await secretRelay.relay({
+    sourceTabQuery: body.sourceTabQuery || body.source_tab || "",
+    sourceClickQuery: body.sourceClickQuery || body.source_query || "Copy",
+    targetTabQuery: body.targetTabQuery || body.target_tab || "",
+    targetFocusQuery: body.targetFocusQuery || body.target_query || "",
+    targetSubmitQuery: body.targetSubmitQuery || body.submit_query || "",
+  });
+  recordAndPushMetric({
+    lane: "L2",
+    action: "secret_relay (redacted)",
+    ok: Boolean(res && res.ok),
+    elapsedMs: Date.now() - t0,
+    detail: res && res.ok ? "relayed + clipboard wiped" : (res && res.error) || "failed",
+  });
+  return res;
+}
+
+async function handleBridgeWorkflows(body = {}) {
+  const action = String(body.action || (body.method === "GET" ? "list" : "list")).toLowerCase();
+  if (action === "list") {
+    return {
+      ok: true,
+      workflows: workflows ? workflows.list() : [],
+      recording: workflows && workflows.recording ? { name: workflows.recording.name, stepsCount: workflows.recording.steps.length } : null,
+      recentCount: workflows ? workflows.recentActions.length : 0,
+    };
+  }
+  if (action === "record_start") {
+    const rec = workflows.startRecording(body.name);
+    return { ok: true, recording: rec, reply: `Recording local playbook "${rec.name}".` };
+  }
+  if (action === "record_stop") {
+    const entry = workflows.stopRecording({
+      parameterize: body.parameterize || null,
+      description: body.description || "",
+    });
+    if (!entry) return { ok: false, error: "no_recorded_steps", reply: "No recorded steps to save." };
+    return {
+      ok: true,
+      workflow: entry,
+      markdown: workflows.exportMarkdown(entry.name),
+      workflows: workflows.list(),
+      reply: `Saved local playbook "${entry.name}" (${entry.steps.length} steps, 0 tokens).`,
+    };
+  }
+  if (action === "save" || action === "compile") {
+    const entry = workflows.saveWorkflow({
+      name: body.name,
+      description: body.description || "",
+      steps: body.steps || [],
+      origin: body.origin || "compiled",
+      skillId: body.skillId || null,
+      parameterize: body.parameterize || null,
+    });
+    let atlasPush = null;
+    if (atlasMemory && body.syncAtlas === true) {
+      atlasPush = await atlasMemory.pushWorkflows(workflows.list()).catch(() => null);
+    }
+    return { ok: true, workflow: entry, markdown: workflows.exportMarkdown(entry.name), workflows: workflows.list(), atlasPush };
+  }
+  if (action === "compile_recent") {
+    const entry = workflows.compileRecent({
+      name: body.name,
+      description: body.description || "",
+      count: body.count || 5,
+      parameterize: body.parameterize || null,
+    });
+    let atlasPush = null;
+    if (atlasMemory && body.syncAtlas === true) {
+      atlasPush = await atlasMemory.pushWorkflows(workflows.list()).catch(() => null);
+    }
+    return {
+      ok: true,
+      workflow: entry,
+      markdown: workflows.exportMarkdown(entry.name),
+      workflows: workflows.list(),
+      atlasPush,
+      reply: `Compiled local playbook "${entry.name}" (${entry.steps.length} steps, 0 tokens).`,
+    };
+  }
+  if (action === "sync_atlas" || action === "push_atlas" || action === "pull_atlas") {
+    const sub = action === "push_atlas" ? "push" : action === "pull_atlas" ? "pull" : "sync";
+    return handleBridgeAtlas({ action: sub });
+  }
+  if (action === "delete") {
+    return { ok: true, workflows: workflows.deleteWorkflow(body.name) };
+  }
+  if (action === "export") {
+    const md = workflows.exportMarkdown(body.name);
+    return md ? { ok: true, markdown: md } : { ok: false, error: "workflow_not_found" };
+  }
+  if (action === "run") {
+    const t0 = Date.now();
+    const cmd = body.args ? `run ${body.name} ${body.args}` : `run ${body.name}`;
+    const res = await handleBridgeDo({ command: cmd, mode: body.mode || null });
+    if (res && res.ok && workflows && body.name) {
+      workflows.recordRunTiming(body.name, Date.now() - t0);
+    }
+    return res;
+  }
+  return { ok: false, error: `Unknown workflow action: ${action}` };
+}
+
+async function handleBridgeBatch({ commands = [], mode = null } = {}) {
+  const prevMode = activeMode;
+  if (mode && ["dry-run", "background", "drive", "guide"].includes(mode)) {
+    activeMode = mode;
+  }
+  try {
+    return await runParallelBatch(commands, {
+      classify: classifyCommand,
+      executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true }),
+      mode: activeMode,
+    });
+  } finally {
+    if (mode && prevMode !== activeMode) activeMode = prevMode;
+  }
+}
+
+async function handleBridgeWorkspaces(body = {}) {
+  const action = String(body.action || (body.method === "GET" ? "list" : "list")).toLowerCase();
+  const displays = screen.getAllDisplays();
+  if (action === "list") {
+    return {
+      ok: true,
+      displaysCount: displays.length,
+      workspaces: workspaces ? workspaces.list() : [],
+    };
+  }
+  if (action === "save") {
+    const winRes = uia ? await uia.windows({ selfPid: process.pid }) : { windows: [] };
+    let browserSnapshot = null;
+    if (body.includeTabs !== false && extensionBridge && extensionBridge.isConnected()) {
+      browserSnapshot = await extensionBridge.request("tabs.snapshot", {}, 4000).catch(() => null);
+    }
+    const saved = workspaces.saveCurrent({
+      name: body.name,
+      description: body.description || "",
+      windows: (winRes && winRes.windows) || [],
+      displays,
+      browserSnapshot,
+    });
+    const tabCount = Array.isArray(saved.browserTabs) ? saved.browserTabs.length : 0;
+    return {
+      ok: true,
+      workspace: saved,
+      workspaces: workspaces.list(),
+      reply: `Saved "${saved.name}" workspace (${saved.windows.length} windows${tabCount ? `, ${tabCount} Chrome tabs` : ""}).`,
+    };
+  }
+  if (action === "apply") {
+    if (manualShieldPaused) return { ok: false, error: "privacy_shield_paused" };
+    return workspaces.apply(body.name, {
+      uia,
+      displays,
+      selfPid: process.pid,
+      extensionBridge,
+      restoreTabs: body.restoreTabs !== false,
+    });
+  }
+  if (action === "delete") {
+    return { ok: true, workspaces: workspaces.deleteWorkspace(body.name), reply: `Deleted workspace "${body.name}".` };
+  }
+  return { ok: false, error: `Unknown workspace action: ${action}` };
+}
+
+async function handleBridgeAudio(body = {}) {
+  const action = String(body.action || (body.method === "GET" ? "list" : "list")).toLowerCase();
+  if (!audioCtrl) return { ok: false, error: "audio_unavailable" };
+  if (action === "list") {
+    const res = await audioCtrl.list();
+    if (res && res.ok) {
+      const defOut = (res.render || []).find((d) => d.isDefault);
+      const defIn = (res.capture || []).find((d) => d.isDefault);
+      res.reply = `Output: ${(defOut && defOut.name) || "Unknown"} (${res.volume ?? "?"}%${res.muted ? ", muted" : ""}) · Mic: ${(defIn && defIn.name) || "Unknown"}`;
+    }
+    return res;
+  }
+  if (action === "switch") {
+    const res = await audioCtrl.switchDevice(body.flow || "render", body.query || "");
+    if (res && res.ok) {
+      res.reply = `Switched default ${res.flow === "capture" ? "microphone" : "audio output"} to ${res.name}.`;
+    }
+    return res;
+  }
+  if (action === "volume") {
+    const res = await audioCtrl.setVolume(body.level);
+    if (res && res.ok) res.reply = `Set system volume to ${res.volume}%.`;
+    return res;
+  }
+  if (action === "mute") {
+    const res = await audioCtrl.setMute(Boolean(body.muted));
+    if (res && res.ok) res.reply = res.muted ? "Muted system audio." : "Unmuted system audio.";
+    return res;
+  }
+  return { ok: false, error: `Unknown audio action: ${action}` };
+}
+
+async function handleBridgeClipboard(body = {}) {
+  if (!clipboardEngine) return { ok: false, error: "clipboard_unavailable" };
+  const action = String(body.action || (body.method === "GET" ? "history" : "history")).toLowerCase();
+  return clipboardEngine.run(action, { index: body.index });
+}
+
+async function handleBridgeRoutines(body = {}) {
+  if (!routineScheduler) return { ok: false, error: "routines_unavailable" };
+  const action = String(body.action || (body.method === "GET" ? "list" : "list")).toLowerCase();
+  if (action === "list") {
+    return { ok: true, routines: routineScheduler.list() };
+  }
+  if (action === "create") {
+    const item = routineScheduler.create({
+      name: body.name,
+      command: body.command,
+      intervalMin: body.intervalMin,
+      enabled: body.enabled !== false,
+    });
+    return { ok: true, routine: item, routines: routineScheduler.list(), reply: `Scheduled "${item.name}" every ${item.intervalMin} min.` };
+  }
+  if (action === "enable" || action === "disable") {
+    const item = routineScheduler.setEnabled(body.name, action === "enable");
+    return item ? { ok: true, routine: item, routines: routineScheduler.list(), reply: `${action === "enable" ? "Enabled" : "Paused"} routine "${item.name}".` } : { ok: false, error: "routine_not_found" };
+  }
+  if (action === "delete") {
+    return { ok: true, routines: routineScheduler.delete(body.name), reply: `Removed routine "${body.name}".` };
+  }
+  if (action === "run_now") {
+    return routineScheduler.runNow(body.name);
+  }
+  return { ok: false, error: `Unknown routine action: ${action}` };
+}
+
+async function handleBridgeAtlas(body = {}) {
+  if (!atlasMemory) return { ok: false, error: "atlas_unavailable" };
+  const action = String(body.action || (body.method === "GET" ? "status" : "sync")).toLowerCase();
+  if (action === "status") {
+    return { ok: true, ...atlasMemory.getUiMemorySummary() };
+  }
+  if (action === "push") {
+    const push = await atlasMemory.pushWorkflows(workflows ? workflows.list() : []);
+    return { ...push, summary: atlasMemory.getUiMemorySummary(), reply: push.ok ? `Synced ${push.pushed} workflow(s) to Memory Atlas.` : `Atlas push failed: ${push.error}` };
+  }
+  if (action === "pull") {
+    const pull = await atlasMemory.pullWorkflows(workflows);
+    return { ...pull, workflows: workflows ? workflows.list() : [], summary: atlasMemory.getUiMemorySummary(), reply: pull.ok ? `Pulled ${pull.imported} workflow(s) from Memory Atlas.` : `Atlas pull failed: ${pull.error}` };
+  }
+  if (action === "sync") {
+    const pull = await atlasMemory.pullWorkflows(workflows);
+    const push = await atlasMemory.pushWorkflows(workflows ? workflows.list() : []);
+    return {
+      ok: Boolean(pull.ok || push.ok),
+      pull,
+      push,
+      workflows: workflows ? workflows.list() : [],
+      summary: atlasMemory.getUiMemorySummary(),
+      reply: `Synced with Memory Atlas (pulled ${pull.imported || 0}, pushed ${push.pushed || 0}).`,
+    };
+  }
+  return { ok: false, error: `Unknown atlas action: ${action}` };
+}
+
+async function handleBridgeOcr(body = {}) {
+  const t0 = Date.now();
+  if (!uia) return { ok: false, error: "uia_unavailable" };
+  const shield = getEffectiveShieldState();
+  if (shield.shielded) {
+    return { ok: false, shielded: true, reason: shield.reason, error: "privacy_shielded" };
+  }
+  const shot = await handleBridgeScreenshot();
+  if (!shot || shot.shielded) {
+    return {
+      ok: false,
+      shielded: true,
+      reason: (shot && shot.reason) || "Privacy Shield active",
+      error: "privacy_shielded",
+    };
+  }
+  if (!shot.ok || !shot.jpegBase64) {
+    return { ok: false, error: (shot && shot.error) || "capture_unavailable" };
+  }
+  const d = activeDisplay || resolveCurrentDisplay();
+  const query = typeof body.query === "string" ? body.query.trim().slice(0, 160) : "";
+  const res = await uia.ocr({
+    jpegBase64: shot.jpegBase64,
+    query,
+    originX: d.originX,
+    originY: d.originY,
+    screenWidth: d.screenWidth,
+    screenHeight: d.screenHeight,
+  });
+  recordAndPushMetric({
+    lane: "L1.5",
+    action: query ? `ocr "${query}"` : "ocr screen",
+    ok: Boolean(res && res.ok),
+    elapsedMs: Date.now() - t0,
+    detail: query
+      ? `${(res && res.matches ? res.matches.length : 0)} match(es)`
+      : `${((res && res.text) || "").length} chars`,
+  });
+  return {
+    ...(res || { ok: false, error: "ocr_failed" }),
+    lane: "L1.5",
+    activeApp: shot.activeApp || "",
+    windowTitle: shot.windowTitle || "",
+    elapsedMs: Date.now() - t0,
+  };
+}
+
+async function handleBridgeWatcher(body = {}) {
+  if (!screenWatcher) return { ok: false, error: "watcher_unavailable" };
+  const rawAction = String(body.action || (body.method === "GET" ? "list" : "list")).toLowerCase();
+  const action = body.method === "GET" && rawAction !== "events" ? "list" : rawAction;
+  if (action === "list") {
+    return {
+      ok: true,
+      watches: screenWatcher.list(),
+      events: screenWatcher.recentEvents(10),
+      stats: screenWatcher.stats(),
+    };
+  }
+  if (action === "events") {
+    return {
+      ok: true,
+      events: screenWatcher.recentEvents(body.limit || 15),
+      stats: screenWatcher.stats(),
+    };
+  }
+  if (action === "start") {
+    if (manualShieldPaused) {
+      return { ok: false, error: "privacy_shield_paused", reply: "Resume Privacy Shield before starting a watcher." };
+    }
+    try {
+      const watch = screenWatcher.startWatch({
+        name: body.name,
+        mode: body.mode || "tab_text",
+        matchText: body.matchText || body.match_text || body.query || "",
+        tabQuery: body.tabQuery || body.tab_query || "",
+        intervalMs: body.intervalMs || body.interval_ms || 3000,
+        onTriggerCommand: body.onTriggerCommand || body.command || "",
+        once: body.once !== false,
+      });
+      return {
+        ok: true,
+        watch,
+        watches: screenWatcher.list(),
+        stats: screenWatcher.stats(),
+        reply: `Watching (${watch.mode}) "${watch.name}" every ${Math.round(watch.intervalMs / 1000)}s.`,
+      };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  }
+  if (action === "stop_all") {
+    screenWatcher.stopAll();
+    return { ok: true, watches: [], stats: screenWatcher.stats(), reply: "Stopped all passive screen watchers (0% idle GPU)." };
+  }
+  if (action === "stop") {
+    const key = body.id || body.name || "";
+    if (!key) {
+      screenWatcher.stopAll();
+      return { ok: true, watches: [], stats: screenWatcher.stats(), reply: "Stopped all passive screen watchers." };
+    }
+    const stopped = screenWatcher.stopWatch(key);
+    return {
+      ok: stopped,
+      watches: screenWatcher.list(),
+      stats: screenWatcher.stats(),
+      reply: stopped ? `Stopped watcher "${key}".` : `Watcher "${key}" not found.`,
+      ...(stopped ? {} : { error: "watcher_not_found" }),
+    };
+  }
+  return { ok: false, error: `Unknown watcher action: ${action}` };
+}
+
+async function handleBridgeNativeHost(body = {}) {
+  if (!nativeMessaging) return { ok: false, error: "native_host_unavailable" };
+  const rawAction = String(body.action || (body.method === "GET" ? "status" : "status")).toLowerCase();
+  const action = body.method === "GET" ? "status" : rawAction;
+  if (action === "status") {
+    return { ok: true, ...nativeMessaging.status() };
+  }
+  if (action === "install") {
+    const res = await nativeMessaging.install({
+      extensionIds: Array.isArray(body.extensionIds) ? body.extensionIds : [],
+    });
+    return {
+      ...res,
+      reply: `Registered Skyfall zero-config Native Messaging Host for Chrome, Edge, and Brave (${res.extensionIds.length} local extension ID(s) linked).`,
+    };
+  }
+  return { ok: false, error: `Unknown native-host action: ${action}` };
+}
+
+async function handleBridgeTabs({ browser = "", hwnd = 0 } = {}) {
+  if (!uia) return { ok: false, error: "uia_unavailable", tabs: [], count: 0 };
+  const res = await uia.browserTabs({ browser, hwnd, selfPid: process.pid });
+  return {
+    ok: Boolean(res && res.ok),
+    tabs: res && Array.isArray(res.tabs) ? res.tabs : [],
+    count: res && Array.isArray(res.tabs) ? res.tabs.length : 0,
+    elapsedMs: (res && res.elapsedMs) || 0,
+    ...(res && res.error ? { error: res.error } : {}),
+  };
+}
+
+async function handleBridgeCloseTabs({ keepFirst, index, indices, activeOnly, query, browser = "", hwnd = 0 } = {}) {
+  const t0 = Date.now();
+  if (manualShieldPaused) {
+    return {
+      ok: false,
+      error: "privacy_shield_paused",
+      reply: "Skyfall is paused by Privacy Shield. Resume Privacy Shield to close tabs.",
+      closedCount: 0,
+      closedTitles: [],
+      remainingTabs: [],
+      elapsedMs: Date.now() - t0,
+    };
+  }
+  if (!uia) {
+    return { ok: false, error: "uia_unavailable", closedCount: 0, closedTitles: [], remainingTabs: [], elapsedMs: 0 };
+  }
+  const res = await uia.closeBrowserTabs({
+    keepFirst,
+    index,
+    indices,
+    activeOnly,
+    query,
+    browser,
+    hwnd,
+    selfPid: process.pid,
+  });
+  const detail = res && res.ok
+    ? `Closed ${res.closedCount || 0} tab(s), ${(res.remainingTabs || []).length} left`
+    : (res && res.error) || "close_failed";
+  const label = activeOnly
+    ? "close active tab"
+    : keepFirst !== undefined
+      ? `keep first ${keepFirst} tabs`
+      : query
+        ? `close "${query}" tabs`
+        : index
+          ? `close tab #${index}`
+          : "close tabs";
+  recordAndPushMetric({ lane: "L0", action: label, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail });
+  return {
+    ok: Boolean(res && res.ok),
+    closedCount: (res && res.closedCount) || 0,
+    closedTitles: (res && Array.isArray(res.closedTitles) ? res.closedTitles : []),
+    remainingTabs: (res && Array.isArray(res.remainingTabs) ? res.remainingTabs : []),
+    elapsedMs: (res && res.elapsedMs) || Date.now() - t0,
+    ...(res && res.error ? { error: res.error } : {}),
+  };
+}
+
+async function handleBridgeSelectTab({ index, query, browser = "", hwnd = 0 } = {}) {
+  const t0 = Date.now();
+  if (manualShieldPaused) {
+    return {
+      ok: false,
+      error: "privacy_shield_paused",
+      reply: "Skyfall is paused by Privacy Shield. Resume Privacy Shield to switch tabs.",
+      elapsedMs: Date.now() - t0,
+    };
+  }
+  if (!uia) return { ok: false, error: "uia_unavailable", elapsedMs: 0 };
+  const res = await uia.selectBrowserTab({ index, query, browser, hwnd, selfPid: process.pid });
+  const detail = res && res.ok && res.tab ? `Tab #${res.tab.index}: ${res.tab.title}` : (res && res.error) || "select_failed";
+  const label = index ? `switch to tab #${index}` : `switch to "${query}" tab`;
+  recordAndPushMetric({ lane: "L0", action: label, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail });
+  return {
+    ok: Boolean(res && res.ok),
+    tab: (res && res.tab) || null,
+    elapsedMs: (res && res.elapsedMs) || Date.now() - t0,
+    ...(res && res.error ? { error: res.error } : {}),
+  };
+}
+
+function handleBridgeGetShield() {
+  return { ok: true, ...getEffectiveShieldState() };
+}
+
+function handleBridgeSetShield({ paused } = {}) {
+  if (typeof paused === "boolean") {
+    manualShieldPaused = paused;
+  } else {
+    manualShieldPaused = !manualShieldPaused;
+  }
+  privacyShieldState = getEffectiveShieldState();
+  if (manualShieldPaused) {
+    triggerHardStop("shield");
+  }
+  sendBar({
+    type: "uia.update",
+    appName: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+    windowTitle: (lastUiaSnapshot && lastUiaSnapshot.windowTitle) || "",
+    elementCount: (lastUiaSnapshot && lastUiaSnapshot.elements ? lastUiaSnapshot.elements.length : 0),
+    passwordRects: (lastUiaSnapshot && lastUiaSnapshot.passwordRects) || [],
+    privateFrame: store && store.getAll().captureMode === "app" && lastUiaSnapshot ? lastUiaSnapshot.frame : null,
+    shield: privacyShieldState,
+    activeDisplay,
+  });
+  syncShieldToBrain(lastUiaSnapshot);
+  return { ok: true, ...privacyShieldState };
+}
+
+async function handleBridgeScreenshot() {
+  const snap = (await refreshUiaSnapshot().catch(() => null)) || lastUiaSnapshot;
+  const shield = getEffectiveShieldState();
+  const capturedAt = new Date().toISOString();
+  const activeApp = (snap && snap.appName) || "";
+  const windowTitle = (snap && snap.windowTitle) || "";
+
+  // Fail-closed: NEVER return screen pixels when Privacy Shield is active or manually paused.
+  if (shield.shielded) {
+    return {
+      ok: true,
+      shielded: true,
+      reason: shield.reason,
+      jpegBase64: null,
+      dataUrl: null,
+      width: 0,
+      height: 0,
+      activeApp,
+      windowTitle,
+      passwordRectsMasked: 0,
+      capturedAt,
+    };
+  }
+
+  const d = activeDisplay || resolveCurrentDisplay();
+  const cfg = store.getAll();
+  const passwordRects = (snap && Array.isArray(snap.passwordRects) ? snap.passwordRects : []);
+  const privateFrame = cfg.captureMode === "app" && snap && snap.frame ? snap.frame : null;
+
+  try {
+    const scale = Math.min(1, 1280 / Math.max(1, d.screenWidth, d.screenHeight));
+    const thumbW = Math.max(2, Math.round(d.screenWidth * scale));
+    const thumbH = Math.max(2, Math.round(d.screenHeight * scale));
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: thumbW, height: thumbH },
+    });
+    const match = sources.find((s) => String(s.display_id) === String(d.id)) || sources[0];
+    if (match && match.thumbnail && !match.thumbnail.isEmpty()) {
+      const sz = match.thumbnail.getSize();
+      let jpegBuf;
+      let maskedCount = 0;
+      if (passwordRects.length || privateFrame) {
+        const bmp = Buffer.from(match.thumbnail.toBitmap());
+        const maskRes = maskBgraPasswordRects(bmp, sz.width, sz.height, {
+          passwordRects,
+          display: d,
+          privateFrame,
+        });
+        maskedCount = maskRes.maskedCount;
+        jpegBuf = nativeImage.createFromBitmap(bmp, { width: sz.width, height: sz.height }).toJPEG(75);
+      } else {
+        jpegBuf = match.thumbnail.toJPEG(75);
+      }
+      const jpegBase64 = jpegBuf.toString("base64");
+      lastCapturedFrame = {
+        jpegBase64,
+        width: sz.width,
+        height: sz.height,
+        activeApp,
+        windowTitle,
+        passwordRectsMasked: maskedCount,
+        capturedAt,
+      };
+      return {
+        ok: true,
+        shielded: false,
+        reason: null,
+        jpegBase64,
+        dataUrl: `data:image/jpeg;base64,${jpegBase64}`,
+        width: sz.width,
+        height: sz.height,
+        activeApp,
+        windowTitle,
+        passwordRectsMasked: maskedCount,
+        capturedAt,
+      };
+    }
+  } catch {}
+
+  if (lastCapturedFrame && lastCapturedFrame.jpegBase64 && !passwordRects.length) {
+    return {
+      ok: true,
+      shielded: false,
+      reason: null,
+      ...lastCapturedFrame,
+      dataUrl: `data:image/jpeg;base64,${lastCapturedFrame.jpegBase64}`,
+    };
+  }
+
+  return {
+    ok: false,
+    shielded: false,
+    reason: null,
+    error: "capture_unavailable",
+    jpegBase64: null,
+    dataUrl: null,
+    width: 0,
+    height: 0,
+    activeApp,
+    windowTitle,
+    passwordRectsMasked: 0,
+    capturedAt,
+  };
+}
+
+function handleBridgeActivity({ limit = 25 } = {}) {
+  return {
+    ok: true,
+    ...metrics.snapshot(limit),
+  };
+}
+
+async function handleBridgeSetMode(mode) {
+  if (!["dry-run", "background", "drive", "guide"].includes(mode)) {
+    return { ok: false, error: "invalid mode" };
+  }
+  const cfg = store.getAll();
+  if (mode === "drive" && !cfg.driveConsent) {
+    return { ok: false, error: "Enable 'Allow Full Control mode' under Privacy & Settings in Skyfall first." };
+  }
+  activeMode = mode;
+  store.update({ mode });
+  await connectBrainFromSettings();
+  return { ok: true, mode };
+}
+
+function checkLocalOllama() {
+  return new Promise((resolve) => {
+    const req = http.get({ hostname: "127.0.0.1", port: 11434, path: "/api/tags", timeout: 1200 }, (res) => {
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(body);
+          const models = Array.isArray(parsed.models) ? parsed.models.map((m) => m.name) : [];
+          resolve({ ok: true, models });
+        } catch {
+          resolve({ ok: false, models: [] });
+        }
+      });
+    });
+    req.on("error", () => resolve({ ok: false, models: [] }));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ ok: false, models: [] });
+    });
+  });
+}
+
+function registerIpc() {
+  const fromBarOnly = (ev) => barWin && !barWin.isDestroyed() && ev.sender === barWin.webContents;
+  const fromApprovalOnly = (ev) => approvalWin && !approvalWin.isDestroyed() && ev.sender === approvalWin.webContents;
+
+  ipcMain.handle("bar:get-state", (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const cfg = store.getAll();
+    return {
+      settings: cfg,
+      planLabel: formatPlanLabel(cfg.provider),
+      subscriptions: lastSubscriptions,
+      connected: Boolean(brain && brain.verified),
+      brainInfo: brain ? brain.brainInfo : null,
+      mode: activeMode,
+      label: currentLabel,
+      task: activeTask,
+      displays: getNormalizedDisplays(),
+      activeDisplay: activeDisplay || resolveCurrentDisplay(),
+      uiaApp: lastUiaSnapshot ? lastUiaSnapshot.appName : "",
+      shield: privacyShieldState,
+      metrics: metrics.snapshot(),
+      workflows: workflows.list(),
+      recording: workflows.recording,
+    };
+  });
+
+  ipcMain.handle("bar:send-text", async (ev, text) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return dispatchUserCommand(text);
+  });
+
+  ipcMain.handle("bar:run-demo", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return runShowcaseDemo();
+  });
+
+  ipcMain.handle("bar:set-mode", async (ev, mode) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    if (!["dry-run", "background", "drive", "guide"].includes(mode)) return { ok: false, error: "invalid mode" };
+    const cfg = store.getAll();
+    if (mode === "drive" && !cfg.driveConsent) {
+      return { ok: false, error: "Turn on 'Allow Full Control mode' under Privacy & Settings first." };
+    }
+    activeMode = mode;
+    store.update({ mode });
+    await connectBrainFromSettings();
+    return { ok: true, mode };
+  });
+
+  ipcMain.handle("bar:stop", (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    triggerHardStop("button");
+    return { ok: true };
+  });
+
+  ipcMain.handle("bar:show-numbers", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    numbersVisible = !numbersVisible;
+    if (numbersVisible) {
+      const snap = await refreshUiaSnapshot();
+      const elems = (snap && snap.elements ? snap.elements : []).slice(0, 48);
+      sendOverlay({ kind: "numbers", elements: elems });
+      return { ok: true, visible: true, count: elems.length };
+    }
+    sendOverlay({ kind: "numbers", elements: [] });
+    return { ok: true, visible: false, count: 0 };
+  });
+
+  ipcMain.handle("bar:toggle-live", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    // Skyfall Desktop never opens a microphone or TTS session; always route voice to Antigravity.
+    if (uia) {
+      const focused = await uia.focusApp({ query: "Antigravity", selfPid: process.pid }).catch(() => null);
+      if (focused && focused.ok) {
+        return {
+          ok: true,
+          on: false,
+          routedToAntigravity: true,
+          message:
+            "Switched to Antigravity for voice — start a Voice Call there (Skyfall Desktop is silent with zero mic contention).",
+        };
+      }
+    }
+    const agyBin = findAgyBin();
+    if (agyBin) {
+      const cleanEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (!/_(API_KEY|TOKEN|SECRET)$/i.test(k)) cleanEnv[k] = v;
+      }
+      openVisiblePowerShell(
+        "Antigravity Voice Call + Skyfall",
+        `Write-Host 'Press F6 (or type /voice live) to start an Antigravity Live Voice Call with Skyfall desktop control.' -ForegroundColor Cyan; & '${agyBin.replace(/'/g, "''")}'`,
+        cleanEnv
+      );
+      return {
+        ok: true,
+        on: false,
+        routedToAntigravity: true,
+        message:
+          "Opened Antigravity CLI — press F6 (or type /voice live) for voice calls while Skyfall executes silently in the background.",
+      };
+    }
+    return {
+      ok: true,
+      on: false,
+      routedToAntigravity: true,
+      message: "Voice calls run natively in Antigravity (Skyfall Desktop local audio is disabled).",
+    };
+  });
+
+  ipcMain.handle("bar:speak-reply", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return { ok: false, silenced: true, reason: "voice_owned_by_antigravity" };
+  });
+
+  ipcMain.handle("bar:update-settings", async (ev, patch) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const updated = store.update(patch);
+    activeDisplay = resolveCurrentDisplay();
+    return updated;
+  });
+
+  ipcMain.handle("bar:set-api-key", (ev, provider, key) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return store.setApiKey(provider, key);
+  });
+
+  ipcMain.handle("bar:detect-subscriptions", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const subs = await detectSubscriptionsCoalesced();
+    return {
+      ...subs,
+      configuredKeys: store.configuredProviders(),
+    };
+  });
+
+  ipcMain.handle("bar:use-subscription", async (ev, opts) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const spec = String((opts && opts.spec) || "").trim();
+    if (!spec || spec.length > 200) {
+      return { ok: false, error: "Please choose a valid AI plan." };
+    }
+    const patch = {
+      provider: spec,
+      dismissedWelcomeBanner: true,
+    };
+    // Keep safety checks local & free for subscription and local plans so no separate OpenAI API key is needed.
+    if (isSubscriptionSpec(spec) || spec.startsWith("ollama:") || spec.startsWith("lmstudio:") || spec.startsWith("fake:")) {
+      patch.decider = "local";
+    } else if (opts && typeof opts.decider === "string" && opts.decider.trim()) {
+      patch.decider = opts.decider.trim();
+    }
+    patch.stt = "off";
+    patch.speakReplies = false;
+    const updated = store.update(patch);
+    try {
+      const info = await connectBrainFromSettings();
+      return {
+        ok: true,
+        settings: updated,
+        planLabel: formatPlanLabel(updated.provider),
+        info,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        settings: updated,
+        planLabel: formatPlanLabel(updated.provider),
+        error: String((err && err.message) || err),
+      };
+    }
+  });
+
+  ipcMain.handle("bar:signin-subscription", async (ev, planId) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const id = String(planId || "");
+    const res = await launchSubscriptionSignIn(id, shell);
+    if (res && res.ok && res.action === "already_signed_in" && res.spec) {
+      const updated = store.update({
+        provider: res.spec,
+        decider: "local",
+        dismissedWelcomeBanner: true,
+      });
+      const subs = await detectSubscriptionsCoalesced();
+      try {
+        const info = await connectBrainFromSettings();
+        return {
+          ...res,
+          connected: true,
+          settings: updated,
+          subscriptions: subs,
+          planLabel: formatPlanLabel(updated.provider),
+          info,
+        };
+      } catch (err) {
+        return {
+          ...res,
+          ok: false,
+          connected: false,
+          settings: updated,
+          subscriptions: subs,
+          planLabel: formatPlanLabel(updated.provider),
+          error: String((err && err.message) || err),
+        };
+      }
+    }
+    return res;
+  });
+
+  ipcMain.handle("bar:reconnect-brain", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    try {
+      const info = await connectBrainFromSettings();
+      const updated = store.getAll();
+      return { ok: true, info, settings: updated, planLabel: formatPlanLabel(updated.provider) };
+    } catch (err) {
+      const updated = store.getAll();
+      return {
+        ok: false,
+        settings: updated,
+        planLabel: formatPlanLabel(updated.provider),
+        error: String((err && err.message) || err),
+      };
+    }
+  });
+
+  ipcMain.handle("bar:discover-cdp", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return discoverTabs(store.getAll().cdpPort || 9222);
+  });
+
+  ipcMain.handle("bar:launch-cdp", (ev, browser) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return launchCdpBrowser({ browser, port: store.getAll().cdpPort || 9222 });
+  });
+
+  ipcMain.handle("bar:inspect-cdp", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return inspectActiveTab(store.getAll().cdpPort || 9222);
+  });
+
+  ipcMain.handle("bar:list-windows", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return uia.windows({ selfPid: process.pid });
+  });
+
+  ipcMain.handle("bar:list-workflows", (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return { workflows: workflows.list(), recording: workflows.recording };
+  });
+
+  ipcMain.handle("bar:save-workflow", (ev, wf) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    workflows.saveWorkflow(wf);
+    return { workflows: workflows.list() };
+  });
+
+  ipcMain.handle("bar:delete-workflow", (ev, name) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return { workflows: workflows.deleteWorkflow(name) };
+  });
+
+  ipcMain.handle("bar:toggle-recording", (ev, name) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    if (workflows.recording) {
+      const saved = workflows.stopRecording();
+      return { recording: null, saved, workflows: workflows.list() };
+    }
+    const rec = workflows.startRecording(name);
+    return { recording: rec, workflows: workflows.list() };
+  });
+
+  ipcMain.handle("bar:get-metrics", (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return metrics.snapshot();
+  });
+
+  ipcMain.handle("bar:check-ollama", (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    return checkLocalOllama();
+  });
+
+  ipcMain.on("bar:resize", (ev, { width, height }) => {
+    if (!fromBarOnly(ev)) return;
+    if (barWin && !barWin.isDestroyed()) {
+      const w = Math.max(460, Math.min(780, Math.round(width || 620)));
+      const h = Math.max(96, Math.min(760, Math.round(height || 148)));
+      barWin.setSize(w, h);
+    }
+  });
+
+  ipcMain.on("bar:hide", (ev) => {
+    if (!fromBarOnly(ev)) return;
+    if (barWin && !barWin.isDestroyed()) {
+      barWin.hide();
+      barWin.setSkipTaskbar(true);
+    }
+  });
+
+  ipcMain.handle("bar:get-desktop-source", async (ev) => {
+    if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const sources = await desktopCapturer.getSources({ types: ["screen"] });
+    if (!sources.length) return null;
+    const d = resolveCurrentDisplay();
+    activeDisplay = d;
+    const match = sources.find((s) => String(s.display_id) === String(d.id)) || sources[0];
+    return { sourceId: match.id, display: d };
+  });
+
+  ipcMain.on("capture:frame", (ev, jpegArrayBuf, meta) => {
+    if (!fromBarOnly(ev) || !brain || !brain.verified || privacyShieldState.shielded) return;
+    const buf = Buffer.from(jpegArrayBuf || []);
+    if (buf.length < 16) return;
+    lastRendererFrameAt = Date.now();
+    // Hardware-safe diff gate: skip identical screen frames to save tokens and RX 580/CPU cycles
+    if (frameDiffGate && !frameDiffGate.shouldSend(buf)) return;
+    const d = activeDisplay || resolveCurrentDisplay();
+    const frameWidth = Math.max(2, Math.round((meta && meta.width) || d.screenWidth));
+    const frameHeight = Math.max(2, Math.round((meta && meta.height) || d.screenHeight));
+    lastFrameMapping = {
+      originX: d.originX,
+      originY: d.originY,
+      screenWidth: d.screenWidth,
+      screenHeight: d.screenHeight,
+      frameWidth,
+      frameHeight,
+    };
+    if (executor) executor.setContext({ frameMapping: lastFrameMapping });
+    lastCapturedFrame = {
+      jpegBase64: buf.toString("base64"),
+      width: frameWidth,
+      height: frameHeight,
+      activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+      windowTitle: (lastUiaSnapshot && lastUiaSnapshot.windowTitle) || "",
+      passwordRectsMasked: (lastUiaSnapshot && lastUiaSnapshot.passwordRects ? lastUiaSnapshot.passwordRects.length : 0),
+      capturedAt: new Date().toISOString(),
+    };
+    const seq = brain.sendFrame(buf, {
+      width: frameWidth,
+      height: frameHeight,
+      display: (Number(d.id) >>> 0) || 1,
+      scale: d.scale,
+      changed_rect: (meta && meta.changedRect) || [],
+    });
+    // Protocol rule: ax.elements is ONLY accepted when the active brain session is bound to a single target app and not local!
+    // In whole-screen mode, the brain fetches UIA controls on demand via ax.query -> ax.result.
+    const appLocked = Boolean(sessionTargetApp) && !sessionIsLocal;
+    if (appLocked && lastUiaSnapshot && seq > 0) {
+      const elements = (lastUiaSnapshot.elements || []).slice(0, 96).map((e) => ({
+        n: e.n,
+        role: e.role,
+        title: e.title,
+        enabled: Boolean(e.enabled),
+        x: Math.round(((e.x - d.originX) / Math.max(1, d.screenWidth)) * frameWidth),
+        y: Math.round(((e.y - d.originY) / Math.max(1, d.screenHeight)) * frameHeight),
+        w: Math.max(1, Math.round((e.w / Math.max(1, d.screenWidth)) * frameWidth)),
+        h: Math.max(1, Math.round((e.h / Math.max(1, d.screenHeight)) * frameHeight)),
+      }));
+      brain.sendAxElements({
+        table: lastUiaSnapshot.windowId || `t_${seq}`,
+        frameSeq: seq,
+        frame: [frameWidth, frameHeight],
+        elements,
+        truncated: Boolean(lastUiaSnapshot.truncated),
+      });
+    }
+  });
+
+  ipcMain.on("voice:chunk", () => {
+    // Disabled: zero mic contention with Antigravity Voice Calls.
+  });
+
+  ipcMain.on("voice:end", () => {
+    // Disabled: zero mic contention with Antigravity Voice Calls.
+  });
+
+  ipcMain.handle("approval:decide", (ev, confirmId, approved) => {
+    if (!fromApprovalOnly(ev)) throw new Error("unauthorized");
+    if (!pendingConfirm || pendingConfirm.confirmId !== confirmId) {
+      return { ok: false, error: "no_matching_confirm" };
+    }
+    if (approved && Date.now() - pendingConfirm.openedAt < 450) {
+      return { ok: false, error: "settle_window_active" };
+    }
+    closePendingConfirm(Boolean(approved), approved ? "user_approved" : "user_denied");
+    return { ok: true };
+  });
+}
+
+async function runSmokeCheck() {
+  try {
+    const ping = await uia.ping();
+    const wins = await uia.windows({ selfPid: process.pid });
+    const tabs = await uia.browserTabs({ selfPid: process.pid });
+    const snap = await refreshUiaSnapshot();
+    const subs = await detectSubscriptionsCoalesced();
+    const autoPatch = resolveAutoConnectProvider(store.getAll(), subs);
+    if (autoPatch) store.update(autoPatch);
+    const info = await connectBrainFromSettings({ modeOverride: "dry-run" });
+    const brainErrors = [];
+    brain.on("msg:error", (e) => brainErrors.push(e));
+
+    const overlayProtection = [];
+    for (const [id, { win }] of overlayWindows) {
+      overlayProtection.push({ displayId: id, excluded: win32.excludeWindowFromCapture(win.getNativeWindowHandle()) });
+    }
+    const approvalProtected = win32.excludeWindowFromCapture(approvalWin.getNativeWindowHandle());
+
+    // Verify showcase demo + Lane 0 metrics + Lane 3 hard-deny safety + subscription detection!
+    const demoRes = await runShowcaseDemo();
+    const shellBlocked = checkShellCommand("Remove-Item -Recurse -Force C:\\");
+
+    const donePromise = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ timedOut: true }), 25000);
+      brain.on("msg:task.updated", (d) => {
+        if (d.state === "done" || d.state === "stopped") {
+          clearTimeout(timer);
+          resolve({ timedOut: false, task: d });
+        }
+      });
+    });
+
+    const validJpeg = Buffer.from(
+      "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+      "base64"
+    );
+    const smokeDisplayId = (Number(activeDisplay && activeDisplay.id) >>> 0) || 1;
+    brain.sendFrame(validJpeg, { width: 1280, height: 720, display: smokeDisplayId, scale: 1 });
+    brain.sendText("scroll down");
+    const taskOutcome = await donePromise;
+    if (brainErrors.length) {
+      throw new Error(`Unexpected brain errors during smoke: ${JSON.stringify(brainErrors)}`);
+    }
+
+    const activeCfg = store.getAll();
+    console.log(
+      JSON.stringify({
+        smoke: "PASS",
+        version: "2.0-apex",
+        displaysCount: overlayWindows.size,
+        overlayProtection,
+        approvalExcludedFromCapture: approvalProtected,
+        uiaPing: ping,
+        visibleWindows: wins.ok ? wins.windows.length : 0,
+        browserTabsCount: tabs && tabs.ok && Array.isArray(tabs.tabs) ? tabs.tabs.length : 0,
+        browserTabsElapsedMs: tabs ? tabs.elapsedMs : null,
+        uiaElements: snap ? (snap.elements || []).length : 0,
+        voiceSilenced: true,
+        micCaptureEnabled: false,
+        barVisibleOnStart: Boolean(barWin && !barWin.isDestroyed() && barWin.isVisible()),
+        brainSession: info.session,
+        activeProvider: activeCfg.provider,
+        planLabel: formatPlanLabel(activeCfg.provider),
+        ownerProofVerified: brain.verified,
+        demoOk: demoRes.ok,
+        shellHardBlocked: shellBlocked.hardBlocked,
+        detectedSubscriptions: subs.plans.map((p) => ({
+          id: p.id,
+          installed: p.installed,
+          signedIn: p.signedIn,
+          connected: p.connected,
+          backend: p.backend || null,
+          planLabel: p.planLabel,
+        })),
+        metrics: metrics.snapshot(),
+        taskOutcome,
+      })
+    );
+    if (brain) await brain.stop();
+    if (uia) uia.close();
+    app.exit(0);
+  } catch (err) {
+    console.error("SMOKE_FAIL:", err);
+    if (brain) {
+      try {
+        await brain.stop();
+      } catch {}
+    }
+    if (uia) uia.close();
+    app.exit(1);
+  }
+}
+
+if (!SMOKE_MODE) {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+  } else {
+    app.on("second-instance", () => {
+      if (barWin && !barWin.isDestroyed()) {
+        barWin.setSkipTaskbar(false);
+        barWin.show();
+        barWin.focus();
+      }
+    });
+  }
+}
+
+app.whenReady().then(async () => {
+  // Enforce zero audio capture / speaker sessions at the Electron Chromium session layer.
+  // Allows strictly video-only desktop screen capture for the Vision Brain while denying all mic/audio permissions.
+  if (session && session.defaultSession) {
+    session.defaultSession.setPermissionCheckHandler((_wc, permission, _origin, details) => {
+      if (permission === "audioCapture" || permission === "speaker-selection") return false;
+      if (permission === "media" && details && details.mediaType === "audio") return false;
+      return permission === "media" && details && details.mediaType === "video";
+    });
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      if (permission === "audioCapture" || permission === "speaker-selection") {
+        callback(false);
+        return;
+      }
+      if (permission === "media") {
+        const types = Array.isArray(details && details.mediaTypes) ? details.mediaTypes : [];
+        const videoOnly = types.length > 0 && types.every((t) => t === "video");
+        callback(videoOnly);
+        return;
+      }
+      callback(false);
+    });
+  }
+
+  win32 = createWin32Driver();
+  uia = new UiaClient();
+  const userDataDir = app.getPath("userData");
+  store = new SettingsStore(userDataDir, safeStorage);
+  workflows = new WorkflowStore(userDataDir);
+  metrics = new MetricsTracker();
+  atlasMemory = new AtlasMemoryClient({ userDataDir });
+  workspaces = new WorkspaceManager(userDataDir);
+  audioCtrl = new AudioController({ scriptDir: userDataDir });
+  clipboardEngine = new ClipboardEngine({
+    clipboard,
+    isShielded: () => Boolean(privacyShieldState.shielded || manualShieldPaused),
+  });
+  clipboardEngine.startPolling(3000);
+  routineScheduler = new RoutineScheduler({
+    userDataDir,
+    onRunCommand: (cmd) => dispatchUserCommand(cmd, { fromWorkflow: true }),
+  });
+  routineScheduler.start();
+  frameDiffGate = new FrameDiffGate({ threshold: 0.012, maxSkipMs: 4500 });
+  l4CapturePump = new OnDemandCapturePump({
+    captureFrame: () => handleBridgeScreenshot(),
+    isActive: () => Boolean(brainTaskActive && brain && brain.verified),
+    isShielded: () => Boolean(privacyShieldState && privacyShieldState.shielded),
+    hasRecentRendererFrame: () => Date.now() - lastRendererFrameAt < 1200,
+    getIntervalMs: () => ((store && store.getAll().tokenMode) === "balanced" ? 450 : 750),
+    diffGate: frameDiffGate,
+    sendFrame: (buf, shot) => {
+      const d = activeDisplay || resolveCurrentDisplay();
+      const frameWidth = Math.max(2, Math.round((shot && shot.width) || d.screenWidth));
+      const frameHeight = Math.max(2, Math.round((shot && shot.height) || d.screenHeight));
+      lastFrameMapping = {
+        originX: d.originX,
+        originY: d.originY,
+        screenWidth: d.screenWidth,
+        screenHeight: d.screenHeight,
+        frameWidth,
+        frameHeight,
+      };
+      if (executor) executor.setContext({ frameMapping: lastFrameMapping });
+      const seq = brain.sendFrame(buf, {
+        width: frameWidth,
+        height: frameHeight,
+        display: (Number(d.id) >>> 0) || 1,
+        scale: d.scale,
+      });
+      const appLocked = Boolean(sessionTargetApp) && !sessionIsLocal;
+      if (appLocked && lastUiaSnapshot && seq > 0) {
+        const elements = (lastUiaSnapshot.elements || []).slice(0, 96).map((e) => ({
+          n: e.n,
+          role: e.role,
+          title: e.title,
+          enabled: Boolean(e.enabled),
+          x: Math.round(((e.x - d.originX) / Math.max(1, d.screenWidth)) * frameWidth),
+          y: Math.round(((e.y - d.originY) / Math.max(1, d.screenHeight)) * frameHeight),
+          w: Math.max(1, Math.round((e.w / Math.max(1, d.screenWidth)) * frameWidth)),
+          h: Math.max(1, Math.round((e.h / Math.max(1, d.screenHeight)) * frameHeight)),
+        }));
+        brain.sendAxElements(seq, lastUiaSnapshot.appName || "", elements);
+      }
+      return seq;
+    },
+  });
+  // Non-blocking startup pull of any saved Skyfall workflows from Memory Atlas
+  atlasMemory.pullWorkflows(workflows).catch(() => {});
+
+  createAllOverlays();
+  createBarWindow();
+  createApprovalWindow();
+  createTrayIcon();
+  registerIpc();
+
+  screen.on("display-added", () => createAllOverlays());
+  screen.on("display-removed", () => createAllOverlays());
+  screen.on("display-metrics-changed", () => createAllOverlays());
+
+  try {
+    globalShortcut.register(store.getAll().hotkey || "Control+Space", () => toggleBarVisibility());
+  } catch {}
+
+  startGlobalKeyMonitor();
+  // Adaptive low-overhead UIA heartbeat (4s idle; commands refresh on demand in ~15ms for 100% speed at <0.5% idle CPU)
+  uiaPollTimer = setInterval(() => {
+    if (isBusy || numbersVisible || (barWin && !barWin.isDestroyed() && barWin.isVisible())) {
+      refreshUiaSnapshot().catch(() => {});
+    }
+  }, 4000);
+
+  if (SMOKE_MODE) {
+    await runSmokeCheck();
+    return;
+  }
+
+  extensionBridge = new ExtensionBridge({
+    extensionDir: path.join(__dirname, "..", "..", "extension"),
+  });
+  try {
+    await extensionBridge.start();
+  } catch {}
+
+  nativeMessaging = new NativeMessagingInstaller({
+    extensionDir: path.join(__dirname, "..", "..", "extension"),
+    hostScriptPath: path.join(__dirname, "..", "..", "extension", "native-host.js"),
+  });
+  // Non-blocking user-scoped HKCU registration so Chrome/Edge/Brave auto-pair with zero manual codes
+  nativeMessaging.install().catch(() => {});
+
+  screenWatcher = new ScreenWatcher({
+    captureScreenshot: () => handleBridgeScreenshot(),
+    runOcr: async ({ jpegBase64, query }) => {
+      if (!uia) return { ok: false, error: "uia_unavailable" };
+      const d = activeDisplay || resolveCurrentDisplay();
+      return uia.ocr({
+        jpegBase64,
+        query: query || "",
+        originX: d.originX,
+        originY: d.originY,
+        screenWidth: d.screenWidth,
+        screenHeight: d.screenHeight,
+      });
+    },
+    readBrowserTab: async ({ tabQuery }) => {
+      if (!extensionBridge || !extensionBridge.isConnected()) {
+        return { ok: false, error: "extension_not_connected" };
+      }
+      const req = { maxChars: 2400 };
+      if (tabQuery) req.tabQuery = tabQuery;
+      return extensionBridge.request("dom.read", req, 4500);
+    },
+    isShielded: () => Boolean(privacyShieldState.shielded || manualShieldPaused),
+    onTrigger: (evt) => {
+      sendOverlay({
+        kind: "ambient",
+        state: "done",
+        label: `Watch · ${evt.name}`,
+        detail: String(evt.detail || "Matched").slice(0, 60),
+      });
+      recordAndPushMetric({
+        lane: "L1.5",
+        action: `watch:${evt.name}`,
+        ok: true,
+        elapsedMs: 12,
+        detail: evt.detail || evt.mode,
+      });
+    },
+    onRunCommand: (cmd) => dispatchUserCommand(cmd, { fromWorkflow: true }),
+  });
+
+  secretRelay = new SecretRelayEngine({
+    clipboard,
+    clipboardEngine,
+    requestApproval: (summary, opts) => requestLocalApproval({ summary, ...(opts || {}) }),
+    selectTab: async (query) => {
+      if (extensionBridge && extensionBridge.isConnected()) {
+        return extensionBridge.request("tabs.select", { query }, 4000);
+      }
+      return handleBridgeSelectTab({ query });
+    },
+    clickControl: async (query) => {
+      if (extensionBridge && extensionBridge.isConnected()) {
+        const extRes = await extensionBridge.request("dom.act", { action: "click", query }, 4000);
+        if (extRes && extRes.ok) return extRes;
+      }
+      return dispatchUserCommand(`click ${query}`, { fromWorkflow: true });
+    },
+    focusControl: async (query) => {
+      if (extensionBridge && extensionBridge.isConnected()) {
+        const extRes = await extensionBridge.request("dom.act", { action: "focus", query }, 4000);
+        if (extRes && extRes.ok) return extRes;
+      }
+      return dispatchUserCommand(`click ${query}`, { fromWorkflow: true });
+    },
+    sendCopy: () => dispatchUserCommand("copy", { fromWorkflow: true }),
+    sendPaste: () => dispatchUserCommand("paste", { fromWorkflow: true }),
+  });
+
+  desktopBridge = new DesktopBridge({
+    onDo: handleBridgeDo,
+    onWindows: handleBridgeWindows,
+    onStatus: handleBridgeStatus,
+    onStop: () => {
+      const released = triggerHardStop("mcp");
+      return { ok: true, stopped: true, released };
+    },
+    onSetMode: handleBridgeSetMode,
+    onTabs: handleBridgeTabs,
+    onCloseTabs: handleBridgeCloseTabs,
+    onSelectTab: handleBridgeSelectTab,
+    onScreenshot: handleBridgeScreenshot,
+    onGetShield: handleBridgeGetShield,
+    onSetShield: handleBridgeSetShield,
+    onActivity: handleBridgeActivity,
+    onGetVisuals: handleBridgeGetVisuals,
+    onSetVisuals: handleBridgeSetVisuals,
+    onExtension: handleBridgeExtension,
+    onBrowser: handleBridgeBrowser,
+    onWorkflows: handleBridgeWorkflows,
+    onBatch: handleBridgeBatch,
+    onWorkspaces: handleBridgeWorkspaces,
+    onAudio: handleBridgeAudio,
+    onClipboard: handleBridgeClipboard,
+    onRoutines: handleBridgeRoutines,
+    onAtlas: handleBridgeAtlas,
+    onSecretRelay: handleBridgeSecretRelay,
+    onOcr: handleBridgeOcr,
+    onWatcher: handleBridgeWatcher,
+    onNativeHost: handleBridgeNativeHost,
+  });
+  try {
+    await desktopBridge.start();
+  } catch {}
+
+  let subs = null;
+  try {
+    subs = await detectSubscriptionsCoalesced();
+    const autoPatch = resolveAutoConnectProvider(store.getAll(), subs);
+    if (autoPatch) {
+      store.update(autoPatch);
+    }
+  } catch {}
+
+  try {
+    await connectBrainFromSettings();
+  } catch (err) {
+    sendBar({ type: "error", code: "brain_start", message: String(err && err.message ? err.message : err) });
+  }
+
+  if (subs) {
+    const updatedCfg = store.getAll();
+    sendBar({
+      type: "subscriptions.update",
+      subscriptions: subs,
+      settings: updatedCfg,
+      planLabel: formatPlanLabel(updatedCfg.provider),
+    });
+  }
+});
+
+app.on("will-quit", async () => {
+  globalShortcut.unregisterAll();
+  if (keyPollTimer) clearInterval(keyPollTimer);
+  if (uiaPollTimer) clearInterval(uiaPollTimer);
+  if (clipboardEngine) clipboardEngine.stopPolling();
+  if (routineScheduler) routineScheduler.stop();
+  if (screenWatcher) screenWatcher.stopAll();
+  if (l4CapturePump) l4CapturePump.stop();
+  if (executor) executor.abort();
+  if (uia) uia.close();
+  if (desktopBridge) await desktopBridge.close();
+  if (extensionBridge) await extensionBridge.close();
+  if (brain) await brain.stop();
+});
+
+app.on("window-all-closed", (e) => {
+  e.preventDefault();
+});

@@ -1,0 +1,434 @@
+"use strict";
+
+/**
+ * 5-Lane Hybrid Intelligent Command Router.
+ *  - Lane 0: Instant Local Commands & Saved Workflows (~1-15ms, $0)
+ *  - Lane 1: Fuzzy Native Windows UIA Zero-Mouse Activation (~15-40ms, $0)
+ *  - Lane 2: Live Auto Browser CDP DOM Execution (~15-35ms, $0)
+ *  - Lane 3: Confirmed Local Shell Turbo Lane (hard-gated + isolated Approval Card)
+ *  - Lane 4: Escalate to Streaming Multi-Model Vision Brain (WebSocket)
+ */
+
+const RISKY_BUTTON_RX = /\b(send|post|publish|tweet|delete|remove|trash|erase|pay|buy|purchase|checkout|order|confirm|submit|transfer|approve|sign out|log out|uninstall|format|wipe|overwrite)\b/i;
+
+const NUMBER_WORDS = {
+  one: 1, first: 1, "1st": 1,
+  two: 2, second: 2, "2nd": 2,
+  three: 3, third: 3, "3rd": 3,
+  four: 4, fourth: 4, "4th": 4,
+  five: 5, fifth: 5, "5th": 5,
+  six: 6, sixth: 6, "6th": 6,
+  seven: 7, seventh: 7, "7th": 7,
+  eight: 8, eighth: 8, "8th": 8,
+  nine: 9, ninth: 9, "9th": 9,
+  ten: 10, tenth: 10, "10th": 10,
+  eleven: 11, eleventh: 11, "11th": 11,
+  twelve: 12, twelfth: 12, "12th": 12,
+  thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
+};
+
+function parseTabNumber(raw) {
+  const clean = String(raw || "").trim().toLowerCase().replace(/^#/, "");
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) {
+    const n = Number(clean);
+    return n >= 1 && n <= 200 ? n : null;
+  }
+  const ord = /^(\d+)(?:st|nd|rd|th)$/.exec(clean);
+  if (ord) {
+    const n = Number(ord[1]);
+    return n >= 1 && n <= 200 ? n : null;
+  }
+  return Object.prototype.hasOwnProperty.call(NUMBER_WORDS, clean) ? NUMBER_WORDS[clean] : null;
+}
+
+function normalizeBrowserName(raw) {
+  const b = String(raw || "").trim().toLowerCase();
+  if (!b) return "";
+  if (b === "chrome" || b === "google chrome") return "chrome";
+  if (b === "edge" || b === "msedge" || b === "microsoft edge") return "msedge";
+  if (b === "brave" || b === "brave browser") return "brave";
+  return "";
+}
+
+function stripTrailingBrowser(text) {
+  const m = /^(.+?)\s+(?:in|on)\s+(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave)\s*$/i.exec(text);
+  if (m) {
+    return { text: m[1].trim(), browser: normalizeBrowserName(m[2]) };
+  }
+  return { text: text.trim(), browser: "" };
+}
+
+function classifyBrowserTabCommand(rawText) {
+  const trimmed = String(rawText || "").trim().replace(/[.?!]+$/, "").trim();
+  if (!trimmed || !/\btabs?\b/i.test(trimmed)) return null;
+
+  const { text, browser: trailingBrowser } = stripTrailingBrowser(trimmed);
+
+  // 1b) Close duplicate browser tabs (instant zero-token companion extension / L2)
+  if (/^close\s+(?:all\s+)?duplicate\s+tabs?$/i.test(text)) {
+    return { lane: "L2", kind: "ext_close_duplicates" };
+  }
+
+  // 1c) Group browser tabs ("group youtube tabs", "group all github tabs")
+  const groupMatch = /^group\s+(?:all\s+|my\s+|the\s+)?(.+?)\s+tabs?$/i.exec(text);
+  if (groupMatch && groupMatch[1].trim()) {
+    return { lane: "L2", kind: "ext_group_tabs", query: groupMatch[1].trim() };
+  }
+
+  // 1d) Mute / unmute browser tab ("mute tab", "unmute youtube tab")
+  const muteTabMatch = /^(mute|unmute)\s+(?:the\s+|this\s+|current\s+|active\s+)?(?:(.+?)\s+)?tab$/i.exec(text);
+  if (muteTabMatch) {
+    return {
+      lane: "L2",
+      kind: "ext_mute_tab",
+      muted: muteTabMatch[1].toLowerCase() === "mute",
+      query: (muteTabMatch[2] || "").trim(),
+    };
+  }
+
+  // 1) List browser tabs
+  const listMatch = /^(?:list|show|get|what|which)\s+(?:all\s+|my\s+|open\s+|the\s+)*(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tabs(?:\s+are\s+open)?$/i.exec(text);
+  if (listMatch) {
+    const browser = normalizeBrowserName(listMatch[1]) || trailingBrowser;
+    const out = { lane: "L0", kind: "browser_tabs_list" };
+    if (browser) out.browser = browser;
+    return out;
+  }
+
+  // 2) Close all tabs except first N / Keep only first N tabs
+  const keepMatch =
+    /^(?:close\s+(?:all|every|the)?\s*(?:other\s+)?(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tabs?\s+(?:except|other\s+than|besides|but)\s+(?:the\s+)?(?:first|top|leftmost)\s+([a-z0-9#]+)(?:\s+tabs?)?|keep\s+(?:only\s+)?(?:the\s+)?(?:first|top|leftmost)\s+([a-z0-9#]+)\s+(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tabs?)$/i.exec(text);
+  if (keepMatch) {
+    const numTok = keepMatch[2] || keepMatch[3];
+    const keepFirst = parseTabNumber(numTok);
+    if (keepFirst !== null) {
+      const browser = normalizeBrowserName(keepMatch[1] || keepMatch[4]) || trailingBrowser;
+      const out = { lane: "L0", kind: "browser_tabs_close", keepFirst };
+      if (browser) out.browser = browser;
+      return out;
+    }
+  }
+
+  // 3) Close active / current tab
+  const closeActiveMatch = /^close\s+(?:(?:this|the|my)\s+)?(?:(?:current|active)\s+)?(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tab$/i.exec(text);
+  if (closeActiveMatch) {
+    const browser = normalizeBrowserName(closeActiveMatch[1]) || trailingBrowser;
+    const out = { lane: "L0", kind: "browser_tabs_close", activeOnly: true };
+    if (browser) out.browser = browser;
+    return out;
+  }
+
+  // 4) Close tab(s) by explicit index or ordinal ("close tab 2", "close the second tab", "close tabs 2 and 4")
+  const closeMultiIdx = /^close\s+(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tabs\s+([\d#,\s]+(?:and\s+[\d#]+)?)$/i.exec(text);
+  if (closeMultiIdx) {
+    const parts = closeMultiIdx[2].split(/(?:,|\band\b|\s)+/i).map(parseTabNumber).filter((n) => n !== null);
+    if (parts.length) {
+      const browser = normalizeBrowserName(closeMultiIdx[1]) || trailingBrowser;
+      const out = { lane: "L0", kind: "browser_tabs_close", indices: [...new Set(parts)] };
+      if (browser) out.browser = browser;
+      return out;
+    }
+  }
+
+  const closeByNum =
+    /^close\s+(?:the\s+)?(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?(?:tab\s+#?([a-z0-9]+)|([a-z0-9]+)\s+(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tab)$/i.exec(text);
+  if (closeByNum) {
+    const idx = parseTabNumber(closeByNum[2] || closeByNum[3]);
+    if (idx !== null) {
+      const browser = normalizeBrowserName(closeByNum[1] || closeByNum[4]) || trailingBrowser;
+      const out = { lane: "L0", kind: "browser_tabs_close", index: idx };
+      if (browser) out.browser = browser;
+      return out;
+    }
+  }
+
+  // 5) Close tabs matching query ("close all instagram tabs", "close the gmail tab")
+  const closeQuery = /^close\s+(?:all\s+|every\s+|the\s+|my\s+)?(.+?)\s+tabs?$/i.exec(text);
+  if (closeQuery) {
+    let q = closeQuery[1].trim();
+    const browserPrefix = /^(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave)\s+(.+)$/i.exec(q);
+    let browser = trailingBrowser;
+    if (browserPrefix) {
+      browser = normalizeBrowserName(browserPrefix[1]) || browser;
+      q = browserPrefix[2].trim();
+    }
+    q = q.replace(/^(?:the|my|all|every)\s+/i, "").trim();
+    if (q && !/^(?:this|current|active|browser|open)$/i.test(q)) {
+      const out = { lane: "L0", kind: "browser_tabs_close", query: q };
+      if (browser) out.browser = browser;
+      return out;
+    }
+  }
+
+  // 6) Select / switch to tab by index or ordinal ("switch to tab 2", "go to the third tab")
+  const selectByNum =
+    /^(?:switch\s+to|go\s+to|select|focus|activate|open|show)\s+(?:the\s+)?(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?(?:tab\s+#?([a-z0-9]+)|([a-z0-9]+)\s+(?:(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave|browser)\s+)?tab)$/i.exec(text);
+  if (selectByNum) {
+    const idx = parseTabNumber(selectByNum[2] || selectByNum[3]);
+    if (idx !== null) {
+      const browser = normalizeBrowserName(selectByNum[1] || selectByNum[4]) || trailingBrowser;
+      const out = { lane: "L0", kind: "browser_tabs_select", index: idx };
+      if (browser) out.browser = browser;
+      return out;
+    }
+  }
+
+  // 7) Select / switch to tab by query ("switch to the gmail tab", "go to youtube tab", "switch to tab gmail")
+  const selectByQuery =
+    /^(?:switch\s+to|go\s+to|select|focus|activate)\s+(?:the\s+)?(?:tab\s+(.+)|(.+?)\s+tab)$/i.exec(text);
+  if (selectByQuery) {
+    let q = (selectByQuery[1] || selectByQuery[2] || "").trim();
+    let browser = trailingBrowser;
+    const browserPrefix = /^(google\s+chrome|microsoft\s+edge|chrome|edge|msedge|brave)\s+(.+)$/i.exec(q);
+    if (browserPrefix) {
+      browser = normalizeBrowserName(browserPrefix[1]) || browser;
+      q = browserPrefix[2].trim();
+    }
+    q = q.replace(/^(?:the|my)\s+/i, "").trim();
+    if (q && !/^(?:next|prev|previous|new|first|last)$/i.test(q)) {
+      const out = { lane: "L0", kind: "browser_tabs_select", query: q };
+      if (browser) out.browser = browser;
+      return out;
+    }
+  }
+
+  return null;
+}
+
+function isRiskyControlName(name) {
+  return RISKY_BUTTON_RX.test(String(name || ""));
+}
+
+/**
+ * Try to match deterministic Lane 0 / Lane 1 / Lane 2 / Lane 3 intents without any LLM call.
+ * Returns null if the request should escalate to Lane 4 (streaming Vision Brain).
+ */
+function classifyCommand(rawInput) {
+  const text = String(rawInput || "").trim();
+  if (!text) return null;
+  const low = text.toLowerCase();
+
+  // Interactive Showcase Demo (visual Guide + Cursor + Spotlight demonstration)
+  if (/^(?:run\s+)?(?:skyfall\s+)?demo$/i.test(text)) {
+    return { lane: "L0", kind: "showcase_demo" };
+  }
+
+  // Number overlay toggles
+  if (/^(?:show\s+numbers|numbers|badges)$/i.test(text)) {
+    return { lane: "L0", kind: "show_numbers" };
+  }
+  if (/^(?:hide\s+numbers|clear\s+numbers|clear\s+drawings|clear)$/i.test(text)) {
+    return { lane: "L0", kind: "clear_overlay" };
+  }
+
+  // Direct #N element click/press/focus
+  const numMatch = /^(click|press|focus)\s+#?(\d+)$/i.exec(text);
+  if (numMatch) {
+    return { lane: "L1", kind: "uia_number", action: numMatch[1].toLowerCase() === "focus" ? "focus" : "press", n: Number(numMatch[2]) };
+  }
+
+  // Lane 3: Explicit Shell Turbo (`shell ...` or `!...`)
+  const shellMatch = /^(?:shell|ps|powershell|run\s+command)\s+(.+)$/i.exec(text) || /^!\s*(.+)$/.exec(text);
+  if (shellMatch) {
+    return { lane: "L3", kind: "shell", command: shellMatch[1].trim() };
+  }
+
+  // Lane 2: Explicit Browser Companion / CDP commands (`dom tabs|inspect|read|goto|click|fill` + natural page read)
+  if (/^dom\s+tabs$/i.test(text)) return { lane: "L2", kind: "cdp_tabs" };
+  if (/^dom\s+inspect$/i.test(text)) return { lane: "L2", kind: "cdp_inspect" };
+  if (/^(?:dom\s+read|read\s+(?:this\s+|the\s+)?(?:page|tab|article))$/i.test(text)) return { lane: "L2", kind: "cdp_read" };
+  const domGoto = /^dom\s+(?:goto|open|navigate)\s+(\S+)$/i.exec(text);
+  if (domGoto) {
+    const raw = domGoto[1];
+    const url = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    return { lane: "L2", kind: "cdp_act", action: "goto", url };
+  }
+  const domClickId = /^dom\s+(click|focus)\s+@?(\d+)$/i.exec(text);
+  if (domClickId) {
+    return { lane: "L2", kind: "cdp_act", action: domClickId[1].toLowerCase(), id: Number(domClickId[2]) };
+  }
+  const domClickLabel = /^dom\s+(click|focus)\s+(.+)$/i.exec(text);
+  if (domClickLabel) {
+    return { lane: "L2", kind: "cdp_act", action: domClickLabel[1].toLowerCase(), query: domClickLabel[2].replace(/^"|"$/g, "") };
+  }
+  const domFillId = /^dom\s+fill\s+@?(\d+)\s+(.+)$/i.exec(text);
+  if (domFillId) {
+    return { lane: "L2", kind: "cdp_act", action: "fill", id: Number(domFillId[1]), text: domFillId[2].replace(/^"|"$/g, "") };
+  }
+  const domFillLabel = /^dom\s+fill\s+"([^"]+)"\s+(.+)$/i.exec(text);
+  if (domFillLabel) {
+    return { lane: "L2", kind: "cdp_act", action: "fill", query: domFillLabel[1], text: domFillLabel[2].replace(/^"|"$/g, "") };
+  }
+
+  // Lane 0: Instant direct typing (`type hello`, `type "chrome://extensions"`) and key chords (`press enter`, `press ctrl+l`)
+  const typeMatch = /^type\s+(?:"([^"]+)"|'([^']+)'|(.+))$/i.exec(text);
+  if (typeMatch) {
+    const val = (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? "").trim();
+    if (val) return { lane: "L0", kind: "type_text", text: val };
+  }
+  const keyPressMatch = /^(?:press|hit|send\s+key)\s+((?:(?:ctrl|alt|shift|win|cmd)\+)*?(?:enter|return|esc|escape|tab|space|backspace|delete|up|down|left|right|home|end|pageup|pagedown|f[1-9]|f1[0-2]|[a-z0-9]))$/i.exec(text);
+  if (keyPressMatch) {
+    const chord = keyPressMatch[1].toLowerCase().replace(/\benter\b/, "return").replace(/\bescape\b/, "esc");
+    return { lane: "L0", kind: "chord", chord, label: `Press ${keyPressMatch[1]}` };
+  }
+
+  // Lane 0: 3-Monitor Workspace Layouts (`save workspace coding`, `workspace coding`, `list workspaces`)
+  if (/^(?:list|show)\s+workspaces?$/i.test(text)) {
+    return { lane: "L0", kind: "workspace_list" };
+  }
+  const wsSave = /^save\s+workspace\s+(.+)$/i.exec(text);
+  if (wsSave) {
+    return { lane: "L0", kind: "workspace_save", name: wsSave[1].trim() };
+  }
+  const wsApply = /^(?:apply\s+workspace|load\s+workspace|workspace|layout)\s+(.+)$/i.exec(text);
+  if (wsApply) {
+    return { lane: "L0", kind: "workspace_apply", name: wsApply[1].trim() };
+  }
+
+  // Lane 0: Windows Audio Output, Mic & Volume (`switch audio to speakers`, `switch mic to razer`, `set volume 50`, `mute audio`)
+  if (/^(?:list|show)\s+(?:audio|sound|audio\s+devices|mics?|microphones?)$/i.test(text)) {
+    return { lane: "L0", kind: "audio_list" };
+  }
+  const audioSwitch = /^(?:switch|set|change)\s+(?:the\s+)?(audio|sound|output|speakers?|headphones?|mic|microphone|input)\s+(?:device\s+)?(?:to\s+)?(.+)$/i.exec(text);
+  if (audioSwitch) {
+    const isMic = /mic|input/i.test(audioSwitch[1]);
+    return { lane: "L0", kind: "audio_switch", flow: isMic ? "capture" : "render", query: audioSwitch[2].trim() };
+  }
+  const volMatch = /^(?:set\s+)?volume\s+(?:to\s+)?(\d{1,3})%?$/i.exec(text);
+  if (volMatch) {
+    const level = Math.max(0, Math.min(100, Number(volMatch[1])));
+    return { lane: "L0", kind: "audio_volume", level };
+  }
+  if (/^(mute|unmute)\s+(?:system\s+)?(?:audio|sound|volume|speakers?)$/i.test(text)) {
+    return { lane: "L0", kind: "audio_mute", muted: /^mute/i.test(text) };
+  }
+
+  // Lane 0: Clipboard Intelligence (`clipboard history`, `clean clipboard`, `pretty json clipboard`, `extract urls`)
+  if (/^(?:show\s+)?clipboard(?:\s+history)?$/i.test(text)) {
+    return { lane: "L0", kind: "clipboard_op", action: "history" };
+  }
+  if (/^clean\s+clipboard$/i.test(text)) {
+    return { lane: "L0", kind: "clipboard_op", action: "clean" };
+  }
+  if (/^(?:pretty|format)\s+json(?:\s+clipboard)?$/i.test(text)) {
+    return { lane: "L0", kind: "clipboard_op", action: "json_pretty" };
+  }
+  if (/^extract\s+urls?(?:\s+from\s+clipboard)?$/i.test(text)) {
+    return { lane: "L0", kind: "clipboard_op", action: "extract_urls" };
+  }
+  if (/^clear\s+clipboard(?:\s+history)?$/i.test(text)) {
+    return { lane: "L0", kind: "clipboard_op", action: "clear" };
+  }
+
+  // Lane 0: Lightweight Background Routines (`every 15 minutes close duplicate tabs`, `list routines`, `stop routine <name>`)
+  if (/^(?:list|show)\s+routines?$/i.test(text)) {
+    return { lane: "L0", kind: "routine_op", action: "list" };
+  }
+  const routineAdd = /^every\s+(\d+)\s*(?:m|min|mins|minutes?)\s+(.+)$/i.exec(text);
+  if (routineAdd) {
+    const intervalMin = Math.max(1, Math.min(1440, Number(routineAdd[1])));
+    const cmd = routineAdd[2].trim();
+    return { lane: "L0", kind: "routine_op", action: "create", intervalMin, command: cmd, name: cmd.slice(0, 32) };
+  }
+  const routineDel = /^(?:stop|delete|remove)\s+routine\s+(.+)$/i.exec(text);
+  if (routineDel) {
+    return { lane: "L0", kind: "routine_op", action: "delete", name: routineDel[1].trim() };
+  }
+
+  // Lane 0: Memory Atlas Workflow Sync & Auto-Compile
+  if (/^(?:sync\s+(?:workflows|atlas)|atlas\s+sync)$/i.test(text)) {
+    return { lane: "L0", kind: "atlas_sync", action: "sync" };
+  }
+  const compileMatch = /^compile\s+workflow\s+(.+)$/i.exec(text);
+  if (compileMatch) {
+    return { lane: "L0", kind: "atlas_sync", action: "compile_recent", name: compileMatch[1].trim() };
+  }
+
+  // Lane 0: Instant background native UIA browser tab control (Chrome / Edge / Brave)
+  const tabRoute = classifyBrowserTabCommand(text);
+  if (tabRoute) return tabRoute;
+
+  // Lane 0: Window management & focus switching
+  const switchMatch = /^(?:switch\s+to|focus\s+app|bring\s+up|go\s+to\s+app)\s+(.+)$/i.exec(text);
+  if (switchMatch) {
+    return { lane: "L0", kind: "focus_app", query: switchMatch[1].trim() };
+  }
+  if (/^snap\s+left$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+left", label: "Snap window left" };
+  if (/^snap\s+right$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+right", label: "Snap window right" };
+  if (/^maximize(?:\s+window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+up", label: "Maximize window" };
+  if (/^minimize(?:\s+window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+down", label: "Minimize window" };
+
+  // Lane 0: Fast navigation & editing shortcuts
+  const chordMap = {
+    "next tab": "ctrl+tab",
+    "previous tab": "ctrl+shift+tab",
+    "prev tab": "ctrl+shift+tab",
+    "new tab": "ctrl+t",
+    "reopen tab": "ctrl+shift+t",
+    "go back": "alt+left",
+    "back": "alt+left",
+    "go forward": "alt+right",
+    "forward": "alt+right",
+    "reload": "ctrl+r",
+    "refresh": "ctrl+r",
+    "zoom in": "ctrl+=",
+    "zoom out": "ctrl+-",
+    "reset zoom": "ctrl+0",
+    "undo": "ctrl+z",
+    "redo": "ctrl+y",
+    "copy": "ctrl+c",
+    "paste": "ctrl+v",
+    "select all": "ctrl+a",
+    "save": "ctrl+s",
+  };
+  if (Object.prototype.hasOwnProperty.call(chordMap, low)) {
+    return { lane: "L0", kind: "chord", chord: chordMap[low], label: text };
+  }
+
+  // Lane 0: Scroll commands (2D)
+  const scrollMatch = /^scroll\s+(down|up|left|right)(?:\s+(\d+|a\s+bit|a\s+little|a\s+lot))?$/i.exec(text);
+  if (scrollMatch) {
+    const dir = scrollMatch[1].toLowerCase();
+    const mod = (scrollMatch[2] || "").toLowerCase();
+    const mag = /^\d+$/.test(mod) ? Math.min(2400, Number(mod)) : mod.includes("lot") ? 960 : mod.includes("bit") || mod.includes("little") ? 240 : 480;
+    const dx = dir === "right" ? mag : dir === "left" ? -mag : 0;
+    const dy = dir === "down" ? mag : dir === "up" ? -mag : 0;
+    return { lane: "L0", kind: "scroll", dx, dy };
+  }
+
+  // Lane 0: Open allowlisted app, folder, or domain
+  const openMatch = /^open\s+(.+)$/i.exec(text);
+  if (openMatch) {
+    let target = openMatch[1].trim().replace(/\.$/, "");
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+\/?.*$/i.test(target) && !/^https?:\/\//i.test(target)) {
+      target = `https://${target}`;
+    }
+    return { lane: "L0", kind: "open", target };
+  }
+
+  // Lane 1: Guide / Point-to named control (`point to Search`, `highlight New Note`)
+  const pointMatch = /^(?:point\s+to|highlight|show\s+me|where\s+is)\s+(?:the\s+)?(.+?)(?:\s+button|\s+link|\s+tab)?\??$/i.exec(text);
+  if (pointMatch) {
+    return { lane: "L1", kind: "uia_point", query: pointMatch[1].trim() };
+  }
+
+  // Lane 1 -> Lane 2 fallback: Fuzzy named click (`click Vault`, `press New Note`)
+  const clickMatch = /^(?:click|press|tap)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+button|\s+link|\s+tab)?$/i.exec(text);
+  if (clickMatch) {
+    const q = clickMatch[1].trim();
+    // Only take local fast-path for short explicit control names (<=4 words)
+    if (q.length >= 2 && q.split(/\s+/).length <= 4) {
+      return { lane: "L1", kind: "uia_click_named", query: q, risky: isRiskyControlName(q) };
+    }
+  }
+
+  return null;
+}
+
+module.exports = {
+  classifyCommand,
+  classifyBrowserTabCommand,
+  parseTabNumber,
+  isRiskyControlName,
+};

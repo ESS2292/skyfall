@@ -1,0 +1,23 @@
+# Virtualenvs & Python
+brain/.venv/
+**/*.egg-info/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.scratch/
+runs/
+
+# Node & Electron
+**/node_modules/
+desktop/node_modules/
+desktop/dist/
+desktop/out/
+
+# Native compiled binaries (rebuilt via native/skyfall-uia/build.ps1)
+native/skyfall-uia/skyfall-uia.exe
+native/skyfall-uia/*.pdb
+
+# User secrets & local runtime state
+.env
+.env.*
+*.log

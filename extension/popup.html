@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Skyfall Companion</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 310px;
+      padding: 14px;
+      background: #131418;
+      color: #eef1f7;
+      font-family: "Segoe UI Variable", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 12.5px;
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .title { font-weight: 600; font-size: 14px; letter-spacing: -0.015em; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #6d7686; display: inline-block; margin-right: 6px; }
+    .dot.live { background: #5bd694; box-shadow: 0 0 0 3px rgba(91, 214, 148, 0.16); }
+    .status { font-size: 11.5px; color: #9aa3b2; display: flex; align-items: center; }
+    .desc { color: #9aa3b2; font-size: 11.5px; line-height: 1.45; margin-bottom: 10px; }
+    input {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: #1a1c22;
+      color: #eef1f7;
+      font-size: 12px;
+      margin-bottom: 8px;
+      outline: none;
+    }
+    input:focus { border-color: #8ab4f8; }
+    button {
+      width: 100%;
+      height: 32px;
+      border-radius: 9px;
+      border: none;
+      background: #8ab4f8;
+      color: #111318;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { opacity: 0.92; }
+    .msg { margin-top: 8px; font-size: 11.5px; color: #9aa3b2; min-height: 16px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <span class="title">Skyfall Companion</span>
+    <span class="status"><span id="dot" class="dot"></span><span id="status-text">Checking…</span></span>
+  </div>
+  <p class="desc">Paste the Pair Code from Antigravity's Skyfall panel to enable zero-token, &lt;20ms browser control in your real Chrome profile.</p>
+  <input id="code-input" type="text" placeholder="skyfall-pair:port:token" autocomplete="off" spellcheck="false" />
+  <button id="pair-btn" type="button">Connect to Skyfall</button>
+  <div id="msg" class="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
