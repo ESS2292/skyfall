@@ -1,0 +1,79 @@
+name: Skyfall Release Assets
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach artifacts for (e.g. v2.6.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-attach:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compile native Windows UIA + WinRT OCR helper
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\skyfall-uia\build.ps1
+
+      - name: Package plugin, Chrome Web Store extension & native binary
+        shell: powershell
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          New-Item -ItemType Directory -Force -Path .\release-dist | Out-Null
+
+          $pluginZip = ".\release-dist\skyfall-plugin-$tag.zip"
+          $extZip    = ".\release-dist\skyfall-extension-$tag.zip"
+          $uiaBin    = ".\release-dist\skyfall-uia-$tag-win-x64.exe"
+
+          Compress-Archive -Path .\plugin\* -DestinationPath $pluginZip -Force
+          Compress-Archive -Path .\extension\* -DestinationPath $extZip -Force
+          Copy-Item -Force .\native\skyfall-uia\skyfall-uia.exe $uiaBin
+
+          $lines = @()
+          foreach ($f in @($pluginZip, $extZip, $uiaBin)) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path -Leaf $f
+            $lines += "$h  $name"
+          }
+          $lines | Set-Content -Path .\release-dist\SHA256SUMS.txt -Encoding ASCII
+          Get-Content .\release-dist\SHA256SUMS.txt
+
+      - name: Create or update GitHub Release with assets
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $exists = $true
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            $existing = (gh release view $tag --json assets --jq '.assets[].name') -split "`r?`n" | Where-Object { $_ }
+            $toUpload = @()
+            foreach ($f in (Get-ChildItem .\release-dist\*)) {
+              if ($f.Name -eq "skyfall-plugin-$tag.zip" -and ($existing -contains $f.Name)) {
+                Write-Host "Keeping SHA-256-pinned $($f.Name) already attached to $tag."
+              } else {
+                $toUpload += $f.FullName
+              }
+            }
+            if ($toUpload.Count -gt 0) {
+              gh release upload $tag @toUpload --clobber
+            }
+          } else {
+            gh release create $tag .\release-dist\* --title "Skyfall for Antigravity $tag" --generate-notes
+          }

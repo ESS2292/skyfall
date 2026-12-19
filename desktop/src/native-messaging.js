@@ -87,7 +87,11 @@ class NativeMessagingInstaller {
 
   async install({ extensionIds = [] } = {}) {
     const discovered = discoverLocalExtensionIds({ extensionDir: this.extensionDir });
-    const ids = [...new Set([...(Array.isArray(extensionIds) ? extensionIds : []), ...discovered])]
+    const envIds = String(process.env.SKYFALL_STORE_EXTENSION_ID || "")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const ids = [...new Set([...(Array.isArray(extensionIds) ? extensionIds : []), ...envIds, ...discovered])]
       .map((id) => String(id || "").trim().toLowerCase())
       .filter((id) => /^[a-p]{32}$/.test(id));
 

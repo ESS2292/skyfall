@@ -11,15 +11,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -52,7 +52,7 @@ jobs:
         run: |
           node --test test/apex-v2.test.js test/desktop-bridge.test.js test/phase1-zero-token.test.js test/phase2-3-power.test.js test/phase4-capture.test.js test/phase5-superpower.test.js test/phase6-upgrades.test.js test/phase7-reliability.test.js test/skyfall-engine.test.js test/skyfall.test.js
 
-      - name: Validate plugin manifest JSON & structure
+      - name: Validate plugin & extension manifests
         shell: powershell
         run: |
           $manifest = Get-Content .\plugin\plugin.json -Raw | ConvertFrom-Json
@@ -61,4 +61,9 @@ jobs:
           if (-not (Test-Path .\plugin\mcp_config.json)) { throw "Missing mcp_config.json" }
           if (-not (Test-Path .\plugin\rules\AGENTS.md)) { throw "Missing rules/AGENTS.md" }
           if (-not (Test-Path .\plugin\skills\skyfall\SKILL.md)) { throw "Missing skills/skyfall/SKILL.md" }
-          Write-Host "Plugin manifest & files OK."
+          $ext = Get-Content .\extension\manifest.json -Raw | ConvertFrom-Json
+          foreach ($sz in @("16", "32", "48", "128")) {
+            $iconRel = $ext.icons.$sz
+            if (-not (Test-Path (Join-Path .\extension $iconRel))) { throw "Missing extension icon $iconRel" }
+          }
+          Write-Host "Plugin & extension manifests OK."
