@@ -11,6 +11,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
+const { resolvePythonExe } = require("./runtime-paths");
 const WebSocket = require("ws");
 
 const OWNER_APP_ROLE = Buffer.from("freefall owner app\n", "utf8");
@@ -63,7 +64,7 @@ class BrainClient extends EventEmitter {
     super();
     this.brainDir = brainDir || path.resolve(__dirname, "..", "..", "brain");
     this.pythonExe =
-      pythonExe || path.join(this.brainDir, ".venv", "Scripts", "python.exe");
+      pythonExe || resolvePythonExe({ brainDir: this.brainDir });
     this.requestedPort = port;
     this.port = port || 8765;
     this.proc = null;

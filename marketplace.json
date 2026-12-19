@@ -8,11 +8,11 @@
     {
       "name": "skyfall",
       "source": {
-        "url": "https://github.com/ESS2292/skyfall/releases/download/v2.6.1/skyfall-plugin-v2.6.1.zip",
-        "sha256": "2be8075603871678a8f00447ca2cf0958f0cd3d527228f56ef4ea46a7aa576aa"
+        "url": "https://github.com/ESS2292/skyfall/releases/download/v3.0.0/skyfall-plugin-v3.0.0.zip",
+        "sha256": "d9df07cf3dda62dd7898c5e05ae89886eddbac2901a6201e742e8c4bf51d0e07"
       },
       "description": "Zero-token Windows desktop & browser automation for Antigravity: deep native UIA, built-in Windows OCR Lane 1.5, background Chrome/Edge/Brave DOM & tab control, passive screen watchers, local playbooks, and a native Control Panel.",
-      "version": "2.6.1"
+      "version": "3.0.0"
     }
   ]
 }

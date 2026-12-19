@@ -837,6 +837,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             "scope_read_only",
             "scope_read_write",
             "audit_recent",
+            "doctor",
+            "update_check",
         ],
         query: str | None = None,
         flow: Literal["render", "capture"] | None = None,
@@ -901,6 +903,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         elif action == "audit_recent":
             params = {"limit": int(index)} if index is not None else {"limit": 40}
             res = await _call_desktop_bridge("/v1/audit", method="GET", params=params, timeout=5.0)
+        elif action == "doctor":
+            res = await _call_desktop_bridge("/v1/doctor", method="GET", timeout=8.0)
+        elif action == "update_check":
+            res = await _call_desktop_bridge("/v1/update-check", method="GET", timeout=6.0)
         elif action.startswith("audio_"):
             sub = action.replace("audio_", "")
             payload = {"action": sub}

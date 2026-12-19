@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & attach artifacts for (e.g. v2.6.1)"
+        description: "Release tag to build & attach artifacts for (e.g. v3.0.0)"
         required: true
 
 permissions:
@@ -20,12 +20,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Compile native Windows UIA + WinRT OCR helper
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Build zero-prereq standalone Windows NSIS installer & native helpers
         shell: powershell
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\skyfall-uia\build.ps1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
-      - name: Package plugin, Chrome Web Store extension & native binary
+      - name: Package plugin, Chrome Web Store extension, native helpers & checksums
         shell: powershell
         env:
           TAG_INPUT: ${{ inputs.tag }}
@@ -36,21 +46,29 @@ jobs:
           $pluginZip = ".\release-dist\skyfall-plugin-$tag.zip"
           $extZip    = ".\release-dist\skyfall-extension-$tag.zip"
           $uiaBin    = ".\release-dist\skyfall-uia-$tag-win-x64.exe"
+          $nmBin     = ".\release-dist\skyfall-native-host-$tag-win-x64.exe"
 
           Compress-Archive -Path .\plugin\* -DestinationPath $pluginZip -Force
           Compress-Archive -Path .\extension\* -DestinationPath $extZip -Force
           Copy-Item -Force .\native\skyfall-uia\skyfall-uia.exe $uiaBin
+          Copy-Item -Force .\native\skyfall-native-host\skyfall-native-host.exe $nmBin
+
+          $setupExe = Get-ChildItem .\desktop\dist -Filter "Skyfall-Setup-*-x64.exe" | Select-Object -First 1
+          if ($setupExe) {
+            Copy-Item -Force $setupExe.FullName ".\release-dist\$($setupExe.Name)"
+          } else {
+            throw "Expected Skyfall-Setup-*-x64.exe in desktop/dist"
+          }
 
           $lines = @()
-          foreach ($f in @($pluginZip, $extZip, $uiaBin)) {
-            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
-            $name = Split-Path -Leaf $f
-            $lines += "$h  $name"
+          foreach ($f in (Get-ChildItem .\release-dist\* | Sort-Object Name)) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "$h  $($f.Name)"
           }
           $lines | Set-Content -Path .\release-dist\SHA256SUMS.txt -Encoding ASCII
           Get-Content .\release-dist\SHA256SUMS.txt
 
-      - name: Create or update GitHub Release with assets
+      - name: Create or update GitHub Release with all assets
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}

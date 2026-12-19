@@ -1,19 +1,71 @@
 {
   "name": "skyfall-desktop",
-  "version": "0.1.0",
-  "description": "Skyfall Windows-first desktop shell (Electron + koffi Win32 + native C# UIA + Freefall Brain)",
+  "version": "3.0.0",
+  "description": "Skyfall for Antigravity — Zero-token Windows-first desktop & browser automation shell",
   "main": "src/main.js",
   "license": "MIT",
+  "author": "Emilio (ESS2292)",
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
-    "smoke": "node scripts/smoke-e2e.js"
+    "smoke": "node scripts/smoke-e2e.js",
+    "dist:win": "electron-builder --win nsis --x64"
   },
   "dependencies": {
     "koffi": "^3.5.0",
     "ws": "^8.23.2"
   },
   "devDependencies": {
-    "electron": "^45.7.0"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.skyfall.antigravity",
+    "productName": "Skyfall",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "ui/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build-resources/native",
+        "to": "native"
+      },
+      {
+        "from": "build-resources/python",
+        "to": "python"
+      },
+      {
+        "from": "../extension",
+        "to": "extension"
+      },
+      {
+        "from": "../plugin",
+        "to": "plugin"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "assets/skyfall.ico",
+      "artifactName": "Skyfall-Setup-${version}-x64.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Skyfall",
+      "runAfterFinish": true
+    }
   }
 }

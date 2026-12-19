@@ -5,7 +5,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Skyfall", version: "2.6.0" }, {});
+const app = new App({ name: "Skyfall", version: "3.0.0" }, {});
 
 let state = {
   status: null,

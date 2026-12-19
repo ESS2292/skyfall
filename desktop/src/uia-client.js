@@ -13,10 +13,11 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
+const { resolveUiaExe } = require("./runtime-paths");
 
 class UiaClient {
   constructor(exePath) {
-    this.exePath = exePath || path.resolve(__dirname, "..", "..", "native", "skyfall-uia", "skyfall-uia.exe");
+    this.exePath = exePath || resolveUiaExe();
     this.proc = null;
     this.rl = null;
     this.nextId = 1;

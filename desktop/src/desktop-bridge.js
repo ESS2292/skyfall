@@ -97,6 +97,8 @@ class DesktopBridge {
     onGetScope,
     onSetScope,
     onAudit,
+    onDoctor,
+    onUpdateCheck,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -134,6 +136,8 @@ class DesktopBridge {
       onGetScope,
       onSetScope,
       onAudit,
+      onDoctor,
+      onUpdateCheck,
     };
   }
 
@@ -215,7 +219,7 @@ class DesktopBridge {
 
       // Optional Read-Only Scope enforcement (off by default; blocks all mutating routes cleanly when enabled)
       if (method === "POST" && this.handlers.onGetScope) {
-        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr"]);
+        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr", "/v1/doctor"]);
         if (!readOnlyAllowedPost.has(pathname)) {
           const actionLow = String(body.action || "").toLowerCase();
           const isReadOnlySubAction =
@@ -470,6 +474,14 @@ class DesktopBridge {
           const rawLimit = body.limit !== undefined && body.limit !== null && body.limit !== "" ? Number(body.limit) : 40;
           const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 40;
           const out = this.handlers.onAudit ? await this.handlers.onAudit({ limit }) : { ok: true, entries: [] };
+          return send(200, out);
+        }
+        if (pathname === "/v1/doctor") {
+          const out = this.handlers.onDoctor ? await this.handlers.onDoctor(body) : { ok: true, score: 100, checks: [] };
+          return send(200, out);
+        }
+        if (pathname === "/v1/update-check") {
+          const out = this.handlers.onUpdateCheck ? await this.handlers.onUpdateCheck(body) : { ok: true, updateAvailable: false };
           return send(200, out);
         }
         return send(404, { ok: false, error: "not_found" });

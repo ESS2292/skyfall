@@ -1,0 +1,94 @@
+<#
+.SYNOPSIS
+  Builds the zero-prereq standalone Windows NSIS installer (Skyfall-Setup-<version>-x64.exe).
+.DESCRIPTION
+  Stages a self-contained embedded Python 3.12 runtime (with freefall + MCP deps pre-installed),
+  compiles both native x64 C# binaries (skyfall-uia.exe & skyfall-native-host.exe), and runs
+  electron-builder to produce Skyfall-Setup-<version>-x64.exe requiring ZERO Python, Node, or Git.
+#>
+param(
+    [string]$PythonVersion = "3.12.10",
+    [switch]$StageOnly
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$desktopDir = Join-Path $root "desktop"
+$brainDir = Join-Path $root "brain"
+$stageRoot = Join-Path $desktopDir "build-resources"
+$stageNative = Join-Path $stageRoot "native"
+$stagePy = Join-Path $stageRoot "python"
+
+Write-Host "`n=== Skyfall Standalone Windows Installer Builder ===" -ForegroundColor Cyan
+
+# 1. Compile both native x64 helpers (zero external runtime dependencies)
+Write-Host "[1/4] Compiling native C# x64 helpers (skyfall-uia.exe + skyfall-native-host.exe)..." -ForegroundColor Yellow
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "native\skyfall-uia\build.ps1")
+if ($LASTEXITCODE -ne 0) { throw "Failed building skyfall-uia.exe" }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "native\skyfall-native-host\build.ps1")
+if ($LASTEXITCODE -ne 0) { throw "Failed building skyfall-native-host.exe" }
+
+if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+New-Item -ItemType Directory -Force -Path $stageNative | Out-Null
+New-Item -ItemType Directory -Force -Path $stagePy | Out-Null
+
+Copy-Item -Force (Join-Path $root "native\skyfall-uia\skyfall-uia.exe") (Join-Path $stageNative "skyfall-uia.exe")
+Copy-Item -Force (Join-Path $root "native\skyfall-native-host\skyfall-native-host.exe") (Join-Path $stageNative "skyfall-native-host.exe")
+
+# 2. Stage embedded Python 3.12 runtime + freefall package (zero system Python required!)
+Write-Host "[2/4] Staging embedded Python $PythonVersion (win-amd64) + freefall MCP/Brain..." -ForegroundColor Yellow
+$embedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
+$embedZip = Join-Path $env:TEMP "python-$PythonVersion-embed-amd64.zip"
+if (-not (Test-Path $embedZip)) {
+    Invoke-WebRequest -Uri $embedUrl -OutFile $embedZip -UseBasicParsing
+}
+Expand-Archive -Path $embedZip -DestinationPath $stagePy -Force
+
+# Enable site-packages inside embedded Python ._pth file
+$pthFile = Get-ChildItem -Path $stagePy -Filter "python*._pth" | Select-Object -First 1
+if (-not $pthFile) { throw "Embedded Python ._pth file not found." }
+$pthContent = Get-Content $pthFile.FullName -Raw
+$pthContent = $pthContent -replace '#\s*import site', 'import site'
+if ($pthContent -notmatch 'Lib\\site-packages') {
+    $pthContent = $pthContent.TrimEnd() + "`r`nLib\site-packages`r`n"
+}
+Set-Content -Path $pthFile.FullName -Value $pthContent -Encoding ASCII
+
+$sitePackages = Join-Path $stagePy "Lib\site-packages"
+New-Item -ItemType Directory -Force -Path $sitePackages | Out-Null
+
+$hostPy = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $hostPy) { throw "Host Python 3.12 is required at build time to populate embedded site-packages." }
+& $hostPy -m pip install --target $sitePackages --no-compile --upgrade $brainDir
+if ($LASTEXITCODE -ne 0) { throw "Failed installing freefall into embedded Python site-packages." }
+
+# Smoke-test the self-contained embedded Python imports freefall.mcp cleanly!
+$embedPyExe = Join-Path $stagePy "python.exe"
+$smokeOut = & $embedPyExe -c "import freefall, freefall.mcp; print('EMBED_OK', freefall.__file__)"
+if ($LASTEXITCODE -ne 0 -or $smokeOut -notmatch 'EMBED_OK') {
+    throw "Embedded Python smoke check failed: $smokeOut"
+}
+Write-Host "  Verified: $smokeOut" -ForegroundColor Green
+
+if ($StageOnly) {
+    Write-Host "StageOnly complete at $stageRoot" -ForegroundColor Green
+    exit 0
+}
+
+# 3. Install electron-builder & build NSIS Windows installer
+Write-Host "[3/4] Installing desktop dependencies & packaging NSIS installer..." -ForegroundColor Yellow
+Push-Location $desktopDir
+try {
+    & npm.cmd ci --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed in desktop/" }
+    & npm.cmd run dist:win
+    if ($LASTEXITCODE -ne 0) { throw "electron-builder NSIS build failed." }
+} finally {
+    Pop-Location
+}
+
+Write-Host "[4/4] Installer artifacts built in desktop\dist\:" -ForegroundColor Green
+Get-ChildItem (Join-Path $desktopDir "dist") -Filter "*.exe" | ForEach-Object {
+    $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+    Write-Host "  $($_.Name) ($([Math]::Round($_.Length / 1MB, 1)) MB) SHA256=$hash"
+}

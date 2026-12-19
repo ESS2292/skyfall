@@ -23,10 +23,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Compile native Windows UIA + WinRT OCR helper
+      - name: Compile native Windows UIA + WinRT OCR & Native Messaging helpers
         shell: powershell
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\skyfall-uia\build.ps1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\skyfall-native-host\build.ps1
 
       - name: Install Python Brain & MCP dependencies into brain/.venv
         shell: powershell
@@ -50,7 +51,7 @@ jobs:
         shell: powershell
         working-directory: desktop
         run: |
-          node --test test/apex-v2.test.js test/desktop-bridge.test.js test/phase1-zero-token.test.js test/phase2-3-power.test.js test/phase4-capture.test.js test/phase5-superpower.test.js test/phase6-upgrades.test.js test/phase7-reliability.test.js test/skyfall-engine.test.js test/skyfall.test.js
+          node --test test/apex-v2.test.js test/desktop-bridge.test.js test/phase1-zero-token.test.js test/phase2-3-power.test.js test/phase4-capture.test.js test/phase5-superpower.test.js test/phase6-upgrades.test.js test/phase7-reliability.test.js test/phase8-v3-packaging.test.js test/skyfall-engine.test.js test/skyfall.test.js
 
       - name: Validate plugin & extension manifests
         shell: powershell

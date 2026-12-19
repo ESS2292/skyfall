@@ -13,9 +13,13 @@ desktop/node_modules/
 desktop/dist/
 desktop/out/
 
-# Native compiled binaries (rebuilt via native/skyfall-uia/build.ps1)
+# Native compiled binaries (rebuilt via build.ps1 scripts)
 native/skyfall-uia/skyfall-uia.exe
 native/skyfall-uia/*.pdb
+native/skyfall-native-host/skyfall-native-host.exe
+native/skyfall-native-host/*.pdb
+desktop/build-resources/
+release-dist/
 
 # User secrets & local runtime state
 .env

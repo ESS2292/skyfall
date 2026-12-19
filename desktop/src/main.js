@@ -38,6 +38,7 @@ const { AtlasMemoryClient } = require("./atlas-memory");
 const { BrainClient } = require("./brain-client");
 const { actActiveTab, discoverTabs, inspectActiveTab, launchCdpBrowser } = require("./cdp-lane");
 const { DesktopBridge } = require("./desktop-bridge");
+const { checkLatestRelease, cleanStaleBridgeFiles, runDoctorDiagnostics } = require("./doctor");
 const { normalizeDisplay, physicalToOverlayCss, pickDisplayForRect } = require("./displays");
 const { CommandExecutor, mapFrameToScreen } = require("./executor");
 const { ExtensionBridge } = require("./extension-bridge");
@@ -49,6 +50,14 @@ const { runParallelBatch, splitCompoundCommand } = require("./parallel-runner");
 const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = require("./phase7-guard");
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { classifyCommand } = require("./router");
+const {
+  ensureAntigravityPluginInstalled,
+  resolveExtensionDir,
+  resolveNativeHostExe,
+  resolvePluginSrcDir,
+  resolvePythonExe,
+  resolveUiaExe,
+} = require("./runtime-paths");
 const { SecretRelayEngine } = require("./secret-relay");
 const { SettingsStore } = require("./secrets");
 const { checkShellCommand, executeConfirmedShell } = require("./shell-lane");
@@ -2238,6 +2247,28 @@ function handleBridgeAudit({ limit = 40 } = {}) {
   };
 }
 
+async function handleBridgeDoctor() {
+  const uiaPing = uia ? await uia.ping().catch(() => null) : null;
+  return runDoctorDiagnostics({
+    uiaPing,
+    pythonExe: resolvePythonExe(),
+    uiaExe: resolveUiaExe(),
+    nativeHostExe: resolveNativeHostExe(),
+    nativeMessagingStatus: nativeMessaging ? nativeMessaging.status() : null,
+    extensionStatus: extensionBridge ? extensionBridge.getStatus() : null,
+    brainConnected: Boolean(brain && brain.verified),
+    displays: getNormalizedDisplays(),
+    shield: getEffectiveShieldState(),
+    scope: { readOnly: Boolean(readOnlyScope) },
+    auditStats: auditLedger ? auditLedger.stats() : null,
+    capturePumpStats: l4CapturePump ? l4CapturePump.stats() : null,
+  });
+}
+
+async function handleBridgeUpdateCheck() {
+  return checkLatestRelease({ currentVersion: app.getVersion ? app.getVersion() : "3.0.0" });
+}
+
 async function handleBridgeTabs({ browser = "", hwnd = 0 } = {}) {
   if (!uia) return { ok: false, error: "uia_unavailable", tabs: [], count: 0 };
   const res = await uia.browserTabs({ browser, hwnd, selfPid: process.pid });
@@ -3022,8 +3053,22 @@ app.whenReady().then(async () => {
     });
   }
 
+  // Clean orphaned bridge/control JSON files from any crashed prior PID before starting bridges
+  try {
+    cleanStaleBridgeFiles();
+  } catch {}
+
+  if (app.isPackaged) {
+    try {
+      ensureAntigravityPluginInstalled({
+        pluginSrcDir: resolvePluginSrcDir(),
+        pythonExe: resolvePythonExe(),
+      });
+    } catch {}
+  }
+
   win32 = createWin32Driver();
-  uia = new UiaClient();
+  uia = new UiaClient(resolveUiaExe());
   const userDataDir = app.getPath("userData");
   store = new SettingsStore(userDataDir, safeStorage);
   workflows = new WorkflowStore(userDataDir);
@@ -3125,16 +3170,18 @@ app.whenReady().then(async () => {
     return;
   }
 
+  const extDir = resolveExtensionDir();
   extensionBridge = new ExtensionBridge({
-    extensionDir: path.join(__dirname, "..", "..", "extension"),
+    extensionDir: extDir,
   });
   try {
     await extensionBridge.start();
   } catch {}
 
   nativeMessaging = new NativeMessagingInstaller({
-    extensionDir: path.join(__dirname, "..", "..", "extension"),
-    hostScriptPath: path.join(__dirname, "..", "..", "extension", "native-host.js"),
+    extensionDir: extDir,
+    hostScriptPath: path.join(extDir, "native-host.js"),
+    nativeHostExePath: resolveNativeHostExe(),
   });
   // Non-blocking user-scoped HKCU registration so Chrome/Edge/Brave auto-pair with zero manual codes
   nativeMessaging.install().catch(() => {});
@@ -3242,6 +3289,8 @@ app.whenReady().then(async () => {
     onGetScope: handleBridgeGetScope,
     onSetScope: handleBridgeSetScope,
     onAudit: handleBridgeAudit,
+    onDoctor: handleBridgeDoctor,
+    onUpdateCheck: handleBridgeUpdateCheck,
   });
   try {
     await desktopBridge.start();

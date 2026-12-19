@@ -72,12 +72,14 @@ class NativeMessagingInstaller {
   constructor({
     hostDir = path.join(os.homedir(), ".freefall", "native-host"),
     hostScriptPath = path.resolve(__dirname, "..", "..", "extension", "native-host.js"),
+    nativeHostExePath = null,
     extensionDir = path.resolve(__dirname, "..", "..", "extension"),
     nodePath = resolveNodeExecutable(),
     runReg = defaultRunReg,
   } = {}) {
     this.hostDir = hostDir;
     this.hostScriptPath = hostScriptPath;
+    this.nativeHostExePath = nativeHostExePath;
     this.extensionDir = extensionDir;
     this.nodePath = nodePath;
     this.runReg = runReg;
@@ -96,13 +98,19 @@ class NativeMessagingInstaller {
       .filter((id) => /^[a-p]{32}$/.test(id));
 
     fs.mkdirSync(this.hostDir, { recursive: true });
-    const cmdContent = `@echo off\r\n"${this.nodePath}" "${this.hostScriptPath}"\r\n`;
-    fs.writeFileSync(this.launcherPath, cmdContent, { encoding: "utf8" });
+    const useNativeExe = Boolean(this.nativeHostExePath && fs.existsSync(this.nativeHostExePath));
+    let targetPath = this.launcherPath;
+    if (useNativeExe) {
+      targetPath = this.nativeHostExePath;
+    } else {
+      const cmdContent = `@echo off\r\n"${this.nodePath}" "${this.hostScriptPath}"\r\n`;
+      fs.writeFileSync(this.launcherPath, cmdContent, { encoding: "utf8" });
+    }
 
     const manifest = {
       name: HOST_NAME,
       description: "Skyfall for Antigravity Zero-Config Browser Bridge",
-      path: this.launcherPath,
+      path: targetPath,
       type: "stdio",
       allowed_origins: ids.map((id) => `chrome-extension://${id}/`),
     };
@@ -117,8 +125,9 @@ class NativeMessagingInstaller {
     return {
       ok: true,
       hostName: HOST_NAME,
+      runtime: useNativeExe ? "native-exe" : "node-cmd",
       manifestPath: this.manifestPath,
-      launcherPath: this.launcherPath,
+      launcherPath: targetPath,
       extensionIds: ids,
       registered,
     };
@@ -131,9 +140,11 @@ class NativeMessagingInstaller {
         manifest = JSON.parse(fs.readFileSync(this.manifestPath, "utf8"));
       }
     } catch {}
+    const hostPath = manifest && typeof manifest.path === "string" ? manifest.path : this.launcherPath;
     return {
-      installed: Boolean(manifest && fs.existsSync(this.launcherPath)),
+      installed: Boolean(manifest && hostPath && fs.existsSync(hostPath)),
       hostName: HOST_NAME,
+      runtime: /\.exe$/i.test(hostPath) ? "native-exe" : "node-cmd",
       manifestPath: this.manifestPath,
       allowedOriginsCount: manifest && Array.isArray(manifest.allowed_origins) ? manifest.allowed_origins.length : 0,
     };

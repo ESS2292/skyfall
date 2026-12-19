@@ -1,7 +1,7 @@
 {
   "name": "skyfall",
   "displayName": "Skyfall for Antigravity",
-  "version": "2.6.1",
+  "version": "3.0.0",
   "description": "Zero-token Windows desktop & browser automation for Antigravity: deep native UIA, built-in Windows OCR Lane 1.5, background Chrome/Edge/Brave DOM & tab control, passive screen watchers, local playbooks, and a native Control Panel.",
   "author": {
     "name": "Emilio",

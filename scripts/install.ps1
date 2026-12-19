@@ -51,10 +51,15 @@ try {
     Pop-Location
 }
 
-# 3. Build native Windows Deep UIA + WinRT OCR helper
-Write-Host "[3/5] Compiling native Windows UIA + WinRT OCR helper (skyfall-uia.exe)..." -ForegroundColor Yellow
+# 3. Build native Windows Deep UIA + WinRT OCR helper & zero-dependency Native Messaging host
+Write-Host "[3/5] Compiling native Windows UIA + WinRT OCR & Native Messaging helpers..." -ForegroundColor Yellow
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $nativeDir "build.ps1")
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile native/skyfall-uia/skyfall-uia.exe." }
+$nmBuild = Join-Path $root "native\skyfall-native-host\build.ps1"
+if (Test-Path $nmBuild) {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $nmBuild
+    if ($LASTEXITCODE -ne 0) { throw "Failed to compile native/skyfall-native-host/skyfall-native-host.exe." }
+}
 
 # 4. Install Antigravity plugin bundle wired to this repo's .venv python
 if (-not $SkipPluginInstall) {
