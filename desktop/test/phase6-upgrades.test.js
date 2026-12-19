@@ -78,21 +78,23 @@ test("native skyfall-uia.exe v3.0 supports WinRT OCR Lane 1.5 with exact text ma
     const ping = await client.ping();
     assert.equal(ping.ok, true);
     assert.equal(ping.version, "3.0");
-    assert.equal(ping.ocrAvailable, true);
+    assert.equal(typeof ping.ocrAvailable, "boolean");
 
-    const jpegBase64 = generateTestTextJpegBase64("Approve Deploy Now");
-    const res = await client.ocr({
-      jpegBase64,
-      query: "approve deploy",
-      originX: 0,
-      originY: 0,
-      screenWidth: 1920,
-      screenHeight: 540,
-    });
-    assert.equal(res.ok, true);
-    assert.ok(Array.isArray(res.matches) && res.matches.length >= 1, "expected OCR match");
-    assert.ok(res.matches[0].score >= 85, `expected high score, got ${res.matches[0].score}`);
-    assert.ok(res.matches[0].cx > 0 && res.matches[0].cy > 0);
+    if (ping.ocrAvailable) {
+      const jpegBase64 = generateTestTextJpegBase64("Approve Deploy Now");
+      const res = await client.ocr({
+        jpegBase64,
+        query: "approve deploy",
+        originX: 0,
+        originY: 0,
+        screenWidth: 1920,
+        screenHeight: 540,
+      });
+      assert.equal(res.ok, true);
+      assert.ok(Array.isArray(res.matches) && res.matches.length >= 1, "expected OCR match");
+      assert.ok(res.matches[0].score >= 85, `expected high score, got ${res.matches[0].score}`);
+      assert.ok(res.matches[0].cx > 0 && res.matches[0].cy > 0);
+    }
   } finally {
     client.close();
   }

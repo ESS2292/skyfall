@@ -88,7 +88,7 @@ class UiaClient {
   }
 
   ping() {
-    return this.request("ping", {}, 1500);
+    return this.request("ping", {}, 5000);
   }
 
   windows({ selfPid = process.pid } = {}) {
