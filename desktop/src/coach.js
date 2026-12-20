@@ -1,0 +1,288 @@
+"use strict";
+
+/**
+ * Skyfall "Watch & Wait for Me" Coach + Live Screen Notes.
+ *
+ * Coach: the AI writes the steps ONCE (one cheap call), then Skyfall paces the lesson
+ * locally at 0 tokens. It shows "Step 1 of 5" on screen, points at the right control,
+ * and watches the screen (window title + accessibility text, OCR only when needed)
+ * until you finish the step, then moves on by itself. "next step", "go back a step",
+ * "repeat step", and "stop coaching" work any time.
+ *
+ * Screen notes: floating callout cards anchored next to text on screen (found by OCR)
+ * for "fact-check this video", "mark up this chart", "label these buttons".
+ */
+
+const MAX_STEPS = 30;
+const MAX_NOTES = 8;
+const DEFAULT_INTERVAL_MS = 1200;
+const STABLE_TICKS = 2; // a change must hold for 2 checks so hover flicker doesn't skip steps
+
+function cleanStr(v, max) {
+  return String(v == null ? "" : v)
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
+function normalizeSteps(rawSteps) {
+  const list = Array.isArray(rawSteps) ? rawSteps : [];
+  const out = [];
+  for (const raw of list.slice(0, MAX_STEPS)) {
+    const step = typeof raw === "string" ? { text: raw } : raw && typeof raw === "object" ? raw : null;
+    if (!step) continue;
+    const text = cleanStr(step.text || step.say || step.instruction, 240);
+    if (!text) continue;
+    const target = cleanStr(step.target || step.point_to || step.pointTo, 80);
+    let doneWhen = cleanStr(step.doneWhen || step.done_when || step.waitFor || step.wait_for, 120);
+    if (!doneWhen) doneWhen = "change";
+    const low = doneWhen.toLowerCase();
+    if (low === "manual" || low === "next" || low === "user") doneWhen = "manual";
+    else if (low === "change" || low === "screen_change" || low === "any") doneWhen = "change";
+    out.push({ text, target, doneWhen });
+  }
+  return out;
+}
+
+function signalKey(sig) {
+  if (!sig) return "";
+  const texts = Array.isArray(sig.texts) ? sig.texts.slice(0, 30).join("|") : "";
+  return `${sig.hwnd || 0}::${sig.title || ""}::${texts}`;
+}
+
+function signalHasText(sig, needle) {
+  const n = String(needle || "").toLowerCase();
+  if (!n || !sig) return false;
+  if (String(sig.title || "").toLowerCase().includes(n)) return true;
+  return (Array.isArray(sig.texts) ? sig.texts : []).some((t) => String(t || "").toLowerCase().includes(n));
+}
+
+class CoachSession {
+  /**
+   * @param {object} deps
+   * @param {(view:object)=>void|Promise<void>} deps.render   draw the current step
+   * @param {()=>void} deps.clear                              remove coach drawings
+   * @param {()=>Promise<object|null>} deps.readSignal         { hwnd, title, texts[] } — cheap, 0 tokens
+   * @param {(needle:string)=>Promise<boolean>} [deps.readOcrHas] OCR fallback for doneWhen text
+   * @param {(event:object)=>void} [deps.onEvent]              progress events (for chat/bar)
+   */
+  constructor({ render, clear, readSignal, readOcrHas = null, onEvent = null, intervalMs = DEFAULT_INTERVAL_MS, timers = null } = {}) {
+    this.render = render || (() => {});
+    this.clear = clear || (() => {});
+    this.readSignal = readSignal || (async () => null);
+    this.readOcrHas = readOcrHas;
+    this.onEvent = onEvent || (() => {});
+    this.intervalMs = Math.max(250, Number(intervalMs) || DEFAULT_INTERVAL_MS);
+    this.timers = timers || { set: (fn, ms) => setInterval(fn, ms), clear: (h) => clearInterval(h) };
+    this._reset();
+  }
+
+  _reset() {
+    this.active = false;
+    this.title = "";
+    this.steps = [];
+    this.index = 0;
+    this.baseline = "";
+    this.pendingKey = "";
+    this.pendingCount = 0;
+    this.tickCount = 0;
+    this.ticking = false;
+    if (this.timer) this.timers.clear(this.timer);
+    this.timer = null;
+  }
+
+  async start({ title = "", steps = [] } = {}) {
+    const clean = normalizeSteps(steps);
+    if (!clean.length) return { ok: false, error: "no_steps", reply: "I need at least one step to coach you through." };
+    this.stop("replaced", { silent: true });
+    this.active = true;
+    this.title = cleanStr(title, 80) || "Walkthrough";
+    this.steps = clean;
+    this.index = 0;
+    await this._showCurrent();
+    this.timer = this.timers.set(() => {
+      this.tick().catch(() => {});
+    }, this.intervalMs);
+    if (this.timer && typeof this.timer.unref === "function") this.timer.unref();
+    this.onEvent({ type: "coach.started", title: this.title, total: this.steps.length });
+    return { ok: true, ...this.status(), reply: `Starting "${this.title}" — step 1 of ${this.steps.length}: ${this.steps[0].text}` };
+  }
+
+  async _showCurrent() {
+    const step = this.steps[this.index];
+    if (!step) return;
+    const sig = await this.readSignal().catch(() => null);
+    this.baseline = signalKey(sig);
+    this.pendingKey = "";
+    this.pendingCount = 0;
+    await this.render({
+      title: this.title,
+      step,
+      index: this.index,
+      number: this.index + 1,
+      total: this.steps.length,
+      waitingFor: step.doneWhen,
+    });
+  }
+
+  async next({ auto = false } = {}) {
+    if (!this.active) return { ok: false, error: "not_coaching", reply: "No walkthrough is running." };
+    if (this.index >= this.steps.length - 1) return this.finish();
+    this.index += 1;
+    await this._showCurrent();
+    this.onEvent({ type: "coach.step", auto, number: this.index + 1, total: this.steps.length, text: this.steps[this.index].text });
+    return { ok: true, ...this.status(), reply: `${auto ? "Nice — " : ""}Step ${this.index + 1} of ${this.steps.length}: ${this.steps[this.index].text}` };
+  }
+
+  async back() {
+    if (!this.active) return { ok: false, error: "not_coaching", reply: "No walkthrough is running." };
+    this.index = Math.max(0, this.index - 1);
+    await this._showCurrent();
+    return { ok: true, ...this.status(), reply: `Back to step ${this.index + 1} of ${this.steps.length}: ${this.steps[this.index].text}` };
+  }
+
+  async repeat() {
+    if (!this.active) return { ok: false, error: "not_coaching", reply: "No walkthrough is running." };
+    await this._showCurrent();
+    return { ok: true, ...this.status(), reply: `Step ${this.index + 1} of ${this.steps.length}: ${this.steps[this.index].text}` };
+  }
+
+  async finish() {
+    const total = this.steps.length;
+    const title = this.title;
+    this.onEvent({ type: "coach.finished", title, total });
+    this._reset();
+    this.clear({ finished: true, title, total });
+    return { ok: true, active: false, finished: true, reply: `All ${total} steps of "${title}" done. Nice work!` };
+  }
+
+  stop(reason = "stopped", { silent = false } = {}) {
+    const wasActive = this.active;
+    const title = this.title;
+    this._reset();
+    if (wasActive) {
+      this.clear({ finished: false, reason });
+      if (!silent) this.onEvent({ type: "coach.stopped", title, reason });
+    }
+    return { ok: true, active: false, stopped: wasActive, reply: wasActive ? `Stopped "${title}".` : "No walkthrough was running." };
+  }
+
+  /**
+   * One watch cycle. Advances when the current step's finish condition is met.
+   */
+  async tick() {
+    if (!this.active || this.ticking) return false;
+    const step = this.steps[this.index];
+    if (!step || step.doneWhen === "manual") return false;
+    this.ticking = true;
+    try {
+      this.tickCount += 1;
+      const sig = await this.readSignal().catch(() => null);
+      if (!this.active) return false;
+      let done = false;
+      if (step.doneWhen === "change") {
+        const key = signalKey(sig);
+        if (key && this.baseline && key !== this.baseline) {
+          if (key === this.pendingKey) this.pendingCount += 1;
+          else {
+            this.pendingKey = key;
+            this.pendingCount = 1;
+          }
+          done = this.pendingCount >= STABLE_TICKS;
+        } else {
+          this.pendingKey = "";
+          this.pendingCount = 0;
+        }
+      } else {
+        done = signalHasText(sig, step.doneWhen);
+        // OCR only every 3rd check, and only when the cheap check didn't find it.
+        if (!done && this.readOcrHas && this.tickCount % 3 === 0) {
+          done = Boolean(await this.readOcrHas(step.doneWhen).catch(() => false));
+        }
+      }
+      if (done && this.active) {
+        await this.next({ auto: true });
+        return true;
+      }
+      return false;
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  status() {
+    const step = this.steps[this.index];
+    return {
+      active: this.active,
+      title: this.title,
+      number: this.active ? this.index + 1 : 0,
+      total: this.steps.length,
+      current: step ? step.text : "",
+      waitingFor: step ? step.doneWhen : "",
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Screen notes (callouts)
+// ---------------------------------------------------------------------------
+
+const NOTE_STYLES = {
+  fact: { color: "#34D399", kicker: "✓ Checks out" },
+  true: { color: "#34D399", kicker: "✓ Checks out" },
+  false: { color: "#F87171", kicker: "✗ Not accurate" },
+  warn: { color: "#FBBF24", kicker: "⚠ Check this" },
+  info: { color: "#7CC4FF", kicker: "Note" },
+  step: { color: "#A78BFA", kicker: "Step" },
+};
+
+function normalizeNotes(rawNotes) {
+  const list = Array.isArray(rawNotes) ? rawNotes : rawNotes ? [rawNotes] : [];
+  const out = [];
+  for (const raw of list.slice(0, MAX_NOTES)) {
+    const n = typeof raw === "string" ? { text: raw } : raw && typeof raw === "object" ? raw : null;
+    if (!n) continue;
+    const text = cleanStr(n.text || n.note || n.label, 220);
+    if (!text) continue;
+    const kindRaw = cleanStr(n.kind || n.type || "info", 12).toLowerCase();
+    const kind = Object.prototype.hasOwnProperty.call(NOTE_STYLES, kindRaw) ? kindRaw : "info";
+    const near = cleanStr(n.near || n.anchor || n.near_text, 80);
+    const x = Number.isFinite(Number(n.x)) ? Number(n.x) : null;
+    const y = Number.isFinite(Number(n.y)) ? Number(n.y) : null;
+    out.push({ text, kind, near, x, y, kicker: cleanStr(n.kicker || n.title, 40) });
+  }
+  return out;
+}
+
+/**
+ * Overlay draw commands for one note. `anchor` is a screen rect (physical px) found by OCR, or null.
+ */
+function buildNoteCommands(note, anchor, index, { fallbackX = 0, fallbackY = 0, ttlMs = 20000, keep = false } = {}) {
+  const style = NOTE_STYLES[note.kind] || NOTE_STYLES.info;
+  const id = `note_${index}`;
+  const cmds = [];
+  const kicker = note.kicker || style.kicker;
+  if (anchor && anchor.w > 0 && anchor.h > 0) {
+    cmds.push({ kind: "draw", op: "box", id: `${id}_box`, rect: { x: anchor.x - 6, y: anchor.y - 4, w: anchor.w + 12, h: anchor.h + 8 }, color: style.color, width: 3, ttlMs, keep });
+    cmds.push({ kind: "draw", op: "card", id: `${id}_card`, x: anchor.x + anchor.w + 18, y: Math.max(0, anchor.y - 12), kicker, text: note.text, ttlMs, keep });
+  } else if (note.x !== null && note.y !== null) {
+    cmds.push({ kind: "draw", op: "circle", id: `${id}_dot`, x: note.x, y: note.y, r: 18, color: style.color, ttlMs, keep });
+    cmds.push({ kind: "draw", op: "card", id: `${id}_card`, x: note.x + 26, y: note.y - 12, kicker, text: note.text, ttlMs, keep });
+  } else {
+    cmds.push({ kind: "draw", op: "card", id: `${id}_card`, x: fallbackX, y: fallbackY + index * 96, kicker, text: note.text, ttlMs, keep });
+  }
+  return cmds;
+}
+
+module.exports = {
+  CoachSession,
+  MAX_NOTES,
+  MAX_STEPS,
+  NOTE_STYLES,
+  buildNoteCommands,
+  normalizeNotes,
+  normalizeSteps,
+  signalHasText,
+  signalKey,
+};

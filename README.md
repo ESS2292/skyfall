@@ -53,6 +53,13 @@ flowchart LR
 
 ## Key Capabilities
 
+- **New — Six Power-Ups:**
+  - **Turbo Decision:** one switch routes quick screen checks ("did that click work?", "which of these buttons?") to Google's non-generative **Gemini Decision 2** model — about **120–170 ms** per check and **0 output tokens** — so the big AI is only used for real planning. Needs a Gemini API key; turns on by itself once one is added.
+  - **Hidden Webpage Trap Shield:** before any page or screen text reaches the AI, Skyfall strips invisible characters, finds instructions hidden from people (white-on-white, 1px fonts, off-screen boxes, HTML comments) or aimed at the AI (*"ignore previous instructions…"*), removes them, and tells you.
+  - **YOLO Mode:** an opt-in no-popups switch next to Safety Mode. PowerShell, passwords, payments, and permanent deletes **always** still ask, `Esc×2` still stops everything, and it resets to Safety Mode whenever Skyfall restarts.
+  - **Instant Desktop & Downloads Cleaner:** *"clean up my desktop"* sorts loose files into Images, Videos, Music, Documents, Installers, Zip Files, and Code in well under a second at **0 tokens**. Shortcuts and folders stay put, nothing is deleted or overwritten, and *"undo cleanup"* puts every file back.
+  - **"Watch & Wait for Me" Coach + Screen Notes:** the AI writes the steps once, then Skyfall shows *"Step 2 of 5"* on screen, points at the right button, waits until it sees you finish, and moves on by itself (0 tokens while you work). It can also pin fact-check and chart callouts next to text on screen.
+  - **Clean Page Reader + Phone & Camera:** *"read this page"* pulls just the article (headings, lists, tables, links — no menus, ads, or cookie banners) without screenshots, and *"mirror my phone"* / *"open the camera"* opens Windows Phone Link or Camera so coaching, notes, OCR, and clicks work on them.
 - **1–3 ms Keep-Alive Local Engine:** Persistent HTTP/1.1 keep-alive MCP bridge (`1.35 ms` hop, `2.4 ms` end-to-end local commands), warm foreground control pre-binding, process-identity caching, and **1.1 ms** Chrome tab operations — protected by automated speed-budget regression tests.
 - **Spatial Windows, Cursor Pointing & 8-Step Follow-Up Memory (0 Tokens):**
   - Target windows by screen position across 3 monitors (*"switch to the window on the left"*, *"close the app above Chrome"*).

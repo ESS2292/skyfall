@@ -105,6 +105,9 @@ class DesktopBridge {
     onQueue,
     onHealth,
     onPreInvoke,
+    onModes,
+    onOrganize,
+    onCoach,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -148,6 +151,9 @@ class DesktopBridge {
       onQueue,
       onHealth,
       onPreInvoke,
+      onModes,
+      onOrganize,
+      onCoach,
     };
   }
 
@@ -233,14 +239,18 @@ class DesktopBridge {
         if (!readOnlyAllowedPost.has(pathname)) {
           const actionLow = String(body.action || "").toLowerCase();
           const isReadOnlySubAction =
-            (pathname === "/v1/browser" && (!actionLow || actionLow === "status" || actionLow === "inspect" || actionLow === "read")) ||
+            (pathname === "/v1/browser" && (!actionLow || actionLow === "status" || actionLow === "inspect" || actionLow === "read" || actionLow === "read_clean")) ||
             (pathname === "/v1/workspaces" && (!actionLow || actionLow === "list")) ||
             (pathname === "/v1/workflows" && (!actionLow || actionLow === "list" || actionLow === "export")) ||
             (pathname === "/v1/audio" && (!actionLow || actionLow === "list")) ||
             (pathname === "/v1/clipboard" && (!actionLow || actionLow === "history" || actionLow === "word_count" || actionLow === "extract_urls")) ||
             (pathname === "/v1/routines" && (!actionLow || actionLow === "list")) ||
             (pathname === "/v1/watcher" && (!actionLow || actionLow === "list" || actionLow === "events")) ||
-            (pathname === "/v1/native-host" && (!actionLow || actionLow === "status"));
+            (pathname === "/v1/native-host" && (!actionLow || actionLow === "status")) ||
+            (pathname === "/v1/modes" && (!actionLow || actionLow === "status")) ||
+            (pathname === "/v1/organize" && (actionLow === "preview" || actionLow === "status")) ||
+            // Coach & screen notes only draw on the overlay; they never click or type.
+            pathname === "/v1/coach";
           if (!isReadOnlySubAction) {
             try {
               const scopeState = await this.handlers.onGetScope();
@@ -509,6 +519,24 @@ class DesktopBridge {
         if (pathname === "/v1/preinvoke") {
           const out = this.handlers.onPreInvoke ? await this.handlers.onPreInvoke(body) : {};
           return send(200, out && typeof out === "object" ? out : {});
+        }
+        if (pathname === "/v1/modes") {
+          const out = this.handlers.onModes ? await this.handlers.onModes({ method, ...body }) : { ok: false, error: "unhandled" };
+          return send(200, out);
+        }
+        if (pathname === "/v1/organize") {
+          const out = this.handlers.onOrganize ? await this.handlers.onOrganize({ method, ...body }) : { ok: false, error: "unhandled" };
+          return send(200, out);
+        }
+        if (pathname === "/v1/coach") {
+          if (body.steps !== undefined && (!Array.isArray(body.steps) || body.steps.length > 30)) {
+            return send(400, { ok: false, error: "steps must be an array of up to 30 steps" });
+          }
+          if (body.notes !== undefined && body.notes !== null && !Array.isArray(body.notes)) {
+            return send(400, { ok: false, error: "notes must be an array" });
+          }
+          const out = this.handlers.onCoach ? await this.handlers.onCoach({ method, ...body }) : { ok: false, error: "unhandled" };
+          return send(200, out);
         }
         return send(404, { ok: false, error: "not_found" });
       } catch (err) {

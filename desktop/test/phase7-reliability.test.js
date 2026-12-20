@@ -175,7 +175,7 @@ test("Phase 7 #1 & #2: extension/content.js v2.2.0 enforces expectedStateId and 
   vm.runInNewContext(contentSrc, sandbox);
 
   const helper = sandbox.__SKYFALL_DOM_HELPER__;
-  assert.equal(helper.version, "2.2.0");
+  assert.equal(helper.version, "2.3.0");
 
   const snap = helper.inspect(20);
   assert.equal(snap.ok, true);

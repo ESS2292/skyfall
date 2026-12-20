@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Skyfall for Antigravity — Browser Companion",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Zero-token, <15ms full-DOM, background-tab, and workspace-snapshot bridge for Skyfall for Antigravity in Chrome, Edge, or Brave.",
   "icons": {
     "16": "icons/icon-16.png",

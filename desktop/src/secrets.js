@@ -21,6 +21,7 @@ const KEY_ENV_MAP = {
 const DEFAULT_SETTINGS = {
   provider: "fake:demo",
   decider: "local",
+  turboDecision: false, // true = quick screen checks use Gemini Decision 2 when a Gemini key exists
   stt: "off",
   mode: "background",
   driveConsent: false,

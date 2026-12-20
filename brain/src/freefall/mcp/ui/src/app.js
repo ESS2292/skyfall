@@ -89,6 +89,10 @@ const controlsStrip = $("controls-strip");
 const toggleGlow = $("toggle-glow");
 const togglePill = $("toggle-pill");
 const toggleReadOnly = $("toggle-readonly");
+const toggleTurbo = $("toggle-turbo");
+const toggleYolo = $("toggle-yolo");
+const turboDesc = $("turbo-desc");
+const yoloDesc = $("yolo-desc");
 const speedButtons = Array.from(document.querySelectorAll(".mini-opt[data-speed]"));
 const tokenModeButtons = Array.from(document.querySelectorAll(".mini-opt[data-token-mode]"));
 const extStatusDesc = $("ext-status-desc");
@@ -426,6 +430,27 @@ function renderVisuals() {
   togglePill.checked = v.statusPill !== false;
   if (toggleReadOnly) {
     toggleReadOnly.checked = Boolean(state.status?.scope?.readOnly);
+  }
+  const modes = state.status?.runModes || {};
+  if (toggleTurbo) {
+    const turbo = modes.turbo || {};
+    toggleTurbo.checked = Boolean(turbo.on);
+    if (turboDesc) {
+      turboDesc.textContent = turbo.active
+        ? "On · quick screen checks use Gemini Decision 2 (~150 ms, 0 output tokens)"
+        : turbo.needsKey
+          ? "Waiting for a Gemini API key · add one in Skyfall settings and it turns on by itself"
+          : "Quick screen checks in ~150 ms with Gemini Decision 2 (needs a Gemini key)";
+    }
+  }
+  if (toggleYolo) {
+    const yolo = modes.yolo || {};
+    toggleYolo.checked = Boolean(yolo.on);
+    if (yoloDesc) {
+      yoloDesc.textContent = yolo.on
+        ? `On${yolo.minutesLeft ? ` · ${yolo.minutesLeft} min left` : ""} · no popups except PowerShell, passwords, payments & permanent deletes`
+        : "No approval popups. PowerShell, passwords, payments & permanent deletes still ask. Esc×2 stops.";
+    }
   }
   const sp = v.cursorSpeed === "deliberate" ? "deliberate" : "fast";
   for (const btn of speedButtons) {
@@ -1114,6 +1139,18 @@ if (toggleReadOnly) {
       { action: toggleReadOnly.checked ? "scope_read_only" : "scope_read_write" },
       toggleReadOnly.checked ? "Read-only scope enabled." : "Live write scope enabled.",
     );
+  });
+}
+
+if (toggleTurbo) {
+  toggleTurbo.addEventListener("change", () => {
+    runToolAction("skyfall_os", { action: toggleTurbo.checked ? "turbo_on" : "turbo_off" }, toggleTurbo.checked ? "Turbo Decision on." : "Turbo Decision off.");
+  });
+}
+
+if (toggleYolo) {
+  toggleYolo.addEventListener("change", () => {
+    runToolAction("skyfall_os", { action: toggleYolo.checked ? "yolo_on" : "yolo_off" }, toggleYolo.checked ? "YOLO Mode on." : "Safety Mode on.");
   });
 }
 

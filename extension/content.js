@@ -6,7 +6,7 @@
 //     and auto-scrolls off-screen controls into view before acting.
 
 (() => {
-  const HELPER_VERSION = "2.2.0";
+  const HELPER_VERSION = "2.3.0";
   if (globalThis.__SKYFALL_DOM_HELPER__ && globalThis.__SKYFALL_DOM_HELPER__.version === HELPER_VERSION) {
     return;
   }
@@ -282,6 +282,191 @@
     return String(el.value !== undefined ? el.value : "");
   }
 
+  // ---------------------------------------------------------------------------
+  // Hidden-text detection + Clean Page Reader (0 tokens, no screenshots)
+  // ---------------------------------------------------------------------------
+  const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "CANVAS", "IFRAME", "OBJECT", "HEAD", "META", "LINK"]);
+  const CHROME_TAGS = new Set(["NAV", "ASIDE", "FOOTER", "BUTTON", "SELECT", "DIALOG"]);
+  const JUNK_RX = /\b(?:cookie|consent|gdpr|banner|newsletter|subscribe|signup|sign-up|promo|advert|ad-|ads|sponsor|share|social|related|recommend|comments?|breadcrumb|sidebar|popup|modal|paywall|footer|menu|navbar)\b/i;
+
+  function parseRgb(c) {
+    const m = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/i.exec(String(c || ""));
+    if (!m) return null;
+    return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+  }
+
+  function effectiveBg(el) {
+    let cur = el;
+    for (let i = 0; cur && i < 12; i++) {
+      const bg = parseRgb(window.getComputedStyle(cur).backgroundColor);
+      if (bg && bg.a > 0.6) return bg;
+      cur = cur.parentElement;
+    }
+    return { r: 255, g: 255, b: 255, a: 1 };
+  }
+
+  // Why is this text invisible to a person? Returns a reason string or "".
+  function hiddenReason(el, style) {
+    if (style.display === "none") return "display_none";
+    if (style.visibility === "hidden" || style.visibility === "collapse") return "visibility_hidden";
+    if (Number(style.opacity) < 0.08) return "transparent";
+    const fs = parseFloat(style.fontSize);
+    if (Number.isFinite(fs) && fs < 3) return "tiny_font";
+    if (style.clip === "rect(0px, 0px, 0px, 0px)" || /inset\(\s*(?:50|100)%/.test(style.clipPath || "")) return "clipped";
+    const r = el.getBoundingClientRect();
+    if ((style.position === "absolute" || style.position === "fixed") && (r.right < -200 || r.bottom < -200 || r.left > window.innerWidth + 2000)) return "off_screen";
+    if (r.width <= 1 && r.height <= 1 && style.overflow === "hidden") return "one_pixel";
+    const fg = parseRgb(style.color);
+    if (fg) {
+      if (fg.a < 0.08) return "transparent_text";
+      const bg = effectiveBg(el);
+      const diff = Math.abs(fg.r - bg.r) + Math.abs(fg.g - bg.g) + Math.abs(fg.b - bg.b);
+      if (diff < 24) return "same_color_as_background";
+    }
+    return "";
+  }
+
+  function ownText(el) {
+    let s = "";
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3) s += n.nodeValue;
+    }
+    return s.replace(/\s+/g, " ").trim();
+  }
+
+  // Text a person cannot see but an AI reading the DOM would. Capped for speed.
+  function collectHiddenText(maxNodes = 4000, maxSnippets = 25) {
+    const out = [];
+    const nodes = document.body ? document.body.getElementsByTagName("*") : [];
+    const limit = Math.min(nodes.length, maxNodes);
+    for (let i = 0; i < limit && out.length < maxSnippets; i++) {
+      const el = nodes[i];
+      if (SKIP_TAGS.has(el.tagName)) continue;
+      const txt = ownText(el);
+      if (txt.length < 24) continue;
+      let style;
+      try {
+        style = window.getComputedStyle(el);
+      } catch {
+        continue;
+      }
+      let reason = hiddenReason(el, style);
+      if (!reason && el.closest("[hidden],[aria-hidden='true']")) reason = "hidden_attribute";
+      if (reason) out.push(`${txt.slice(0, 320)}`);
+    }
+    // HTML comments are another favorite hiding spot.
+    try {
+      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_COMMENT);
+      let c;
+      let seen = 0;
+      while ((c = walker.nextNode()) && seen < 200 && out.length < maxSnippets) {
+        seen++;
+        const t = String(c.nodeValue || "").replace(/\s+/g, " ").trim();
+        if (t.length >= 24) out.push(t.slice(0, 320));
+      }
+    } catch {}
+    return out;
+  }
+
+  function pickArticleRoot() {
+    const explicit = document.querySelector("article, [role='article'], main article, [itemprop='articleBody']");
+    if (explicit && (explicit.innerText || "").length > 400) return explicit;
+    const main = document.querySelector("main, [role='main'], #content, #main, .content, .post, .article");
+    if (main && (main.innerText || "").length > 400) return main;
+    // Densest text block: the container with the most paragraph text.
+    let best = document.body;
+    let bestScore = 0;
+    for (const p of document.querySelectorAll("p")) {
+      const parent = p.parentElement;
+      if (!parent) continue;
+      const score = (parent.innerText || "").length;
+      if (score > bestScore) {
+        bestScore = score;
+        best = parent;
+      }
+    }
+    return bestScore > 600 ? best : document.body;
+  }
+
+  function isJunkContainer(el) {
+    if (CHROME_TAGS.has(el.tagName)) return true;
+    const role = el.getAttribute("role") || "";
+    if (/^(?:navigation|banner|contentinfo|complementary|search|dialog|alertdialog)$/i.test(role)) return true;
+    const hint = `${el.id || ""} ${typeof el.className === "string" ? el.className : ""}`;
+    return hint.length < 200 && JUNK_RX.test(hint);
+  }
+
+  // Markdown-ish clean text: headings, paragraphs, lists, quotes, code, links. Skips hidden + junk.
+  function extractClean(root, cap) {
+    const lines = [];
+    const links = [];
+    let removedHidden = 0;
+    let len = 0;
+    const push = (s) => {
+      const t = s.replace(/[ \t]+/g, " ").trim();
+      if (!t || len >= cap) return;
+      lines.push(t);
+      len += t.length + 1;
+    };
+    const walk = (el, depth) => {
+      if (len >= cap || depth > 40) return;
+      if (SKIP_TAGS.has(el.tagName)) return;
+      if (el !== root && isJunkContainer(el)) return;
+      let style;
+      try {
+        style = window.getComputedStyle(el);
+      } catch {
+        return;
+      }
+      if (hiddenReason(el, style) || el.hidden || el.getAttribute("aria-hidden") === "true") {
+        if ((el.textContent || "").trim().length > 20) removedHidden++;
+        return;
+      }
+      const tag = el.tagName;
+      if (/^H[1-6]$/.test(tag)) {
+        push(`${"#".repeat(Number(tag[1]))} ${el.innerText}`);
+        return;
+      }
+      if (tag === "P" || tag === "FIGCAPTION" || tag === "DT" || tag === "DD") {
+        push(el.innerText);
+        return;
+      }
+      if (tag === "LI") {
+        push(`- ${el.innerText}`);
+        return;
+      }
+      if (tag === "BLOCKQUOTE") {
+        push(`> ${el.innerText}`);
+        return;
+      }
+      if (tag === "PRE") {
+        push("```\n" + String(el.innerText || "").slice(0, 1500) + "\n```");
+        return;
+      }
+      if (tag === "TABLE") {
+        for (const row of Array.from(el.rows || []).slice(0, 40)) {
+          push(`| ${Array.from(row.cells).map((c) => (c.innerText || "").replace(/\s+/g, " ").trim()).join(" | ")} |`);
+        }
+        return;
+      }
+      if (tag === "A" && el.href && links.length < 25) {
+        const label = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (label.length > 3 && /^https?:/i.test(el.href)) links.push({ text: label.slice(0, 80), url: el.href });
+      }
+      let hadBlockChild = false;
+      for (const child of el.children) {
+        hadBlockChild = true;
+        walk(child, depth + 1);
+      }
+      if (!hadBlockChild) {
+        const t = ownText(el);
+        if (t.length > 40) push(t);
+      }
+    };
+    walk(root, 0);
+    return { text: lines.join("\n\n").slice(0, cap), links, removedHidden };
+  }
+
   globalThis.__SKYFALL_DOM_HELPER__ = {
     version: HELPER_VERSION,
 
@@ -312,6 +497,10 @@
         document.querySelector("main, article, [role='main']") ||
         document.body;
       const text = String((root && root.innerText) || "").replace(/\n{3,}/g, "\n\n").trim().slice(0, cap);
+      let hiddenText = [];
+      try {
+        hiddenText = collectHiddenText();
+      } catch {}
       return {
         ok: true,
         stateId: computePageStateId(),
@@ -319,6 +508,41 @@
         url: location.href,
         chars: text.length,
         text,
+        hiddenText,
+      };
+    },
+
+    readClean(maxChars = 12000) {
+      const t0 = performance.now();
+      const cap = Math.max(500, Math.min(40000, Number(maxChars) || 12000));
+      const root = pickArticleRoot();
+      const { text, links, removedHidden } = extractClean(root, cap);
+      let hiddenText = [];
+      try {
+        hiddenText = collectHiddenText();
+      } catch {}
+      const meta = (name) => {
+        const el = document.querySelector(`meta[name='${name}'], meta[property='${name}']`);
+        return el ? String(el.getAttribute("content") || "").trim().slice(0, 300) : "";
+      };
+      const words = text ? text.split(/\s+/).length : 0;
+      return {
+        ok: true,
+        clean: true,
+        stateId: computePageStateId(),
+        title: document.title || "",
+        url: location.href,
+        byline: meta("author") || meta("article:author"),
+        published: meta("article:published_time"),
+        description: meta("description") || meta("og:description"),
+        words,
+        readingMinutes: Math.max(1, Math.round(words / 230)),
+        chars: text.length,
+        text,
+        links,
+        removedHiddenBlocks: removedHidden,
+        hiddenText,
+        elapsedMs: Math.round(performance.now() - t0),
       };
     },
 

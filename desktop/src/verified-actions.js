@@ -44,6 +44,13 @@ const PROCESS_ALIASES = {
   "system settings": "systemsettings",
   paint: "mspaint",
   "ms paint": "mspaint",
+  "phone link": "phoneexperiencehost",
+  phone: "phoneexperiencehost",
+  "my phone": "phoneexperiencehost",
+  "your phone": "phoneexperiencehost",
+  camera: "windowscamera",
+  webcam: "windowscamera",
+  "windows camera": "windowscamera",
 };
 
 function sleep(ms) {

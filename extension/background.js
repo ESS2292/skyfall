@@ -414,6 +414,11 @@ async function handleRpc(method, params = {}) {
     return { ...res, elapsedMs: Math.round(performance.now() - t0) };
   }
 
+  if (method === "dom.read_clean") {
+    const res = await runInTargetTab(params, "readClean", [params.maxChars || 12000]);
+    return { ...res, elapsedMs: Math.round(performance.now() - t0) };
+  }
+
   if (method === "dom.act") {
     const res = await runInTargetTab(params, "act", [params]);
     return { ...res, elapsedMs: Math.round(performance.now() - t0) };

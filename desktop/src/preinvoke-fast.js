@@ -191,6 +191,12 @@ function isSafeInstantRoute(rawCandidate, route, { shortcutDirs = null } = {}) {
     "followup_other",
     "followup_check",
     "followup_list",
+    // Power-ups (all local + reversible): folder cleaner (undoable), coach controls, screen notes, run modes
+    "organize_folder",
+    "organize_undo",
+    "coach_control",
+    "notes_clear",
+    "run_mode",
   ]);
   return ALLOWED_KINDS.has(kind);
 }

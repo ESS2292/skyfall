@@ -56,6 +56,10 @@ const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resi
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
 const { PreInvokeCoordinator } = require("./preinvoke-fast");
 const { classifyCommand, isRiskyControlName } = require("./router");
+const { YoloMode, resolveDecider, turboStatus } = require("./run-modes");
+const { shieldResult } = require("./injection-shield");
+const { applyCleanup, planCleanup, previewReply, undoLastCleanup } = require("./folder-organizer");
+const { CoachSession, buildNoteCommands, normalizeNotes } = require("./coach");
 const {
   executeVerifiedOpen,
   executeVerifiedWindowManage,
@@ -170,6 +174,9 @@ let isBusy = false;
 let brainTaskActive = false;
 let pendingL4Metric = null;
 const preInvokeCoordinator = new PreInvokeCoordinator();
+// YOLO lives in memory only: every Skyfall launch starts back in Safety Mode.
+const yoloMode = new YoloMode();
+let coachSession = null;
 
 function finalizePendingL4Metric(ok, detailOverride = "") {
   if (!pendingL4Metric || pendingL4Metric.recorded) return;
@@ -565,11 +572,24 @@ function closePendingConfirm(approved, reason = "") {
   sendBar({ type: "confirm.resolved", confirmId, approved: Boolean(approved), reason });
 }
 
-function openApprovalPrompt({ confirm_id, summary, countdown_s = 24, appLabel = null, resolveLocal = null }) {
+function openApprovalPrompt({ confirm_id, summary, countdown_s = 24, appLabel = null, resolveLocal = null, hardGate = false }) {
   closePendingConfirm(false, "superseded");
   const ttlSec = Math.max(5, Math.min(Number(countdown_s) || 24, 30));
   const vis = revealHiddenChars(summary || "");
   const appName = appLabel || (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active window";
+
+  // YOLO Mode: auto-approve everyday actions, but never PowerShell, passwords, payments, or permanent deletes.
+  const yolo = yoloMode.evaluate({ summary: vis.text, appLabel: appLabel || "", hasHidden: vis.hasHidden, hardGate });
+  if (yolo.autoApprove) {
+    try {
+      if (auditLedger) auditLedger.append({ lane: "SYS", action: "yolo:auto-approve", ok: true, detail: String(vis.text).slice(0, 160) });
+    } catch {}
+    sendBar({ type: "say", text: `YOLO: auto-approved "${String(vis.text).split("\n")[0].slice(0, 80)}"` });
+    if (resolveLocal) resolveLocal(true);
+    else if (brain && brain.verified) brain.sendConfirmReply(String(confirm_id), true);
+    sendBar({ type: "confirm.resolved", confirmId: String(confirm_id), approved: true, reason: "yolo" });
+    return;
+  }
 
   const timer = setTimeout(() => closePendingConfirm(false, "timeout"), ttlSec * 1000);
   pendingConfirm = {
@@ -594,7 +614,7 @@ function openApprovalPrompt({ confirm_id, summary, countdown_s = 24, appLabel = 
   }
 }
 
-function requestLocalApproval({ summary, appLabel = "Skyfall Local Guard", countdownSec = 24 }) {
+function requestLocalApproval({ summary, appLabel = "Skyfall Local Guard", countdownSec = 24, hardGate = false }) {
   return new Promise((resolve) => {
     openApprovalPrompt({
       confirm_id: `local_${Date.now()}`,
@@ -602,6 +622,7 @@ function requestLocalApproval({ summary, appLabel = "Skyfall Local Guard", count
       countdown_s: countdownSec,
       appLabel,
       resolveLocal: resolve,
+      hardGate,
     });
   });
 }
@@ -614,6 +635,7 @@ function triggerHardStop(source = "escape") {
   if (l4CapturePump) l4CapturePump.stop();
   if (visionBudget) visionBudget.endTask();
   closePendingConfirm(false, "stopped");
+  if (coachSession) coachSession.stop("stopped", { silent: true });
   sendOverlay({ kind: "draw", op: "clear" });
   sendOverlay({ kind: "numbers", elements: [] });
   sendOverlay({ kind: "cursor", state: "paused" });
@@ -876,6 +898,33 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
   // ---------- Lane 0: Instant Local Execution (~1-15ms, $0) ----------
   if (route && route.lane === "L0") {
     if (route.kind === "showcase_demo") return runShowcaseDemo();
+
+    // Power-ups: Turbo/YOLO modes, Desktop & Downloads cleaner, coach controls, screen notes (0 tokens)
+    if (
+      route.kind === "run_mode" ||
+      route.kind === "organize_folder" ||
+      route.kind === "organize_undo" ||
+      route.kind === "coach_control" ||
+      route.kind === "notes_clear"
+    ) {
+      let res;
+      if (route.kind === "run_mode") {
+        const action = route.on === null ? "status" : `${route.mode}_${route.on ? "on" : "off"}`;
+        res = await handleBridgeModes({ action, minutes: route.minutes });
+      } else if (route.kind === "organize_folder") {
+        res = await handleBridgeOrganize({ action: route.preview ? "preview" : "clean", target: route.target });
+      } else if (route.kind === "organize_undo") {
+        res = await handleBridgeOrganize({ action: "undo", target: route.target });
+      } else if (route.kind === "coach_control") {
+        res = await handleBridgeCoach({ action: route.action });
+      } else {
+        res = await handleBridgeCoach({ action: "notes_clear" });
+      }
+      const msg = (res && (res.reply || res.error)) || "Done";
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: route.kind });
+      return { ...(res || { ok: false }), lane: "L0" };
+    }
 
     // 8-Step Short-Term Follow-Up Memory (RAM-only)
     if (route.kind === "followup_list") {
@@ -1706,6 +1755,13 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
   }
 
+  // ---------- Clean Page Reader (Browser Companion, 0 tokens, Trap Shield applied) ----------
+  if (route && route.kind === "clean_read") {
+    const res = await handleBridgeBrowser({ action: "read_clean" });
+    sendBar({ type: "say", text: formatCleanReadReply(res) });
+    return { ...(res || { ok: false }), lane: "L2" };
+  }
+
   // ---------- Lane 2: Everyday Chrome Companion Extension + Live Browser CDP (<20ms, 0 tokens!) ----------
   if (route && route.lane === "L2") {
     const port = cfg.cdpPort || 9222;
@@ -1774,8 +1830,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: true, lane: "L2", data: res };
       }
       if (route.kind === "cdp_read") {
-        const res = extConnected ? await extensionBridge.request("dom.read", { maxChars: 2200 }) : await actActiveTab(port, { action: "read" });
-        sendBar({ type: "say", text: res && res.ok ? `${res.title}\n${res.text}` : `Browser read failed: ${(res && res.error) || "not connected"}` });
+        // "read this page" now uses the Clean Page Reader (article text, no menus/ads) + Trap Shield.
+        const raw = await readCleanPage({}, {}, extConnected, port);
+        const res = raw && raw.ok ? shieldResult(raw, { source: "page" }) : raw;
+        sendBar({ type: "say", text: res && res.ok ? formatCleanReadReply(res) : `Browser read failed: ${(res && res.error) || "not connected"}` });
         recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: (res && res.title) || "" });
         return { ok: Boolean(res && res.ok), lane: "L2", data: res };
       }
@@ -1827,6 +1885,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     const approved = await requestLocalApproval({
       summary: `Run PowerShell Command:\n\n${route.command}`,
       appLabel: "Windows PowerShell",
+      hardGate: true,
     });
     if (!approved) {
       sendBar({ type: "say", text: "Command cancelled." });
@@ -2093,7 +2152,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   // Zero mic/STT contention: Antigravity handles all voice transcription natively.
   await brain.startBrain({
     provider: providerSpec,
-    decider: cfg.decider || "local",
+    decider: resolveDecider(cfg),
     stt: "off",
     voiceName: cfg.voiceName || "Kore",
     keyEnv,
@@ -2417,6 +2476,8 @@ function handleBridgeStatus() {
     audit: auditLedger ? auditLedger.stats() : { persistedCount: 0 },
     visionBudget: visionBudget ? visionBudget.stats() : null,
     recentMemoryCount: followUpMemory ? followUpMemory.size() : 0,
+    runModes: runModesStatus(cfg),
+    coach: coachSession ? coachSession.status() : { active: false },
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
     resilience: crashShield.stats(),
     update: lastUpdateCheck,
@@ -2467,7 +2528,7 @@ async function handleBridgeBrowser(body = {}) {
   const action = String(body.action || "status").toLowerCase();
   if (action === "status") return handleBridgeExtension();
   if (action === "secret_relay") return handleBridgeSecretRelay(body);
-  if (manualShieldPaused && action !== "inspect" && action !== "read") {
+  if (manualShieldPaused && action !== "inspect" && action !== "read" && action !== "read_clean") {
     return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
   }
   const extConnected = Boolean(extensionBridge && extensionBridge.isConnected());
@@ -2482,6 +2543,8 @@ async function handleBridgeBrowser(body = {}) {
     res = extConnected ? await extensionBridge.request("dom.inspect", { limit: body.limit || 50, ...tabTarget }) : await inspectActiveTab(cdpPort);
   } else if (action === "read") {
     res = extConnected ? await extensionBridge.request("dom.read", { maxChars: body.maxChars || 2200, ...tabTarget }) : await actActiveTab(cdpPort, { action: "read" });
+  } else if (action === "read_clean") {
+    res = await readCleanPage(body, tabTarget, extConnected, cdpPort);
   } else if (action === "group_tabs") {
     res = extConnected ? await extensionBridge.request("tabs.group", { query: body.query || "", title: body.title || body.query || "" }) : { ok: false, error: "extension_not_connected" };
   } else if (action === "close_duplicates") {
@@ -2513,6 +2576,16 @@ async function handleBridgeBrowser(body = {}) {
         direction: body.direction,
         ...tabTarget,
       });
+    }
+  }
+  // Hidden Webpage Trap Shield: page text never reaches the AI without an injection scan.
+  if (res && res.ok && (action === "read" || action === "inspect" || action === "read_clean")) {
+    res = shieldResult(res, { source: "page" });
+    if (res.trapShield && res.trapShield.flagged) {
+      try {
+        if (auditLedger) auditLedger.append({ lane: "L2", action: "trap_shield:blocked", ok: true, detail: `${res.trapShield.blocked} blocked on ${String(res.url || res.title || "page").slice(0, 120)}` });
+      } catch {}
+      sendOverlay({ kind: "ambient", state: "waiting", label: "Trap Shield", detail: "Blocked hidden AI instructions", ttlMs: 3200 });
     }
   }
   const ok = Boolean(res && res.ok);
@@ -2881,8 +2954,9 @@ async function handleBridgeOcr(body = {}) {
       ? `${(res && res.matches ? res.matches.length : 0)} match(es)`
       : `${((res && res.text) || "").length} chars`,
   });
+  const shieldedOcr = res && res.ok && typeof res.text === "string" ? shieldResult(res, { source: "screen" }) : res;
   return {
-    ...(res || { ok: false, error: "ocr_failed" }),
+    ...(shieldedOcr || { ok: false, error: "ocr_failed" }),
     lane: "L1.5",
     activeApp: shot.activeApp || "",
     windowTitle: shot.windowTitle || "",
@@ -2954,6 +3028,253 @@ async function handleBridgeWatcher(body = {}) {
     };
   }
   return { ok: false, error: `Unknown watcher action: ${action}` };
+}
+
+// ---------------------------------------------------------------------------
+// Run Modes: Turbo Decision + YOLO / Safety Mode
+// ---------------------------------------------------------------------------
+function runModesStatus(cfg = store.getAll()) {
+  return { turbo: turboStatus(cfg), yolo: yoloMode.status() };
+}
+
+// Turbo Decision turns on by itself once a Gemini key is added (and off if it's removed).
+function restartBrainIfDeciderChanged(deciderBefore) {
+  try {
+    const after = resolveDecider(store.getAll());
+    if (after !== deciderBefore && brain && brain.verified && !brainTaskActive && !isBusy) {
+      connectBrainFromSettings().catch(() => {});
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+async function handleBridgeModes(body = {}) {
+  const action = String(body.action || "status").toLowerCase();
+  if (action === "status") {
+    const modes = runModesStatus();
+    return { ok: true, ...modes, reply: `${modes.turbo.reply} ${modes.yolo.reply}` };
+  }
+  if (action === "turbo_on" || action === "turbo_off" || action === "set_turbo") {
+    const on = action === "turbo_on" ? true : action === "turbo_off" ? false : Boolean(body.on);
+    const before = resolveDecider(store.getAll());
+    store.update({ turboDecision: on });
+    const cfg = store.getAll();
+    const restarting = restartBrainIfDeciderChanged(before);
+    const turbo = turboStatus(cfg);
+    try {
+      if (auditLedger) auditLedger.append({ lane: "SYS", action: `turbo:${on ? "on" : "off"}`, ok: true, detail: turbo.decider });
+    } catch {}
+    return { ok: !(on && turbo.needsKey), turbo, yolo: yoloMode.status(), restarting, reply: turbo.reply };
+  }
+  if (action === "yolo_on" || action === "yolo_off" || action === "set_yolo") {
+    const on = action === "yolo_on" ? true : action === "yolo_off" ? false : Boolean(body.on);
+    const yolo = on ? yoloMode.enable({ minutes: body.minutes }) : yoloMode.disable();
+    try {
+      if (auditLedger) auditLedger.append({ lane: "SYS", action: `yolo:${on ? "on" : "off"}`, ok: true, detail: yolo.minutesLeft ? `${yolo.minutesLeft} min` : "until off/restart" });
+    } catch {}
+    sendOverlay({ kind: "ambient", state: on ? "working" : "done", label: on ? "YOLO Mode on" : "Safety Mode on", detail: on ? "No popups · Esc×2 to stop" : "Asks before risky actions", ttlMs: 2600 });
+    return { ok: true, yolo, turbo: turboStatus(store.getAll()), reply: yolo.reply };
+  }
+  return { ok: false, error: `Unknown modes action: ${action}` };
+}
+
+// ---------------------------------------------------------------------------
+// Instant Desktop & Downloads cleaner (0 tokens, undoable)
+// ---------------------------------------------------------------------------
+function resolveCleanupDir(target) {
+  const key = String(target || "desktop").toLowerCase().startsWith("download") ? "downloads" : "desktop";
+  try {
+    return { key, label: key === "downloads" ? "Downloads" : "Desktop", dir: app.getPath(key) };
+  } catch {
+    return { key, label: key === "downloads" ? "Downloads" : "Desktop", dir: "" };
+  }
+}
+
+async function handleBridgeOrganize(body = {}) {
+  const t0 = Date.now();
+  const action = String(body.action || "preview").toLowerCase();
+  const journalDir = app.getPath("userData");
+  if (action === "undo") {
+    const target = body.target ? resolveCleanupDir(body.target) : null;
+    const res = undoLastCleanup({ journalDir, dir: target ? target.dir : null });
+    recordAndPushMetric({ lane: "L0", action: "undo cleanup", ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: res.reply || res.error });
+    return res;
+  }
+  const { label, dir } = resolveCleanupDir(body.target);
+  if (!dir) return { ok: false, error: "folder_unavailable", reply: `Couldn't find your ${label} folder.` };
+  const plan = planCleanup(dir);
+  if (action === "preview" || action === "status" || activeMode === "guide" || activeMode === "dry-run") {
+    return {
+      ok: Boolean(plan.ok),
+      preview: true,
+      folder: label,
+      wouldMove: plan.moves.length,
+      groups: plan.groups,
+      sample: plan.moves.slice(0, 12).map((m) => `${m.name} → ${m.folder}`),
+      skipped: plan.skipped.length,
+      reply: previewReply(plan, label),
+    };
+  }
+  if (manualShieldPaused) return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
+  const res = applyCleanup(plan, { journalDir, label });
+  recordAndPushMetric({ lane: "L0", action: `clean up ${label}`, ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: `${res.moved || 0} moved` });
+  if (res.ok && res.moved && workflows) workflows.recordRecentAction(`clean up my ${label.toLowerCase()}`, { lane: "L0", ok: true });
+  return { ...res, folder: label, elapsedMs: Date.now() - t0 };
+}
+
+// ---------------------------------------------------------------------------
+// "Watch & Wait for Me" Coach + Live Screen Notes
+// ---------------------------------------------------------------------------
+function findOnScreenTarget(snap, query) {
+  const q = String(query || "").toLowerCase().trim();
+  if (!q || !snap || !Array.isArray(snap.elements)) return null;
+  let best = null;
+  let bestScore = 0;
+  for (const e of snap.elements) {
+    const t = String(e.title || e.text || "").toLowerCase().trim();
+    if (!t || !(e.w > 0) || !(e.h > 0)) continue;
+    const score = t === q ? 3 : t.startsWith(q) ? 2 : t.includes(q) ? 1 : 0;
+    if (score > bestScore) {
+      bestScore = score;
+      best = e;
+    }
+  }
+  return best ? { x: best.x, y: best.y, w: best.w, h: best.h } : null;
+}
+
+async function ocrFirstMatch(query) {
+  try {
+    const r = await handleBridgeOcr({ query });
+    const m = r && r.ok && Array.isArray(r.matches) ? r.matches[0] : null;
+    return m && m.w > 0 ? { x: m.x, y: m.y, w: m.w, h: m.h } : null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureCoachSession() {
+  if (coachSession) return coachSession;
+  coachSession = new CoachSession({
+    readSignal: async () => {
+      const r = await getUiaSnapshotFast(400).catch(() => null);
+      const snap = (r && r.snapshot) || lastUiaSnapshot;
+      if (!snap) return null;
+      return {
+        hwnd: snap.hwnd || 0,
+        title: snap.windowTitle || "",
+        texts: (snap.elements || []).map((e) => e.title || e.text || "").filter(Boolean).slice(0, 40),
+      };
+    },
+    readOcrHas: async (needle) => Boolean(await ocrFirstMatch(needle)),
+    render: async (view) => {
+      const waiting =
+        view.waitingFor === "manual"
+          ? "Say \"next step\" when you're done."
+          : view.waitingFor === "change"
+            ? "I'll move on when I see you do it."
+            : `I'll move on when "${view.waitingFor}" shows up.`;
+      sendOverlay({ kind: "draw", op: "erase", id: "coach_card" });
+      sendOverlay({ kind: "draw", op: "erase", id: "coach_target" });
+      sendOverlay({ kind: "draw", op: "card", id: "coach_card", keep: true, kicker: `Step ${view.number} of ${view.total} · ${view.title}`, text: `${view.step.text}\n${waiting}` });
+      if (view.step.target) {
+        const r = await getUiaSnapshotFast(250).catch(() => null);
+        const rect = findOnScreenTarget(r && r.snapshot, view.step.target) || (await ocrFirstMatch(view.step.target));
+        if (rect) {
+          sendOverlay({ kind: "draw", op: "highlight", id: "coach_target", keep: true, rect: { x: rect.x - 6, y: rect.y - 4, w: rect.w + 12, h: rect.h + 8 }, label: `Here: ${view.step.target}` });
+        }
+      }
+      sendOverlay({ kind: "ambient", state: "guide", label: `Coach · Step ${view.number}/${view.total}`, detail: view.title, ttlMs: 2400 });
+    },
+    clear: (info = {}) => {
+      sendOverlay({ kind: "draw", op: "erase", id: "coach_card" });
+      sendOverlay({ kind: "draw", op: "erase", id: "coach_target" });
+      if (info.finished) {
+        sendOverlay({ kind: "draw", op: "card", id: "coach_done", ttlMs: 5000, kicker: "All done", text: `You finished "${info.title}" (${info.total} steps). Nice work!` });
+      }
+    },
+    onEvent: (evt) => {
+      if (evt.type === "coach.step" && evt.auto) sendBar({ type: "say", text: `Step ${evt.number} of ${evt.total}: ${evt.text}` });
+      else if (evt.type === "coach.finished") sendBar({ type: "say", text: `Finished "${evt.title}".` });
+    },
+  });
+  return coachSession;
+}
+
+async function drawScreenNotes(rawNotes, { keep = false, ttlMs = 20000 } = {}) {
+  const notes = normalizeNotes(rawNotes);
+  if (!notes.length) return { ok: false, error: "no_notes", reply: "I need at least one note to put on screen." };
+  const d = activeDisplay || resolveCurrentDisplay();
+  const fallbackX = (d && d.originX ? d.originX : 0) + 48;
+  const fallbackY = (d && d.originY ? d.originY : 0) + 140;
+  let anchored = 0;
+  const placed = [];
+  for (let i = 0; i < notes.length; i++) {
+    const note = notes[i];
+    const anchor = note.near ? await ocrFirstMatch(note.near) : null;
+    if (anchor) anchored++;
+    for (const cmd of buildNoteCommands(note, anchor, i, { fallbackX, fallbackY, ttlMs, keep })) sendOverlay(cmd);
+    placed.push({ text: note.text, kind: note.kind, anchored: Boolean(anchor), near: note.near || null });
+  }
+  return {
+    ok: true,
+    count: notes.length,
+    anchored,
+    notes: placed,
+    reply: `Put ${notes.length} note${notes.length === 1 ? "" : "s"} on screen${anchored ? ` (${anchored} pinned next to the matching text)` : ""}.`,
+  };
+}
+
+async function handleBridgeCoach(body = {}) {
+  const action = String(body.action || (body.method === "GET" ? "status" : "status")).toLowerCase();
+  const session = ensureCoachSession();
+  if (action === "status") return { ok: true, ...session.status() };
+  if (action === "start") {
+    if (manualShieldPaused) return { ok: false, error: "privacy_shield_paused", reply: "Resume Privacy Shield before starting a walkthrough." };
+    return session.start({ title: body.title, steps: body.steps });
+  }
+  if (action === "next") return session.next();
+  if (action === "back") return session.back();
+  if (action === "repeat") return session.repeat();
+  if (action === "stop") return session.stop("user");
+  if (action === "notes" || action === "note") {
+    if (manualShieldPaused) return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
+    return drawScreenNotes(body.notes || (body.text ? [{ text: body.text, near: body.near, kind: body.kind }] : []), {
+      keep: Boolean(body.keep),
+      ttlMs: Math.max(3000, Math.min(120000, Number(body.ttlMs || body.ttl_ms) || 20000)),
+    });
+  }
+  if (action === "notes_clear") {
+    for (let i = 0; i < 8; i++) {
+      for (const suffix of ["box", "card", "dot"]) sendOverlay({ kind: "draw", op: "erase", id: `note_${i}_${suffix}` });
+    }
+    return { ok: true, reply: "Cleared the screen notes." };
+  }
+  return { ok: false, error: `Unknown coach action: ${action}` };
+}
+
+// ---------------------------------------------------------------------------
+// Clean Page Reader (0 tokens, no screenshots) + Hidden Webpage Trap Shield
+// ---------------------------------------------------------------------------
+async function readCleanPage(body = {}, tabTarget = {}, extConnected = false, cdpPort = 9222) {
+  const maxChars = Math.max(500, Math.min(40000, Number(body.maxChars) || 12000));
+  if (extConnected) {
+    const res = await extensionBridge.request("dom.read_clean", { maxChars, ...tabTarget });
+    if (res && res.ok) return res;
+    // Older Browser Companion (before 2.3) doesn't know read_clean: fall back to the plain reader.
+    const plain = await extensionBridge.request("dom.read", { maxChars: Math.min(6000, maxChars), ...tabTarget });
+    if (plain && plain.ok) return { ...plain, clean: false, note: "Reload the Skyfall Browser Companion (2.3) for the full clean reader." };
+    return res && res.error !== "extension_error" ? res : plain || res;
+  }
+  const res = await actActiveTab(cdpPort, { action: "read" });
+  return res && res.ok ? { ...res, clean: false } : res;
+}
+
+function formatCleanReadReply(res) {
+  if (!res || !res.ok) return `Couldn't read this page: ${(res && (res.reply || res.error)) || "no browser tab found"}`;
+  const warn = res.trapShield && res.trapShield.flagged ? `${res.trapShield.notice}\n\n` : "";
+  const meta = res.readingMinutes ? ` (${res.words} words · ~${res.readingMinutes} min read)` : "";
+  return `${warn}${res.title || "Page"}${meta}\n${String(res.text || "").slice(0, 1800)}`;
 }
 
 async function handleBridgeNativeHost(body = {}) {
@@ -3580,14 +3901,19 @@ function registerIpc() {
 
   ipcMain.handle("bar:update-settings", async (ev, patch) => {
     if (!fromBarOnly(ev)) throw new Error("unauthorized");
+    const deciderBefore = resolveDecider(store.getAll());
     const updated = store.update(patch);
     activeDisplay = resolveCurrentDisplay();
+    restartBrainIfDeciderChanged(deciderBefore);
     return updated;
   });
 
   ipcMain.handle("bar:set-api-key", (ev, provider, key) => {
     if (!fromBarOnly(ev)) throw new Error("unauthorized");
-    return store.setApiKey(provider, key);
+    const deciderBefore = resolveDecider(store.getAll());
+    const out = store.setApiKey(provider, key);
+    restartBrainIfDeciderChanged(deciderBefore);
+    return out;
   });
 
   ipcMain.handle("bar:detect-subscriptions", async (ev) => {
@@ -4251,7 +4577,7 @@ app.whenReady().then(async () => {
   secretRelay = new SecretRelayEngine({
     clipboard,
     clipboardEngine,
-    requestApproval: (summary, opts) => requestLocalApproval({ summary, ...(opts || {}) }),
+    requestApproval: (summary, opts) => requestLocalApproval({ summary, ...(opts || {}), hardGate: true }),
     selectTab: async (query) => {
       if (extensionBridge && extensionBridge.isConnected()) {
         return extensionBridge.request("tabs.select", { query }, 4000);
@@ -4316,6 +4642,9 @@ app.whenReady().then(async () => {
     onQueue: handleBridgeQueue,
     onHealth: handleBridgeHealth,
     onPreInvoke: handleBridgePreInvoke,
+    onModes: handleBridgeModes,
+    onOrganize: handleBridgeOrganize,
+    onCoach: handleBridgeCoach,
   });
   try {
     await desktopBridge.start();

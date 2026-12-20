@@ -16,6 +16,7 @@ const {
   cleanTargetPhrase,
   classifySearchIntent,
 } = require("./customer-intents");
+const { classifyPowerUpCommand } = require("./power-up-intents");
 
 const RISKY_BUTTON_RX = /\b(send|post|publish|tweet|delete|remove|trash|erase|pay|buy|purchase|checkout|order|confirm|submit|transfer|approve|sign out|log out|uninstall|format|wipe|overwrite)\b/i;
 
@@ -336,6 +337,10 @@ function classifyCommand(rawInput) {
   if (/^(?:run\s+)?(?:skyfall\s+)?demo$/i.test(text)) {
     return { lane: "L0", kind: "showcase_demo" };
   }
+
+  // Power-ups: Turbo Decision, YOLO/Safety Mode, folder cleaner, coach controls, clean reader, phone mirroring
+  const powerUpRoute = classifyPowerUpCommand(text);
+  if (powerUpRoute) return powerUpRoute;
 
   // 8-Step Short-Term Follow-Up Memory ("go back to that", "no, the other one", "is it done?", "repeat that")
   const followUpRoute = classifyFollowUpCommand(text);
