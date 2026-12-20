@@ -424,6 +424,15 @@ function createWin32Driver(koffiModule) {
     VK,
     getCursorPos,
     getForegroundWindow: () => GetForegroundWindow(),
+    getForegroundHwnd: () => {
+      try {
+        const p = GetForegroundWindow();
+        if (!p) return 0;
+        return typeof koffi.address === "function" ? Number(koffi.address(p)) : 0;
+      } catch {
+        return 0;
+      }
+    },
     setForegroundWindow: (hwnd) => SetForegroundWindow(hwnd),
     isTaskbarTransition,
     excludeWindowFromCapture,

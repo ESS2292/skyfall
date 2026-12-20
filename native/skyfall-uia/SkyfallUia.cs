@@ -412,19 +412,45 @@ namespace SkyfallUia
             return Sha256Hex(prefix + ":" + el.GetHashCode()).Substring(0, 24);
         }
 
+        private sealed class ProcInfo
+        {
+            public string Name;
+            public long StartTicks;
+            public long CachedAtMs;
+        }
+
+        private static readonly Dictionary<int, ProcInfo> _procCache = new Dictionary<int, ProcInfo>();
+        private static readonly Stopwatch _procClock = Stopwatch.StartNew();
+        private const long ProcCacheTtlMs = 15000;
+
         private static string ProcessIdentity(int pid, IntPtr hwnd, out string procName)
         {
             procName = "";
             long startTicks = 0;
-            try
+            long nowMs = _procClock.ElapsedMilliseconds;
+            ProcInfo info;
+            if (_procCache.TryGetValue(pid, out info) && nowMs - info.CachedAtMs < ProcCacheTtlMs)
             {
-                using (var p = Process.GetProcessById(pid))
+                procName = info.Name;
+                startTicks = info.StartTicks;
+            }
+            else
+            {
+                try
                 {
-                    procName = p.ProcessName ?? "";
-                    try { startTicks = p.StartTime.Ticks; } catch { startTicks = 0; }
+                    using (var p = Process.GetProcessById(pid))
+                    {
+                        procName = p.ProcessName ?? "";
+                        try { startTicks = p.StartTime.Ticks; } catch { startTicks = 0; }
+                    }
+                }
+                catch { }
+                if (!string.IsNullOrEmpty(procName))
+                {
+                    if (_procCache.Count > 512) _procCache.Clear();
+                    _procCache[pid] = new ProcInfo { Name = procName, StartTicks = startTicks, CachedAtMs = nowMs };
                 }
             }
-            catch { }
             return Sha256Hex(pid + ":" + startTicks + ":" + hwnd.ToInt64()).Substring(0, 32);
         }
 
@@ -693,15 +719,9 @@ namespace SkyfallUia
         {
             string name;
             if (cache.TryGetValue(pid, out name)) return name;
-            name = "";
-            try
-            {
-                using (var p = Process.GetProcessById(pid))
-                {
-                    name = (p.ProcessName ?? "").ToLowerInvariant();
-                }
-            }
-            catch { }
+            string procName;
+            ProcessIdentity(pid, IntPtr.Zero, out procName);
+            name = (procName ?? "").ToLowerInvariant();
             cache[pid] = name;
             return name;
         }

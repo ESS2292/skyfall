@@ -53,6 +53,7 @@ const { runParallelBatch, splitCompoundCommand } = require("./parallel-runner");
 const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = require("./phase7-guard");
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
+const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
 const { classifyCommand, isRiskyControlName } = require("./router");
 const {
   ensureAntigravityPluginInstalled,
@@ -121,6 +122,8 @@ const crashShield = new CrashShield({
 crashShield.install(process);
 const brainReconnectBackoff = new ReconnectBackoff({ baseMs: 1500, maxMs: 20000, maxAttempts: 6 });
 let isQuitting = false;
+let snapshotCache = null;
+let fgWatchTimer = null;
 let followUpMemory = new FollowUpMemory({ maxEntries: 8 });
 let appTaskQueue = new AppTaskQueue({
   taskTimeoutMs: 45000,
@@ -642,6 +645,22 @@ function startGlobalKeyMonitor() {
 
 async function refreshUiaSnapshot() {
   if (!uia) return null;
+  if (!snapshotCache) return refreshUiaSnapshotRaw();
+  return snapshotCache.refresh();
+}
+
+/**
+ * Return a provably-valid warm snapshot instantly (same foreground window, younger than maxAgeMs,
+ * taken after the last Skyfall action), otherwise perform exactly one coalesced native walk.
+ */
+async function getUiaSnapshotFast(maxAgeMs = 250) {
+  if (!uia) return { snapshot: null, cached: false };
+  if (!snapshotCache) return { snapshot: await refreshUiaSnapshotRaw(), cached: false };
+  return snapshotCache.get({ maxAgeMs });
+}
+
+async function refreshUiaSnapshotRaw() {
+  if (!uia) return null;
   try {
     const cfg = store.getAll();
     const targetPid = cfg.captureMode === "app" && cfg.targetApp && cfg.targetApp.pid ? Number(cfg.targetApp.pid) : 0;
@@ -743,7 +762,26 @@ async function runShowcaseDemo() {
  * Master 5-Lane Dispatch Pipeline:
  * Workflows -> L0 Instant -> L1 Fuzzy UIA -> L2 Live Browser CDP -> L3 Confirmed Shell -> L4 Vision Brain
  */
-async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild = false } = {}) {
+/**
+ * Speed-locked dispatch wrapper: marks UI-changing commands so the warm snapshot cache is
+ * invalidated, then pre-binds the next window's controls in the background.
+ */
+async function dispatchUserCommand(rawText, opts = {}) {
+  let readOnly = false;
+  try {
+    readOnly = isReadOnlyRoute(classifyCommand(String(rawText || "").trim()));
+  } catch {}
+  try {
+    return await dispatchUserCommandCore(rawText, opts);
+  } finally {
+    if (!readOnly && snapshotCache) {
+      snapshotCache.noteMutation();
+      snapshotCache.schedulePrewarm(() => !isQuitting && !manualShieldPaused);
+    }
+  }
+}
+
+async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false } = {}) {
   const clean = String(rawText || "").trim();
   if (!clean) return { ok: false };
   const t0 = Date.now();
@@ -1342,10 +1380,17 @@ async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild
     }
 
     if (route.kind === "uia_point" || route.kind === "uia_click_named") {
-      await refreshUiaSnapshot();
-      const preStateId = computeStateId(lastUiaSnapshot);
-      const found = await uia.find({ query: route.query });
+      // Pre-bound fast path: reuse the warm snapshot when provably valid; retry with a fresh walk on any miss.
+      const warm = await getUiaSnapshotFast(1500);
+      let preStateId = computeStateId(lastUiaSnapshot);
+      let found = await uia.find({ query: route.query });
       let top = found && found.ok && found.matches && found.matches[0];
+      if ((!top || top.score < 70) && warm.cached) {
+        await refreshUiaSnapshot();
+        preStateId = computeStateId(lastUiaSnapshot);
+        found = await uia.find({ query: route.query });
+        top = found && found.ok && found.matches && found.matches[0];
+      }
       if (top && top.score >= 70) {
         if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
           sendOverlay({ kind: "cursor", state: "working", x: top.cx, y: top.cy, ripple: true, label: `Here: "${top.title}"` });
@@ -1377,7 +1422,17 @@ async function dispatchUserCommand(rawText, { fromWorkflow = false, isBatchChild
             top = retop;
           }
         }
-        const res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+        let res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+        if (!res.ok && warm.cached && /stale/i.test(String(res.error || ""))) {
+          await refreshUiaSnapshot();
+          const refound = await uia.find({ query: route.query });
+          const retop = refound && refound.ok && refound.matches && refound.matches[0];
+          if (retop && retop.score >= 70) {
+            top = retop;
+            found = refound;
+            res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+          }
+        }
         sendBar({ type: "say", text: res.ok ? `Clicked "${top.title}" instantly (${Date.now() - t0} ms)` : `Couldn't click "${top.title}": ${res.error}` });
         recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: top.title });
         if (res.ok && atlasMemory && lastUiaSnapshot) {
@@ -2064,7 +2119,9 @@ async function handleBridgeDo({ command, mode }) {
 
 async function handleBridgeWindows() {
   const [snap, wins, nativeTabs, cdp] = await Promise.all([
-    refreshUiaSnapshot().catch(() => lastUiaSnapshot),
+    getUiaSnapshotFast(400)
+      .then((r) => (r && r.snapshot) || lastUiaSnapshot)
+      .catch(() => lastUiaSnapshot),
     uia ? uia.windows({ selfPid: process.pid }).catch(() => ({ ok: false, windows: [] })) : { ok: false, windows: [] },
     uia ? uia.browserTabs({ selfPid: process.pid }).catch(() => ({ ok: false, tabs: [] })) : { ok: false, tabs: [] },
     discoverTabs(store.getAll().cdpPort || 9222).catch(() => ({ ok: false, tabs: [] })),
@@ -2376,6 +2433,7 @@ async function handleBridgeHealth() {
     brainConnected: Boolean(brain && brain.verified),
     extensionConnected: Boolean(extensionBridge && extensionBridge.isConnected()),
     queue: { activeCount: q.activeCount, queuedCount: q.queuedCount, timeoutCount: q.timeoutCount || 0 },
+    snapshotCache: snapshotCache ? snapshotCache.getStats() : null,
     resilience: shieldStats,
   };
 }
@@ -2838,7 +2896,8 @@ function handleBridgeSetShield({ paused } = {}) {
 }
 
 async function handleBridgeScreenshot() {
-  const snap = (await refreshUiaSnapshot().catch(() => null)) || lastUiaSnapshot;
+  const warmSnap = await getUiaSnapshotFast(250).catch(() => null);
+  const snap = (warmSnap && warmSnap.snapshot) || lastUiaSnapshot;
   const shield = getEffectiveShieldState();
   const capturedAt = new Date().toISOString();
   const activeApp = (snap && snap.appName) || "";
@@ -3613,6 +3672,11 @@ app.whenReady().then(async () => {
   uia.onRestart = (info) => {
     crashShield.noteRecovery("uiaRestarts", `Native UIA helper auto-restarted (${info.reason})`);
   };
+  snapshotCache = new SnapshotCache({
+    fetchSnapshot: () => refreshUiaSnapshotRaw(),
+    getForegroundHwnd: () => (win32 && typeof win32.getForegroundHwnd === "function" ? win32.getForegroundHwnd() : 0),
+    prewarmDelayMs: 120,
+  });
 
   // Auto-recover if a Chromium renderer or GPU child ever crashes without killing Skyfall Desktop.
   app.on("render-process-gone", (_evt, webContents, details) => {
@@ -3731,6 +3795,20 @@ app.whenReady().then(async () => {
       refreshUiaSnapshot().catch(() => {});
     }
   }, 4000);
+
+  // Pre-bind controls the moment you switch windows (~1 µs foreground check every 250 ms; one debounced walk per switch).
+  let lastFgHwnd = 0;
+  fgWatchTimer = setInterval(() => {
+    if (!win32 || !snapshotCache || isQuitting || manualShieldPaused) return;
+    const fg = typeof win32.getForegroundHwnd === "function" ? win32.getForegroundHwnd() : 0;
+    if (fg && fg !== lastFgHwnd) {
+      lastFgHwnd = fg;
+      snapshotCache.schedulePrewarm(
+        () => !isQuitting && !manualShieldPaused && win32.getForegroundHwnd() === fg
+      );
+    }
+  }, 250);
+  if (fgWatchTimer && typeof fgWatchTimer.unref === "function") fgWatchTimer.unref();
 
   if (SMOKE_MODE) {
     await runSmokeCheck();
@@ -3899,6 +3977,8 @@ app.on("will-quit", async () => {
   globalShortcut.unregisterAll();
   if (keyPollTimer) clearInterval(keyPollTimer);
   if (uiaPollTimer) clearInterval(uiaPollTimer);
+  if (fgWatchTimer) clearInterval(fgWatchTimer);
+  if (snapshotCache) snapshotCache.cancel();
   if (clipboardEngine) clipboardEngine.stopPolling();
   if (routineScheduler) routineScheduler.stop();
   if (screenWatcher) screenWatcher.stopAll();
