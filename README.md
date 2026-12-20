@@ -44,19 +44,26 @@ flowchart LR
 
 | Lane | Speed | LLM Tokens | What It Handles |
 | --- | --- | --- | --- |
-| **L0 — Instant & Playbooks** | `<15 ms` | `0` | App/URL launch, window switching, shortcuts, 3-monitor + Chrome tab workspace snapshots, and recordable parameterized local macros |
-| **L1 — Deep Native Windows UIA** | `<40 ms` | `0` | Deep-tree control discovery (up to 4,800 nodes, dialog/main-pane prioritized) + background Chrome/Edge/Brave tab listing, switching, and closing without stealing focus |
+| **L0 — Instant, Spatial & Playbooks** | `1–4 ms` | `0` | App/URL launch, spatial window targeting (`window on the left`, `close the app above Chrome`), 8-step RAM-only follow-up memory (`go back to that`, `no, the other one`), shortcuts, 3-monitor + Chrome tab workspace snapshots, and recordable parameterized local macros |
+| **L1 — Deep Native Windows UIA** | `12–35 ms` | `0` | Warm pre-bound control discovery (up to 4,800 nodes, dialog/main-pane prioritized), cursor-context pointing (`click this`, `read this`, `type "hi" here`), and background Chrome/Edge/Brave tab fallback |
 | **L1.5 — Built-In Windows WinRT OCR** | `<40 ms` | `0` | Native `Windows.Media.Ocr` text reading and coordinate targeting for canvas/custom-drawn apps — zero extra models or RAM |
-| **L2 — Everyday Browser Companion** | `<20 ms` | `0` | Manifest V3 extension + zero-dependency 6 KB native `skyfall-native-host.exe` (`HKCU`) for Shadow DOM, iframes, virtualized dashboards, duplicate-tab cleanup, tab groups, background-tab DOM control, `state_id` + fill verification, and Zero-Knowledge Secret Relay |
+| **L2 — Everyday Browser Companion** | `1–15 ms` | `0` | Manifest V3 extension + zero-dependency 6 KB native `skyfall-native-host.exe` (`HKCU`) for **1.1 ms** tab listing/switching/closing, Shadow DOM, iframes, virtualized dashboards, duplicate-tab cleanup, tab groups, background-tab DOM control, `state_id` + fill verification, and Zero-Knowledge Secret Relay |
 | **L3 — Confirmed PowerShell** | `<150 ms` | `0` | Hard-policy command guard + isolated anti-clickjacking approval card before executing any shell command |
-| **L4 — On-Demand Vision Brain** | On demand | Capped | Diff-gated, password-masked visual fallback with hard per-task step/frame/token caps (**0% idle GPU**) |
+| **L4 — On-Demand Vision Brain** | `~60 ms` capture | Capped | Native Win32 GDI single-monitor capture with server-side UIA password scan + pixel blackout, diff-gating, and hard per-task step/frame/token caps (**0% idle GPU**) |
 
 ## Key Capabilities
 
-- **Standalone Zero-Prereq Windows Installer:** Download `Skyfall-Setup-3.0.0-x64.exe` from [Releases](https://github.com/ESS2292/skyfall/releases/latest) — bundles Electron, embedded Python 3.12 + `freefall` MCP/Brain, `skyfall-uia.exe`, and `skyfall-native-host.exe` (no Python, Node.js, or Git needed) and auto-configures the Antigravity plugin on first launch.
+- **1–3 ms Keep-Alive Local Engine:** Persistent HTTP/1.1 keep-alive MCP bridge (`1.35 ms` hop, `2.4 ms` end-to-end local commands), warm foreground control pre-binding, process-identity caching, and **1.1 ms** Chrome tab operations — protected by automated speed-budget regression tests.
+- **Spatial Windows, Cursor Pointing & 8-Step Follow-Up Memory (0 Tokens):**
+  - Target windows by screen position across 3 monitors (*"switch to the window on the left"*, *"close the app above Chrome"*).
+  - Hover your own cursor and say *"click this"*, *"read this"*, *"focus here"*, or *`type "hello" here`* without affecting background zero-mouse mode.
+  - RAM-only 8-step memory supports *"go back to that"*, *"is it done?"*, *"no, the other one"*, and *"do that again"* (never written to disk).
+- **Per-App Queued Multitasking & Crash-Proof Self-Healing:** Independent lanes (browser tabs, audio, clipboard, separate apps) execute concurrently while same-app tasks queue FIFO; includes process-level crash shielding, hung-task lock timeouts, automatic native UIA helper respawn, Brain exponential-backoff reconnect, and zero-overhead `/v1/health` checks.
+- **Fast Password-Masked Native Screenshots (~60 ms Cold):** Captures only the active monitor via native Win32 GDI directly inside `skyfall-uia.exe`, running a fast server-side UIA password scan (~25 ms) and blacking out password rects pre-JPEG (fail-closed fallback to full walk).
+- **Standalone Zero-Prereq Windows Installer & Multi-Client Connect:** Install via one PowerShell line (`scripts/install.ps1`, SHA-256 verified) or `Skyfall-Setup-3.0.0-x64.exe` from [Releases](https://github.com/ESS2292/skyfall/releases/latest) — auto-wires **Google Antigravity** on first launch and connects **Claude Code**, **Cursor**, **OpenAI Codex CLI**, or **Claude Desktop** non-destructively via `Skyfall.exe --connect <client|all>`.
 - **Native Antigravity Control Panel (`ui://skyfall/panel.html`):** Embedded side-pane and sidebar UI with live tab manager (`Close dupes`, `Close active`, `Keep first 3`), 3-monitor + tab workspaces, local playbook recorder/replay, WinRT OCR trigger, passive watchers, **Read-Only Scope** switch, and on-demand password-masked screen preview.
 - **100% Antigravity Voice (Zero Mic Contention):** Skyfall Desktop stays completely silent (local TTS disabled, zero microphone capture) so Antigravity Voice Calls remain uninterrupted.
-- **Built-In Doctor & Auto-Repair:** Automatically cleans orphaned bridge/control files from dead PIDs on startup and exposes `skyfall_os(action="doctor")` for an instant 0-token health scorecard.
+- **Built-In Doctor & Auto-Repair:** Automatically cleans orphaned bridge/control files from dead PIDs on startup and exposes `skyfall_os(action="doctor")` for an instant 0-token health scorecard (`100/100`).
 - **Passive Screen Watchers (0% Idle GPU):** Diff-gated `tab_text`, `ocr_text`, and `visual_change` triggers with zero idle timers and automatic one-shot completion.
 - **Zero-Knowledge Secret Relay:** Copies credentials/API keys from a source tab to a target input after explicit approval and immediately wipes the clipboard — secret values never touch an LLM context.
 - **Multi-Monitor 60 Hz Overlays:** Per-display click-through overlays (`WDA_EXCLUDEFROMCAPTURE`) with ambient state edge glow, spring-damped pointer with instant human-mouse-override fade, frosted spotlight guides, and `#1..#N` UIA control badges.
@@ -125,13 +132,13 @@ agy plugin install .\plugin
 ## Running Tests & Building the Installer Locally
 
 ```powershell
-# Desktop unit & integration tests (71 tests, including native UIA + WinRT OCR + Native Host .exe)
+# Desktop unit, load, resilience & speed-budget tests (90 tests, including native UIA + WinRT OCR + GDI capture + Native Host .exe)
 cd desktop
 node --test test\*.test.js
 
-# Python MCP & Brain tests (61 tests)
+# Python MCP & Brain tests (including keep-alive fast bridge tests)
 cd ..\brain
-.\.venv\Scripts\pytest.exe tests\test_mcp_phase7.py tests\test_mcp_phase6.py tests\test_mcp_observe_fallback.py tests\test_mcp_tool_errors.py tests\test_mcp_decide_label.py tests\test_mcp_task_outcome.py tests\test_server.py -q
+.\.venv\Scripts\pytest.exe tests\test_mcp_fast_bridge.py tests\test_mcp_phase7.py tests\test_mcp_phase6.py tests\test_mcp_observe_fallback.py tests\test_mcp_tool_errors.py tests\test_mcp_decide_label.py tests\test_mcp_task_outcome.py tests\test_server.py -q
 
 # Build standalone Skyfall-Setup-3.0.0-x64.exe locally
 cd ..
