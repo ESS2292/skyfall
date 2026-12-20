@@ -59,6 +59,19 @@
       <span id="shield-notice-text">Privacy Shield active</span>
     </div>
 
+    <!-- GitHub Release Update Banner (shown automatically only when a newer release is live) -->
+    <div id="update-banner" class="update-banner hidden" role="status">
+      <div class="update-copy">
+        <span class="update-dot" aria-hidden="true"></span>
+        <span id="update-banner-text" class="update-text">Update available</span>
+      </div>
+      <div class="update-actions">
+        <button id="btn-update-copy" type="button" class="chip-action-btn" title="Copy one-line PowerShell updater">Copy cmd</button>
+        <button id="btn-update-open" type="button" class="chip-action-btn accent">Download</button>
+        <button id="btn-update-dismiss" type="button" class="update-dismiss" aria-label="Dismiss update notice" title="Dismiss">×</button>
+      </div>
+    </div>
+
     <!-- Smart Setup & Health Bar (compact green pill when all ready; expands if a step needs attention) -->
     <section id="setup-card" class="setup-card ready" aria-label="Setup and health status">
       <div class="setup-summary" id="setup-summary" role="button" tabindex="0" aria-expanded="false">
@@ -68,6 +81,7 @@
           <span id="setup-sub" class="setup-sub"></span>
         </div>
         <div class="setup-summary-right">
+          <button id="btn-check-update" type="button" class="chip-action-btn" title="Check GitHub for newer Skyfall releases">Updates</button>
           <button id="btn-doctor" type="button" class="chip-action-btn" title="Run Skyfall health check">Doctor</button>
           <span id="setup-chevron" class="setup-chevron" aria-hidden="true">▾</span>
         </div>

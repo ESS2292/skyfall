@@ -124,6 +124,9 @@ const brainReconnectBackoff = new ReconnectBackoff({ baseMs: 1500, maxMs: 20000,
 let isQuitting = false;
 let snapshotCache = null;
 let fgWatchTimer = null;
+let lastUpdateCheck = null;
+let lastUpdateCheckedAt = 0;
+const UPDATE_CHECK_CACHE_MS = 12 * 60 * 60 * 1000;
 let followUpMemory = new FollowUpMemory({ maxEntries: 8 });
 let appTaskQueue = new AppTaskQueue({
   taskTimeoutMs: 45000,
@@ -2184,6 +2187,7 @@ function handleBridgeStatus() {
     recentMemoryCount: followUpMemory ? followUpMemory.size() : 0,
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
     resilience: crashShield.stats(),
+    update: lastUpdateCheck,
     tokens: metrics
       ? (() => {
           const snap = metrics.snapshot(1);
@@ -2778,8 +2782,16 @@ async function handleBridgeDoctor() {
   });
 }
 
-async function handleBridgeUpdateCheck() {
-  return checkLatestRelease({ currentVersion: app.getVersion ? app.getVersion() : "3.0.0" });
+async function handleBridgeUpdateCheck(body = {}) {
+  const force = Boolean(body && body.force);
+  if (!force && lastUpdateCheck && lastUpdateCheck.ok && Date.now() - lastUpdateCheckedAt < UPDATE_CHECK_CACHE_MS) {
+    return lastUpdateCheck;
+  }
+  const currentVersion = app.getVersion ? app.getVersion() : "3.0.0";
+  const res = await checkLatestRelease({ currentVersion });
+  lastUpdateCheck = res;
+  lastUpdateCheckedAt = Date.now();
+  return res;
 }
 
 /** Use the in-browser companion (~1-3 ms) for tab ops when it can serve the request exactly. */
@@ -4075,6 +4087,12 @@ app.whenReady().then(async () => {
   } catch (err) {
     sendBar({ type: "error", code: "brain_start", message: String(err && err.message ? err.message : err) });
   }
+
+  // Non-blocking startup check for newer GitHub Releases (12h RAM cache, zero startup delay).
+  const updTimer = setTimeout(() => {
+    if (!isQuitting) handleBridgeUpdateCheck().catch(() => {});
+  }, 3500);
+  if (typeof updTimer.unref === "function") updTimer.unref();
 
   if (subs) {
     const updatedCfg = store.getAll();

@@ -30,6 +30,8 @@ let busyActions = 0;
 let activeTab = "tabs";
 let layoutMode = "essentials";
 let setupUserExpanded = null;
+let updateDismissedTag = null;
+const UPDATE_INSTALL_CMD = "irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 | iex";
 
 try {
   const savedLayout = window.localStorage.getItem("skyfall.panel.layout");
@@ -112,6 +114,12 @@ const setupTitle = $("setup-title");
 const setupSub = $("setup-sub");
 const setupSteps = $("setup-steps");
 const btnDoctor = $("btn-doctor");
+const btnCheckUpdate = $("btn-check-update");
+const updateBanner = $("update-banner");
+const updateBannerText = $("update-banner-text");
+const btnUpdateCopy = $("btn-update-copy");
+const btnUpdateOpen = $("btn-update-open");
+const btnUpdateDismiss = $("btn-update-dismiss");
 const stepDesktopDot = $("step-desktop-dot");
 const stepDesktopDesc = $("step-desktop-desc");
 const stepDesktopBtn = $("step-desktop-btn");
@@ -742,8 +750,19 @@ function renderActivity() {
   }
 }
 
+function renderUpdateBanner() {
+  if (!updateBanner) return;
+  const upd = state.status && state.status.update;
+  const show = Boolean(upd && upd.updateAvailable && upd.latestVersion && upd.latestVersion !== updateDismissedTag);
+  updateBanner.classList.toggle("hidden", !show);
+  if (show && updateBannerText) {
+    updateBannerText.textContent = `Update available: v${upd.latestVersion} (current v${upd.currentVersion || "3.0.0"})`;
+  }
+}
+
 function renderAll() {
   renderStatus();
+  renderUpdateBanner();
   renderSetupCard();
   renderVisuals();
   renderWorkspaces();
@@ -895,6 +914,52 @@ async function runDoctorCheck() {
 
 if (btnDoctor) btnDoctor.addEventListener("click", runDoctorCheck);
 if (stepHealthBtn) stepHealthBtn.addEventListener("click", runDoctorCheck);
+
+async function runUpdateCheck() {
+  busyActions += 1;
+  try {
+    const res = await app.callServerTool({ name: "skyfall_os", arguments: { action: "update_check" } });
+    const data = parseToolResult(res) || {};
+    state.status = { ...(state.status || {}), update: data };
+    if (data.updateAvailable && data.latestVersion) {
+      updateDismissedTag = null;
+      renderUpdateBanner();
+      showToast(`Update available: v${data.latestVersion}`, { ok: true, meta: "GitHub Releases" });
+    } else if (data.ok === false) {
+      showToast(`Couldn't check GitHub: ${data.error || "offline"}`, { ok: false });
+    } else {
+      showToast(`You're up to date (v${data.currentVersion || "3.0.0"})`, { ok: true });
+    }
+  } catch (err) {
+    showToast(`Update check failed: ${err?.message || err}`, { ok: false });
+  } finally {
+    busyActions = Math.max(0, busyActions - 1);
+  }
+}
+
+if (btnCheckUpdate) btnCheckUpdate.addEventListener("click", runUpdateCheck);
+if (btnUpdateCopy) {
+  btnUpdateCopy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(UPDATE_INSTALL_CMD);
+      showToast("Copied one-line updater command.", { ok: true });
+    } catch {
+      showToast(UPDATE_INSTALL_CMD, { ok: true });
+    }
+  });
+}
+if (btnUpdateOpen) {
+  btnUpdateOpen.addEventListener("click", () => {
+    const url = (state.status && state.status.update && state.status.update.releaseUrl) || "https://github.com/ESS2292/skyfall/releases/latest";
+    runToolAction("skyfall_do", { command: `open ${url}` }, "Opened GitHub Release page.");
+  });
+}
+if (btnUpdateDismiss) {
+  btnUpdateDismiss.addEventListener("click", () => {
+    updateDismissedTag = (state.status && state.status.update && state.status.update.latestVersion) || "dismissed";
+    renderUpdateBanner();
+  });
+}
 if (stepDesktopBtn) stepDesktopBtn.addEventListener("click", () => refreshState({ silent: false }));
 if (stepBrowserBtn) {
   stepBrowserBtn.addEventListener("click", () => {
