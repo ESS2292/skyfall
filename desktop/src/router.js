@@ -11,6 +11,7 @@
 
 const {
   KNOWN_SITES,
+  isLikelyDomainTarget,
   normalizeCustomerSpeech,
   cleanTargetPhrase,
   classifySearchIntent,
@@ -620,7 +621,7 @@ function classifyCommand(rawInput) {
     if (/^(?:localhost|127\.0\.0\.1)(?::\d{2,5})?(?:\/.*)?$/i.test(stripped)) {
       return { lane: "L0", kind: "open", target: `http://${stripped}`, label: stripped, forceWeb: true };
     }
-    if (/^(?:[a-z0-9-]+\.)+[a-z]{2,12}(?::\d{2,5})?(?:\/.*)?$/i.test(stripped) && !/\.(?:exe|lnk|bat|cmd|ps1|msi)$/i.test(stripped)) {
+    if (isLikelyDomainTarget(stripped) || (/^https?:\/\//i.test(stripped) && !/\s/.test(stripped))) {
       const url = /^https?:\/\//i.test(stripped) ? stripped : `https://${stripped}`;
       return { lane: "L0", kind: "open", target: url, label: stripped, forceWeb: true };
     }

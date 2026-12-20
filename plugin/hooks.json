@@ -1,0 +1,11 @@
+{
+  "skyfall-instant-dispatch": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -S ./hooks/fast_dispatch.py",
+        "timeout": 4
+      }
+    ]
+  }
+}

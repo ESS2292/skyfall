@@ -94,7 +94,15 @@ function ensureAntigravityPluginInstalled({
     return { ok: false, skipped: true, reason: "plugin_source_missing" };
   }
 
-  let needsInstall = Boolean(force || !fs.existsSync(mcpPath) || !fs.existsSync(path.join(pluginDst, "plugin.json")));
+  const hooksPath = path.join(pluginDst, "hooks.json");
+  const hookScriptDst = path.join(pluginDst, "hooks", "fast_dispatch.py");
+  let needsInstall = Boolean(
+    force ||
+      !fs.existsSync(mcpPath) ||
+      !fs.existsSync(path.join(pluginDst, "plugin.json")) ||
+      !fs.existsSync(hooksPath) ||
+      !fs.existsSync(hookScriptDst)
+  );
   if (!needsInstall) {
     try {
       const existing = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
@@ -107,11 +115,28 @@ function ensureAntigravityPluginInstalled({
     }
   }
 
+  // Record Skyfall install coordinates in ~/.freefall/skyfall-install.json so the PreInvocation
+  // hook can pre-warm Skyfall Desktop in parallel whenever Skyfall Desktop is closed.
+  try {
+    const freefallDir = path.join(homeDir, ".freefall");
+    fs.mkdirSync(freefallDir, { recursive: true });
+    const desktopDir = path.join(getRepoRoot(), "desktop");
+    const devElectron = path.join(desktopDir, "node_modules", "electron", "dist", "electron.exe");
+    const packagedExe = getResourcesRoot() ? path.join(path.dirname(getResourcesRoot()), "Skyfall.exe") : "";
+    const installMeta = {
+      desktopDir: fs.existsSync(desktopDir) ? desktopDir : "",
+      electronExe: fs.existsSync(devElectron) ? devElectron : "",
+      skyfallExe: packagedExe && fs.existsSync(packagedExe) ? packagedExe : "",
+    };
+    fs.writeFileSync(path.join(freefallDir, "skyfall-install.json"), JSON.stringify(installMeta, null, 2) + "\n", { encoding: "utf8" });
+  } catch {}
+
   if (!needsInstall) {
     return { ok: true, installed: false, alreadyConfigured: true, pluginDir: pluginDst };
   }
 
   fs.mkdirSync(path.join(pluginDst, "assets"), { recursive: true });
+  fs.mkdirSync(path.join(pluginDst, "hooks"), { recursive: true });
   fs.mkdirSync(path.join(pluginDst, "rules"), { recursive: true });
   fs.mkdirSync(path.join(pluginDst, "skills", "skyfall"), { recursive: true });
 
@@ -119,6 +144,7 @@ function ensureAntigravityPluginInstalled({
     ["plugin.json", "plugin.json"],
     ["README.md", "README.md"],
     [path.join("assets", "logo.svg"), path.join("assets", "logo.svg")],
+    [path.join("hooks", "fast_dispatch.py"), path.join("hooks", "fast_dispatch.py")],
     [path.join("rules", "AGENTS.md"), path.join("rules", "AGENTS.md")],
     [path.join("skills", "skyfall", "SKILL.md"), path.join("skills", "skyfall", "SKILL.md")],
   ];
@@ -128,17 +154,32 @@ function ensureAntigravityPluginInstalled({
     if (fs.existsSync(s)) fs.copyFileSync(s, d);
   }
 
+  const resolvedPy = pythonExe && fs.existsSync(pythonExe) ? pythonExe : "python";
   const mcpConfig = {
     mcpServers: {
       "skyfall-desktop": {
-        command: pythonExe && fs.existsSync(pythonExe) ? pythonExe : "python",
+        command: resolvedPy,
         args: ["-m", "freefall", "mcp"],
         env: { PYTHONUNBUFFERED: "1" },
       },
     },
   };
   fs.writeFileSync(mcpPath, JSON.stringify(mcpConfig, null, 2) + "\n", { encoding: "utf8" });
-  return { ok: true, installed: true, pluginDir: pluginDst, pythonExe: mcpConfig.mcpServers["skyfall-desktop"].command };
+
+  const hookCmd = resolvedPy.includes(" ") ? `"${resolvedPy}" -S ./hooks/fast_dispatch.py` : `${resolvedPy} -S ./hooks/fast_dispatch.py`;
+  const hooksConfig = {
+    "skyfall-instant-dispatch": {
+      PreInvocation: [
+        {
+          type: "command",
+          command: hookCmd,
+          timeout: 4,
+        },
+      ],
+    },
+  };
+  fs.writeFileSync(hooksPath, JSON.stringify(hooksConfig, null, 2) + "\n", { encoding: "utf8" });
+  return { ok: true, installed: true, pluginDir: pluginDst, pythonExe: resolvedPy };
 }
 
 module.exports = {

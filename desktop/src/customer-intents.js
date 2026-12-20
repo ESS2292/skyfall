@@ -21,6 +21,17 @@ const LEADING_POLITE_PATTERNS = [
   /^(?:go\s+ahead\s+and|just)\s+/i,
 ];
 
+const NON_DOMAIN_FILE_EXT_RX =
+  /\.(?:exe|lnk|appref-ms|bat|cmd|ps1|msi|js|mjs|cjs|ts|tsx|jsx|py|pyw|rb|rs|go|java|kt|cs|cpp|cc|c|h|hpp|json|jsonl|md|markdown|txt|log|yml|yaml|toml|ini|cfg|conf|env|lock|sql|sh|bash|zsh|vue|svelte|astro|css|scss|less|xml|csv|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|tar|gz|7z|rar|png|jpg|jpeg|gif|webp|svg|ico|mp3|wav|mp4|mov)$/i;
+
+function isLikelyDomainTarget(s) {
+  const clean = String(s || "").trim();
+  if (!clean || /[\\]/.test(clean)) return false;
+  const hostPart = clean.split("/")[0].split(":")[0];
+  if (!hostPart || !/^(?:[a-z0-9-]+\.)+[a-z]{2,12}$/i.test(hostPart)) return false;
+  if (NON_DOMAIN_FILE_EXT_RX.test(hostPart)) return false;
+  return true;
+}
 const TRAILING_POLITE_RX = /\s+(?:please|pls|plz)$/i;
 const TARGET_FILLER_SUFFIX_RX = /\s+(?:for\s+me|right\s+now|right\s+away|immediately|real\s+quick|quickly|please|pls)$/i;
 
@@ -557,8 +568,8 @@ function resolveOpenTarget(rawTarget, { forceWeb = false, shortcutDirs = null } 
     return { kind: "url", url, label: strippedArticle, browser };
   }
 
-  // 3) Explicit domain name (`youtube.com`, `news.ycombinator.com/newest`, `docs.google.com`)
-  if (/^(?:[a-z0-9-]+\.)+[a-z]{2,12}(?::\d{2,5})?(?:\/.*)?$/i.test(strippedArticle) && !/\.(?:exe|lnk|bat|cmd|ps1|msi)$/i.test(strippedArticle)) {
+  // 3) Explicit domain name (`youtube.com`, `news.ycombinator.com/newest`, `docs.google.com`) — excluding code/local filenames
+  if (isLikelyDomainTarget(strippedArticle)) {
     const url = `https://${strippedArticle}`;
     return { kind: "url", url, label: strippedArticle, browser };
   }
@@ -625,6 +636,8 @@ module.exports = {
   BUILTIN_WIN_APPS,
   KNOWN_FOLDERS,
   SEARCH_ENGINES,
+  NON_DOMAIN_FILE_EXT_RX,
+  isLikelyDomainTarget,
   normalizeCustomerSpeech,
   cleanTargetPhrase,
   classifySearchIntent,

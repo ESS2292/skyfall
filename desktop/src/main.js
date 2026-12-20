@@ -3962,6 +3962,11 @@ if (!SMOKE_MODE) {
     app.quit();
   } else {
     app.on("second-instance", () => {
+      if (desktopBridge && desktopBridge.port) {
+        try {
+          desktopBridge._writeEndpointFile();
+        } catch {}
+      }
       if (barWin && !barWin.isDestroyed()) {
         barWin.setSkipTaskbar(false);
         barWin.show();
