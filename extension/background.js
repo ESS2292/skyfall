@@ -311,10 +311,22 @@ async function handleRpc(method, params = {}) {
       target = tabs[params.index - 1] || null;
     } else if (params.query) {
       const q = String(params.query).toLowerCase();
-      target = tabs.find((t) => `${t.title || ""} ${t.url || ""}`.toLowerCase().includes(q)) || null;
+      target =
+        tabs.find((t) => {
+          const title = String(t.title || "").toLowerCase();
+          const url = String(t.url || "").toLowerCase();
+          if (title.includes(q)) return true;
+          if (url && !INTERNAL_URL_RX.test(url) && url.includes(q)) return true;
+          return false;
+        }) || null;
     }
     if (!target) return { ok: false, error: "Matching tab not found." };
     await chrome.tabs.update(target.id, { active: true });
+    if (target.windowId) {
+      try {
+        await chrome.windows.update(target.windowId, { focused: true });
+      } catch {}
+    }
     return { ok: true, tab: mapTab({ ...target, active: true }), elapsedMs: Math.round(performance.now() - t0) };
   }
 

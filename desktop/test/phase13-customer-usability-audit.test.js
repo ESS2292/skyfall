@@ -299,6 +299,96 @@ test("executeVerifiedFocusApp falls back seamlessly to open browser tabs when no
   assert.match(res.reply, /Switched to tab "YouTube Home"/);
 });
 
+test("executeVerifiedOpen never reports false success when Chrome extension is connected only to a hidden/invisible window", async () => {
+  let extCalled = false;
+  let spawnedArgs = null;
+  let visibleWins = [];
+
+  const mockExt = {
+    isConnected: () => true,
+    request: async () => {
+      extCalled = true;
+      return { ok: true, tab: { id: 9, index: 6, title: "YouTube" } };
+    },
+  };
+  const mockUia = {
+    windows: async () => ({ ok: true, windows: visibleWins }),
+    focusApp: async ({ hwnd, query }) => {
+      const hit = visibleWins.find((w) => (hwnd ? w.hwnd === hwnd : w.appName === query));
+      return hit ? { ok: true, appName: hit.appName, title: hit.title, hwnd: hit.hwnd } : { ok: false, error: "window_not_found" };
+    },
+  };
+
+  // Case 1: Hidden Chrome (zero visible windows) -> skips hidden extension tab, spawns chrome --new-window, verifies real visible window
+  const res = await executeVerifiedOpen(
+    { target: "https://www.youtube.com", label: "YouTube", pollTimeoutMs: 120, pollIntervalMs: 15 },
+    {
+      uia: mockUia,
+      extensionBridge: mockExt,
+      spawnFn: (_exe, args) => {
+        spawnedArgs = args;
+        visibleWins = [{ hwnd: 4242, appName: "chrome", title: "YouTube - Google Chrome", minimized: false }];
+        return { unref() {} };
+      },
+      selfPid: 999,
+    }
+  );
+  assert.equal(extCalled, false, "Must not open a ghost tab in an invisible Chrome window");
+  assert.ok(Array.isArray(spawnedArgs) && spawnedArgs.includes("--new-window"), "Must launch chrome with --new-window when no visible Chrome window exists");
+  assert.equal(res.ok, true);
+  assert.equal(res.hwnd, 4242);
+  assert.equal(res.reply, "Opened YouTube");
+
+  // Case 2: If launching still produces no visible window -> honest ok: false
+  visibleWins = [];
+  const failRes = await executeVerifiedOpen(
+    { target: "https://www.youtube.com", label: "YouTube", pollTimeoutMs: 60, pollIntervalMs: 15 },
+    {
+      uia: mockUia,
+      extensionBridge: mockExt,
+      spawnFn: () => ({ unref() {} }),
+      selfPid: 999,
+    }
+  );
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.error, "browser_window_not_verified");
+});
+
+test("executeVerifiedFocusApp never switches to chrome://newtab for 'Chrome' and never claims success when Chrome is invisible", async () => {
+  let tabSelectCalled = false;
+  const hiddenUia = {
+    focusApp: async () => ({ ok: false, error: "window_not_found" }),
+  };
+
+  // 1) "switch to Chrome" with no visible Chrome window must NOT match chrome://newtab via selectTabFn
+  const chromeRes = await executeVerifiedFocusApp(
+    { query: "Chrome" },
+    {
+      uia: hiddenUia,
+      selectTabFn: async () => {
+        tabSelectCalled = true;
+        return { ok: true, tab: { index: 1, title: "New Tab", url: "chrome://newtab/", browser: "chrome" } };
+      },
+      selfPid: 1,
+    }
+  );
+  assert.equal(tabSelectCalled, false, "Browser app queries must never fall back to tab substring matching");
+  assert.equal(chromeRes.ok, false);
+  assert.equal(chromeRes.error, "window_not_found");
+
+  // 2) Tab query ("YouTube") when Chrome has no visible window must NOT claim ok: true with hwnd: 0
+  const ytRes = await executeVerifiedFocusApp(
+    { query: "YouTube" },
+    {
+      uia: hiddenUia,
+      selectTabFn: async () => ({ ok: true, tab: { index: 6, title: "YouTube", browser: "chrome" } }),
+      selfPid: 1,
+    }
+  );
+  assert.equal(ytRes.ok, false);
+  assert.equal(ytRes.error, "browser_window_not_visible");
+});
+
 test("Ghost Windows 11 shell processes (TabTip / Shell Handwriting Canvas / TextInputHost) are excluded from spatial & live UIA windows", async () => {
   const wins = [
     { hwnd: 10, appName: "TabTip", title: "Shell Handwriting Canvas", rect: { x: 0, y: 0, w: 1920, h: 1080 } },

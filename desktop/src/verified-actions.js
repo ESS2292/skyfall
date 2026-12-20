@@ -58,6 +58,13 @@ function cleanEnvForSpawn() {
   return cleanEnv;
 }
 
+function isBrowserQuery(query) {
+  const qRaw = String(query || "").trim().toLowerCase();
+  if (!qRaw) return false;
+  const qAlias = PROCESS_ALIASES[qRaw] || qRaw;
+  return BROWSER_PROCESS_SET.has(qRaw) || BROWSER_PROCESS_SET.has(qAlias);
+}
+
 function findMatchingOpenWindow(windows, { query = "", processHints = [] } = {}) {
   const list = Array.isArray(windows) ? windows : [];
   if (!list.length) return null;
@@ -166,6 +173,7 @@ async function executeVerifiedOpen(
     executor,
     shell,
     selectTabFn = null,
+    spawnFn = spawn,
     selfPid = process.pid,
   } = {}
 ) {
@@ -176,14 +184,36 @@ async function executeVerifiedOpen(
     const displayLabel = label || plan.label || plan.url;
     const isHttp = /^https?:\/\//i.test(plan.url);
     const preferredBrowser = plan.browser || "";
-
-    // Fast Path 1: Connected Browser Companion Extension (<15 ms, 0 tokens)
-    if (
-      isHttp &&
-      (!preferredBrowser || preferredBrowser === "chrome") &&
+    const extensionConnected = Boolean(
       extensionBridge &&
       typeof extensionBridge.isConnected === "function" &&
       extensionBridge.isConnected()
+    );
+
+    const beforeWinsRes = uia && typeof uia.windows === "function"
+      ? await uia.windows({ selfPid, includeMinimized: true }).catch(() => null)
+      : null;
+    const beforeWins = (beforeWinsRes && Array.isArray(beforeWinsRes.windows)) ? beforeWinsRes.windows : [];
+    const beforeBrowserHwnds = new Set(
+      beforeWins
+        .filter((w) => BROWSER_PROCESS_SET.has(String(w.appName || "").toLowerCase()))
+        .map((w) => Number(w.hwnd))
+    );
+    const hasVisiblePreferredBrowser = beforeWinsRes === null
+      ? true
+      : beforeWins.some((w) => {
+          const p = String(w.appName || "").toLowerCase();
+          return preferredBrowser ? p === preferredBrowser : p === "chrome";
+        });
+
+    // Fast Path 1: Connected Browser Companion Extension (<15 ms, 0 tokens)
+    // Only use this fast path when a visible/minimized Chrome window actually exists on the current screen,
+    // and verify that focusing the browser window succeeded (never claim "Opened" for a hidden background tab).
+    if (
+      isHttp &&
+      (!preferredBrowser || preferredBrowser === "chrome") &&
+      extensionConnected &&
+      hasVisiblePreferredBrowser
     ) {
       let extRes = null;
       try {
@@ -197,37 +227,50 @@ async function executeVerifiedOpen(
       }
       if (extRes && extRes.ok) {
         const fg = await focusBrowserOnScreen(uia, preferredBrowser || "chrome", selfPid);
-        return {
-          ok: true,
-          lane: "L2",
-          verified: true,
-          url: plan.url,
-          label: displayLabel,
-          appName: (fg && fg.appName) || "chrome",
-          windowTitle: (extRes.tab && extRes.tab.title) || (fg && fg.title) || displayLabel,
-          hwnd: (fg && fg.hwnd) || 0,
-          reply: `Opened ${displayLabel}`,
-        };
+        const fgConfirmed = !uia || Boolean(fg && fg.ok && Number(fg.hwnd || 0) > 0);
+        if (fgConfirmed) {
+          return {
+            ok: true,
+            lane: "L2",
+            verified: true,
+            url: plan.url,
+            label: displayLabel,
+            appName: (fg && fg.appName) || "chrome",
+            windowTitle: (extRes.tab && extRes.tab.title) || (fg && fg.title) || displayLabel,
+            hwnd: (fg && fg.hwnd) || 0,
+            reply: `Opened ${displayLabel}`,
+          };
+        }
       }
     }
 
     // Fast Path 2: Explicit browser or OS default URL handler + real browser window verification
-    const beforeWinsRes = uia ? await uia.windows({ selfPid, includeMinimized: true }).catch(() => null) : null;
-    const beforeBrowserHwnds = new Set(
-      ((beforeWinsRes && beforeWinsRes.windows) || [])
-        .filter((w) => BROWSER_PROCESS_SET.has(String(w.appName || "").toLowerCase()))
-        .map((w) => Number(w.hwnd))
-    );
+    // If Chrome's extension is connected in the background (e.g. hidden or on another virtual desktop)
+    // with zero visible browser windows on the current screen, launch with `--new-window` so Windows
+    // surfaces a real visible window right on this screen instead of adding another invisible tab.
+    const needsNewWindowOnHiddenBrowser =
+      isHttp &&
+      !preferredBrowser &&
+      extensionConnected &&
+      beforeWinsRes !== null &&
+      beforeBrowserHwnds.size === 0;
 
     try {
-      if (preferredBrowser && isHttp) {
-        const child = spawn("cmd.exe", ["/c", "start", "", preferredBrowser, plan.url], {
+      if ((preferredBrowser || needsNewWindowOnHiddenBrowser) && isHttp) {
+        const targetBrowser = preferredBrowser || "chrome";
+        const useNewWindowFlag =
+          beforeBrowserHwnds.size === 0 &&
+          (targetBrowser === "chrome" || targetBrowser === "msedge" || targetBrowser === "brave");
+        const startArgs = useNewWindowFlag
+          ? ["/c", "start", "", targetBrowser, "--new-window", plan.url]
+          : ["/c", "start", "", targetBrowser, plan.url];
+        const child = spawnFn("cmd.exe", startArgs, {
           detached: true,
           stdio: "ignore",
           windowsHide: true,
           env: cleanEnvForSpawn(),
         });
-        child.unref();
+        if (child && typeof child.unref === "function") child.unref();
       } else if (shell && typeof shell.openExternal === "function") {
         await shell.openExternal(plan.url);
       } else if (executor) {
@@ -476,21 +519,24 @@ async function executeVerifiedOpen(
     }
   }
 
-  if (typeof selectTabFn === "function" && cleanName) {
+  if (!isBrowserQuery(cleanName) && typeof selectTabFn === "function" && cleanName) {
     try {
       const tabRes = await selectTabFn({ query: cleanName });
       if (tabRes && tabRes.ok && tabRes.tab) {
         const fg = await focusBrowserOnScreen(uia, tabRes.tab.browser || "chrome", selfPid);
-        return {
-          ok: true,
-          lane: "L0",
-          verified: true,
-          viaTab: true,
-          appName: (fg && fg.appName) || "chrome",
-          windowTitle: tabRes.tab.title,
-          hwnd: (fg && fg.hwnd) || 0,
-          reply: `Switched to open tab "${tabRes.tab.title}"`,
-        };
+        const fgConfirmed = !uia || Boolean(fg && fg.ok && Number(fg.hwnd || 0) > 0);
+        if (fgConfirmed) {
+          return {
+            ok: true,
+            lane: "L0",
+            verified: true,
+            viaTab: true,
+            appName: (fg && fg.appName) || "chrome",
+            windowTitle: tabRes.tab.title,
+            hwnd: (fg && fg.hwnd) || 0,
+            reply: `Switched to open tab "${tabRes.tab.title}"`,
+          };
+        }
       }
     } catch {}
   }
@@ -637,19 +683,27 @@ async function executeVerifiedFocusApp(
     };
   }
 
-  if (typeof selectTabFn === "function" && query) {
+  if (!isBrowserQuery(query) && typeof selectTabFn === "function" && query) {
     try {
       const tabRes = await selectTabFn({ query });
       if (tabRes && tabRes.ok && tabRes.tab) {
         const fg = await focusBrowserOnScreen(uia, tabRes.tab.browser || "chrome", selfPid);
+        if (fg && fg.ok && Number(fg.hwnd || 0) > 0) {
+          return {
+            ok: true,
+            lane: "L0",
+            viaTab: true,
+            appName: fg.appName || "chrome",
+            windowTitle: tabRes.tab.title,
+            hwnd: fg.hwnd,
+            reply: `Switched to tab "${tabRes.tab.title}"`,
+          };
+        }
         return {
-          ok: true,
+          ok: false,
           lane: "L0",
-          viaTab: true,
-          appName: (fg && fg.appName) || "chrome",
-          windowTitle: tabRes.tab.title,
-          hwnd: (fg && fg.hwnd) || 0,
-          reply: `Switched to tab "${tabRes.tab.title}"`,
+          error: "browser_window_not_visible",
+          reply: `Selected the "${tabRes.tab.title}" tab in Chrome, but no visible Chrome window is on screen.`,
         };
       }
     } catch {}
@@ -659,7 +713,9 @@ async function executeVerifiedFocusApp(
     ok: false,
     lane: "L0",
     error: "window_not_found",
-    reply: `Couldn't find an open window or browser tab matching "${query}".`,
+    reply: isBrowserQuery(query)
+      ? `No visible ${query} window is open on this screen right now.`
+      : `Couldn't find an open window or browser tab matching "${query}".`,
   };
 }
 
