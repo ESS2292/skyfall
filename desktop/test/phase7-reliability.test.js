@@ -95,7 +95,7 @@ test("Phase 7 #2: verifyActionOutcome verifies window switches, tab selection, a
   assert.equal(fillMiss.verified, false);
 });
 
-test("Phase 7 #1 & #2: extension/content.js v2.2.0 enforces expectedStateId and retries dropped fills once", () => {
+test("Phase 7 #1 & #2: extension/content.js enforces expectedStateId and retries dropped fills once", () => {
   const contentSrc = fs.readFileSync(path.resolve(__dirname, "..", "..", "extension", "content.js"), "utf8");
   let writeAttempts = 0;
   let storedValue = "";
@@ -175,7 +175,8 @@ test("Phase 7 #1 & #2: extension/content.js v2.2.0 enforces expectedStateId and 
   vm.runInNewContext(contentSrc, sandbox);
 
   const helper = sandbox.__SKYFALL_DOM_HELPER__;
-  assert.equal(helper.version, "2.3.0");
+  assert.equal(helper.version, "2.4.0");
+  assert.equal(helper.version, require("../../extension/manifest.json").version);
 
   const snap = helper.inspect(20);
   assert.equal(snap.ok, true);

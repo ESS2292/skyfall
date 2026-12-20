@@ -34,11 +34,16 @@ const SENSITIVE_TITLE_PATTERNS = [
   /\brecovery (?:phrase|key|codes)\b/i,
 ];
 
-function evaluatePrivacyShield({ appName = "", windowTitle = "", shieldEnabled = true, customBlockedApps = [] } = {}) {
-  if (!shieldEnabled) return { shielded: false, reason: null };
-  const proc = String(appName || "").trim().toLowerCase().replace(/\.exe$/i, "");
-  const title = String(windowTitle || "").trim();
+const PRIVATE_BROWSER_RX = /\b(?:incognito|inprivate|private\s+(?:browsing|window|session)|tor\s+browser)\b/i;
 
+function evaluatePrivacyShield({ appName = "", windowTitle = "", shieldEnabled = true, incognitoShield = true, customBlockedApps = [] } = {}) {
+  const proc = String(appName || "").trim().toLowerCase().replace(/\.exe$/i, "");
+  const title = String(windowTitle || "").normalize("NFKC").trim();
+
+  if (incognitoShield && PRIVATE_BROWSER_RX.test(title)) {
+    return { shielded: true, reason: "Private browser window (Incognito Shield)" };
+  }
+  if (!shieldEnabled) return { shielded: false, reason: null };
   if (proc && SENSITIVE_PROCESSES.has(proc)) {
     return { shielded: true, reason: `Sensitive app active (${appName}) — screen sharing paused` };
   }
@@ -114,6 +119,7 @@ function maskBgraPasswordRects(bgraBuf, width, height, { passwordRects = [], dis
 }
 
 module.exports = {
+  PRIVATE_BROWSER_RX,
   SENSITIVE_PROCESSES,
   SENSITIVE_TITLE_PATTERNS,
   evaluatePrivacyShield,

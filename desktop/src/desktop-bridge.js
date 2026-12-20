@@ -25,6 +25,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { redactErrorText } = require("./resilience");
+const { formatReceipt } = require("./metrics");
 
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_BRIDGE_FILE = path.join(os.homedir(), ".freefall", "skyfall-desktop-bridge.json");
@@ -185,8 +186,12 @@ class DesktopBridge {
   async start() {
     if (this.server) return { port: this.port, bridgeFile: this.bridgeFile };
     this.server = http.createServer(async (req, res) => {
+      const startedAt = Date.now();
       const send = (status, obj) => {
         if (res.writableEnded) return;
+        if (status === 200 && req.method === "POST" && obj && typeof obj.ok === "boolean" && !obj.receipt) {
+          obj = { ...obj, receipt: formatReceipt({ lane: obj.lane, elapsedMs: obj.elapsedMs ?? Date.now() - startedAt }) };
+        }
         const body = JSON.stringify(obj);
         res.writeHead(status, {
           "Content-Type": "application/json; charset=utf-8",
@@ -521,6 +526,9 @@ class DesktopBridge {
           return send(200, out && typeof out === "object" ? out : {});
         }
         if (pathname === "/v1/modes") {
+          if (method === "GET" && body.action && body.action !== "status") {
+            return send(405, { ok: false, error: "Use POST to change a setting." });
+          }
           const out = this.handlers.onModes ? await this.handlers.onModes({ method, ...body }) : { ok: false, error: "unhandled" };
           return send(200, out);
         }

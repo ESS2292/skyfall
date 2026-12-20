@@ -46,7 +46,7 @@ const { CommandExecutor, mapFrameToScreen } = require("./executor");
 const { ExtensionBridge } = require("./extension-bridge");
 const { FollowUpMemory } = require("./followup-memory");
 const { revealHiddenChars } = require("./guard");
-const { MetricsTracker } = require("./metrics");
+const { MetricsTracker, formatReceipt } = require("./metrics");
 const { NativeMessagingInstaller } = require("./native-messaging");
 const { AudioController, ClipboardEngine, FrameDiffGate, OnDemandCapturePump, RoutineScheduler, WorkspaceManager } = require("./os-power");
 const { runParallelBatch, splitCompoundCommand } = require("./parallel-runner");
@@ -91,6 +91,7 @@ const { UiaClient } = require("./uia-client");
 const { ScreenWatcher } = require("./watcher");
 const { createWin32Driver } = require("./win32");
 const { WorkflowStore } = require("./workflows");
+const { resolveYouTubeVideo } = require("./youtube-resolver");
 
 const SMOKE_MODE = process.argv.includes("--smoke");
 
@@ -172,6 +173,7 @@ let lastEscDown = false;
 let lastEscTapAt = 0;
 let isBusy = false;
 let brainTaskActive = false;
+let stopGeneration = 0;
 let pendingL4Metric = null;
 const preInvokeCoordinator = new PreInvokeCoordinator();
 // YOLO lives in memory only: every Skyfall launch starts back in Safety Mode.
@@ -184,6 +186,7 @@ function finalizePendingL4Metric(ok, detailOverride = "") {
   recordAndPushMetric({
     lane: "L4",
     action: pendingL4Metric.action,
+    turboIntent: pendingL4Metric.turboIntent === true,
     ok: Boolean(ok),
     elapsedMs: Math.max(1, Date.now() - pendingL4Metric.startedAt),
     detail: detailOverride || pendingL4Metric.provider || "vision",
@@ -220,6 +223,30 @@ function hardenWindow(win) {
       win32.excludeWindowFromCapture(win.getNativeWindowHandle());
     } catch {}
   }
+}
+
+function windowPrivacy(snap, cfg = store.getAll()) {
+  return evaluatePrivacyShield({
+    appName: snap?.appName,
+    windowTitle: snap?.windowTitle,
+    shieldEnabled: cfg.privacyShield !== false,
+    incognitoShield: cfg.incognitoShield !== false,
+    customBlockedApps: cfg.customBlockedApps || [],
+  });
+}
+
+// A tab can change its title without changing the window handle or invalidating the cache.
+function foregroundPrivacy(cfg = store.getAll()) {
+  const windowTitle = win32?.getForegroundTitle() || "";
+  return windowPrivacy({ windowTitle }, cfg);
+}
+
+function readBlock() {
+  const live = foregroundPrivacy();
+  const shield = live.shielded ? live : getEffectiveShieldState();
+  return shield.shielded
+    ? { ok: false, shielded: true, error: "privacy_shielded", reason: shield.reason, reply: `Reading paused. ${shield.reason}.` }
+    : null;
 }
 
 function getEffectiveShieldState() {
@@ -628,6 +655,7 @@ function requestLocalApproval({ summary, appLabel = "Skyfall Local Guard", count
 }
 
 function triggerHardStop(source = "escape") {
+  stopGeneration++;
   const released = executor ? executor.abort() : [];
   const cancelledQueued = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
   isBusy = false;
@@ -709,17 +737,19 @@ async function refreshUiaSnapshotRaw() {
   try {
     const cfg = store.getAll();
     const targetPid = cfg.captureMode === "app" && cfg.targetApp && cfg.targetApp.pid ? Number(cfg.targetApp.pid) : 0;
-    const snap = await uia.snapshot({ selfPid: process.pid, targetPid, maxElements: 96 });
+    const foreground = foregroundPrivacy(cfg);
+    const snap = foreground.shielded
+      ? { ok: true, elements: [], passwordRects: [], hwnd: 0 }
+      : await uia.snapshot({ selfPid: process.pid, targetPid, maxElements: 96 });
     if (snap && snap.ok) {
+      autoPrivacyShieldState = foreground.shielded ? foreground : windowPrivacy(snap);
+      privacyShieldState = getEffectiveShieldState();
+      if (privacyShieldState.shielded) {
+        snap.elements = [];
+        snap.windowTitle = "";
+      }
       lastUiaSnapshot = snap;
       activeDisplay = resolveCurrentDisplay();
-      autoPrivacyShieldState = evaluatePrivacyShield({
-        appName: snap.appName,
-        windowTitle: snap.windowTitle,
-        shieldEnabled: cfg.privacyShield !== false,
-        customBlockedApps: cfg.customBlockedApps || [],
-      });
-      privacyShieldState = getEffectiveShieldState();
 
       if (executor) {
         executor.setContext({
@@ -807,26 +837,45 @@ async function runShowcaseDemo() {
  * Master 5-Lane Dispatch Pipeline:
  * Workflows -> L0 Instant -> L1 Fuzzy UIA -> L2 Live Browser CDP -> L3 Confirmed Shell -> L4 Vision Brain
  */
-/**
- * Speed-locked dispatch wrapper: marks UI-changing commands so the warm snapshot cache is
- * invalidated, then pre-binds the next window's controls in the background.
- */
+function commandFeedback(command, res, elapsedMs, { fromWorkflow, isBatchChild, mode, route } = {}) {
+  if (!res) return res;
+  const lane = res.lane || route?.lane || "L0";
+  const steps = Array.isArray(res.results) ? res.results : null;
+  const pending = lane === "L4" && res.ok;
+  const receipt = formatReceipt({ lane, elapsedMs, pending });
+  const result = { ...res, elapsedMs, receipt };
+  if (!workflows || fromWorkflow || isBatchChild || mode === "dry-run" || mode === "guide" ||
+      route?.kind === "save_shortcut") return result;
+  const repeatable = (r) => r.ok && !r.workflow && ["L0", "L1", "L2"].includes(r.lane);
+  const ok = repeatable({ ...res, lane }) && (!steps || steps.every(repeatable)) &&
+    route?.kind !== "run_mode" && !route?.kind?.startsWith("followup_");
+  const task = steps ? steps.map((r) => r.command) : command;
+  workflows.noteCompletedCommand(task, { ok, lane });
+  const tip = ok && workflows.getSaveSuggestion(task);
+  if (tip) {
+    result.suggestSave = tip;
+    result.reply = [res.reply, tip].filter(Boolean).join("\n");
+    sendBar({ type: "say", text: tip });
+  }
+  return result;
+}
+
 async function dispatchUserCommand(rawText, opts = {}) {
-  let readOnly = false;
+  const startedAt = Date.now();
+  const route = classifyCommand(rawText);
+  const mode = activeMode;
   try {
-    readOnly = isReadOnlyRoute(classifyCommand(String(rawText || "").trim()));
-  } catch {}
-  try {
-    return await dispatchUserCommandCore(rawText, opts);
+    const res = await dispatchUserCommandCore(rawText, { ...opts, route });
+    return commandFeedback(rawText, res, Date.now() - startedAt, { ...opts, mode, route });
   } finally {
-    if (!readOnly && snapshotCache) {
+    if (!isReadOnlyRoute(route) && snapshotCache) {
       snapshotCache.noteMutation();
       snapshotCache.schedulePrewarm(() => !isQuitting && !manualShieldPaused);
     }
   }
 }
 
-async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false } = {}) {
+async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false, route, onBrainStart } = {}) {
   const clean = String(rawText || "").trim();
   if (!clean) return { ok: false };
   const t0 = Date.now();
@@ -883,8 +932,6 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
   }
 
-  const route = classifyCommand(clean);
-
   // Fail-closed when user paused desktop actions via Privacy Shield (except read-only tab list / memory list).
   if (
     manualShieldPaused &&
@@ -897,6 +944,16 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
 
   // ---------- Lane 0: Instant Local Execution (~1-15ms, $0) ----------
   if (route && route.lane === "L0") {
+    if (route.kind === "save_shortcut") {
+      const res = fromWorkflow || isBatchChild || activeMode === "guide" || activeMode === "dry-run"
+        ? { ok: false, reply: "Save the shortcut directly in a live session." }
+        : classifyCommand(route.name)
+          ? { ok: false, reply: "That name is already a command. Choose another word." }
+          : workflows.saveSuggestedShortcut(route.name);
+      sendBar({ type: "say", text: res.reply });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: res.reply });
+      return { ...res, lane: "L0" };
+    }
     if (route.kind === "showcase_demo") return runShowcaseDemo();
 
     // Power-ups: Turbo/YOLO modes, Desktop & Downloads cleaner, coach controls, screen notes (0 tokens)
@@ -1427,11 +1484,16 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
         return { ok: true, lane: "L0" };
       }
-      const allowReuseExisting = !/\bnew\b/i.test(clean);
+      const generation = stopGeneration;
+      const target = route.videoIntent ? await resolveYouTubeVideo(route.videoIntent) : route.target;
+      if (generation !== stopGeneration || manualShieldPaused) {
+        return { ok: false, lane: "L0", error: "Stopped before opening the video." };
+      }
+      const allowReuseExisting = !route.videoIntent && !/\bnew\b/i.test(clean);
       const res = await executeVerifiedOpen(
         {
-          target: route.target,
-          label: route.label || "",
+          target,
+          label: target !== route.target ? `video for "${route.videoIntent.query}"` : route.label || "",
           forceWeb: Boolean(route.forceWeb),
           allowReuseExisting,
         },
@@ -1468,6 +1530,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
 
   // ---------- Lane 1: Native Windows UIA Zero-Mouse Grounding (~15-40ms, $0) ----------
   if (route && route.lane === "L1") {
+    const blocked = readBlock();
+    if (blocked) {
+      sendBar({ type: "say", text: blocked.reply });
+      return { ...blocked, lane: "L1" };
+    }
     // Cursor-Context Pointing ("click this", "read this", "what is this", "focus here", 'type "hi" here')
     // Uses the user's own mouse pointer purely as a target hint without moving it for normal commands.
     if (route.kind === "cursor_point") {
@@ -1697,7 +1764,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           } catch {}
         }
         try {
-          const cdpRes = await actActiveTab(cfg.cdpPort || 9222, { action: "click", query: route.query });
+          const cdpRes = await actActiveTab(cfg.cdpPort || 9222, { action: "click", query: route.query }, cfg);
           if (cdpRes && cdpRes.ok) {
             sendBar({ type: "say", text: `Clicked "${cdpRes.matchedName || route.query}" in your browser (${Date.now() - t0} ms)` });
             recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: cdpRes.matchedName || route.query });
@@ -1756,10 +1823,12 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
   }
 
   // ---------- Clean Page Reader (Browser Companion, 0 tokens, Trap Shield applied) ----------
-  if (route && route.kind === "clean_read") {
+  if (route && (route.kind === "clean_read" || route.kind === "cdp_read")) {
     const res = await handleBridgeBrowser({ action: "read_clean" });
     sendBar({ type: "say", text: formatCleanReadReply(res) });
-    return { ...(res || { ok: false }), lane: "L2" };
+    return route.kind === "cdp_read"
+      ? { ok: Boolean(res?.ok), lane: "L2", data: res }
+      : { ...(res || { ok: false }), lane: "L2" };
   }
 
   // ---------- Lane 2: Everyday Chrome Companion Extension + Live Browser CDP (<20ms, 0 tokens!) ----------
@@ -1819,25 +1888,21 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: Boolean(res && res.ok), lane: "L2", data: res };
       }
       if (route.kind === "cdp_inspect") {
-        const res = extConnected ? await extensionBridge.request("dom.inspect", { limit: 50 }) : await inspectActiveTab(port);
+        const res = await handleBridgeBrowser({ action: "inspect", limit: 50 });
         if (!res || !res.ok) {
-          sendBar({ type: "say", text: `Browser Companion isn't connected yet: ${(res && res.error) || "not paired"}` });
-          return { ok: false, lane: "L2" };
+          sendBar({ type: "say", text: res?.reply || res?.error || "Could not inspect this page." });
+          return { ...res, ok: false, lane: "L2" };
         }
         const preview = (res.elements || []).slice(0, 12).map((e) => `@${e.n} ${e.name || e.role}`).join("\n");
-        sendBar({ type: "say", text: `Found ${res.elements.length} items on this page:\n${preview}` });
-        recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${res.elements.length} DOM nodes` });
+        sendBar({ type: "say", text: [res.warning, `Found ${res.elements.length} items on this page:\n${preview}`].filter(Boolean).join("\n") });
         return { ok: true, lane: "L2", data: res };
       }
-      if (route.kind === "cdp_read") {
-        // "read this page" now uses the Clean Page Reader (article text, no menus/ads) + Trap Shield.
-        const raw = await readCleanPage({}, {}, extConnected, port);
-        const res = raw && raw.ok ? shieldResult(raw, { source: "page" }) : raw;
-        sendBar({ type: "say", text: res && res.ok ? formatCleanReadReply(res) : `Browser read failed: ${(res && res.error) || "not connected"}` });
-        recordAndPushMetric({ lane: "L2", action: clean, ok: Boolean(res && res.ok), elapsedMs: Date.now() - t0, detail: (res && res.title) || "" });
-        return { ok: Boolean(res && res.ok), lane: "L2", data: res };
-      }
       if (route.kind === "cdp_act") {
+        const blocked = readBlock();
+        if (blocked) {
+          sendBar({ type: "say", text: blocked.reply });
+          return { ...blocked, lane: "L2" };
+        }
         if (activeMode === "guide" || activeMode === "dry-run") {
           sendBar({ type: "say", text: `[${activeMode}] Would run Browser ${route.action} (${route.query || route.id || route.url})` });
           return { ok: true, lane: "L2" };
@@ -1848,7 +1913,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             ? await extensionBridge.request("tabs.goto", { url: route.url })
             : await extensionBridge.request("dom.act", route);
         } else {
-          res = await actActiveTab(port, route);
+          res = await actActiveTab(port, route, cfg);
         }
         sendBar({
           type: "say",
@@ -1925,6 +1990,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     await l4CapturePump.captureOnce({ force: true }).catch(() => {});
     l4CapturePump.start();
   }
+  onBrainStart?.(brain);
   const sent = brain.sendText(clean);
   if (!sent) {
     brainTaskActive = false;
@@ -2019,6 +2085,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
 
   brain.on("msg:task.updated", (data) => {
     if (brain !== currentBrain) return;
+    if (pendingL4Metric && data.turboIntent === true) pendingL4Metric.turboIntent = true;
     activeTask = data;
     if (data.state === "done") {
       isBusy = false;
@@ -2253,7 +2320,7 @@ async function handleBridgeDo({ command, mode }) {
     activeMode = desiredMode;
 
     let switchedBrainMode = false;
-    const isL4Candidate = !route && !(workflows && workflows.match(command));
+    const isL4Candidate = !route && splitCompoundCommand(command).length === 1 && !(workflows && workflows.match(command));
     if (
       isL4Candidate &&
       desiredMode !== "dry-run" &&
@@ -2272,10 +2339,10 @@ async function handleBridgeDo({ command, mode }) {
 
     const replies = [];
     return replyCollectorStore.run(replies, async () => {
+      let cancelWait;
       try {
         let waitForBrainTask = null;
-        const activeBrain = brain;
-        if (activeBrain && activeBrain.verified) {
+        const onBrainStart = (activeBrain) => {
           waitForBrainTask = new Promise((resolve) => {
             let settled = false;
             const finish = (payload) => {
@@ -2287,6 +2354,7 @@ async function handleBridgeDo({ command, mode }) {
               activeBrain.removeListener("disconnected", onDisc);
               resolve(payload);
             };
+            cancelWait = () => finish({ done: false });
             const onTask = (d) => {
               if (!d || !d.state) return;
               if (d.state === "done") {
@@ -2324,9 +2392,9 @@ async function handleBridgeDo({ command, mode }) {
             activeBrain.on("msg:error", onErr);
             activeBrain.on("disconnected", onDisc);
           });
-        }
+        };
 
-        const res = await dispatchUserCommand(command);
+        const res = await dispatchUserCommand(command, { onBrainStart });
         if (res && res.ok && res.lane === "L4" && waitForBrainTask) {
           sendOverlay({ kind: "ambient", state: "thinking", label: "Skyfall · Thinking", detail: command.slice(0, 56) });
           const outcome = await waitForBrainTask;
@@ -2353,12 +2421,14 @@ async function handleBridgeDo({ command, mode }) {
               hwnd: (lastUiaSnapshot && lastUiaSnapshot.hwnd) || 0,
             });
           }
+          const elapsedMs = Date.now() - t0;
           return {
             ok,
             error: ok ? undefined : (outcome && outcome.error) || "vision_task_failed",
             lane: "L4",
             mode: desiredMode,
-            elapsedMs: Date.now() - t0,
+            elapsedMs,
+            receipt: formatReceipt({ lane: "L4", elapsedMs, turboIntent: outcome?.task?.turboIntent === true }),
             reply: l4Reply,
             task: outcome && outcome.task ? outcome.task : null,
             appName: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
@@ -2391,20 +2461,24 @@ async function handleBridgeDo({ command, mode }) {
             });
           }
         }
+        const elapsedMs = Date.now() - t0;
         return {
           ...res,
           mode: desiredMode,
-          elapsedMs: Date.now() - t0,
+          elapsedMs,
+          receipt: formatReceipt({ lane: res?.lane || route?.lane, elapsedMs }),
           reply: replyText,
           appName: (res && res.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
         };
       } finally {
+        cancelWait?.();
         if (!switchedBrainMode) activeMode = prevMode;
       }
     });
   };
 
-  if (appTaskQueue) {
+  // Compound steps acquire their own locks. Holding an outer lock can deadlock a child.
+  if (appTaskQueue && splitCompoundCommand(command).length === 1) {
     return appTaskQueue.enqueue({ lockKey, command, fn: runCore });
   }
   return runCore();
@@ -2449,6 +2523,7 @@ function handleBridgeStatus() {
   return {
     running: true,
     pid: process.pid,
+    incognitoShield: cfg.incognitoShield !== false,
     voiceSilenced: true,
     micCaptureEnabled: false,
     mode: activeMode,
@@ -2528,11 +2603,11 @@ async function handleBridgeBrowser(body = {}) {
   const action = String(body.action || "status").toLowerCase();
   if (action === "status") return handleBridgeExtension();
   if (action === "secret_relay") return handleBridgeSecretRelay(body);
-  if (manualShieldPaused && action !== "inspect" && action !== "read" && action !== "read_clean") {
-    return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
-  }
+  const blocked = readBlock();
+  if (blocked) return blocked;
   const extConnected = Boolean(extensionBridge && extensionBridge.isConnected());
-  const cdpPort = store.getAll().cdpPort || 9222;
+  const cfg = store.getAll();
+  const cdpPort = cfg.cdpPort || 9222;
   const tabTarget = {};
   if (body.tabId !== undefined && body.tabId !== null) tabTarget.tabId = Number(body.tabId);
   if (typeof body.tabQuery === "string" && body.tabQuery.trim()) tabTarget.tabQuery = body.tabQuery.trim().slice(0, 160);
@@ -2540,9 +2615,9 @@ async function handleBridgeBrowser(body = {}) {
 
   let res;
   if (action === "inspect") {
-    res = extConnected ? await extensionBridge.request("dom.inspect", { limit: body.limit || 50, ...tabTarget }) : await inspectActiveTab(cdpPort);
+    res = extConnected ? await extensionBridge.request("dom.inspect", { limit: body.limit || 50, ...tabTarget }) : await inspectActiveTab(cdpPort, cfg);
   } else if (action === "read") {
-    res = extConnected ? await extensionBridge.request("dom.read", { maxChars: body.maxChars || 2200, ...tabTarget }) : await actActiveTab(cdpPort, { action: "read" });
+    res = extConnected ? await extensionBridge.request("dom.read", { maxChars: body.maxChars || 2200, ...tabTarget }) : await actActiveTab(cdpPort, { action: "read" }, cfg);
   } else if (action === "read_clean") {
     res = await readCleanPage(body, tabTarget, extConnected, cdpPort);
   } else if (action === "group_tabs") {
@@ -2565,7 +2640,7 @@ async function handleBridgeBrowser(body = {}) {
           ...(body.expectedStateId ? { expectedStateId: String(body.expectedStateId) } : {}),
           ...tabTarget,
         })
-      : await actActiveTab(cdpPort, { action, id: body.id, query: body.query, text: body.text });
+      : await actActiveTab(cdpPort, { action, id: body.id, query: body.query, text: body.text }, cfg);
     if (extConnected && res && res.staleState && !body.id && body.query) {
       // Stale-state auto-recovery: re-query once against the live DOM when targeting by label
       res = await extensionBridge.request("dom.act", {
@@ -2762,13 +2837,14 @@ async function handleBridgeBatch({ commands = [], mode = null } = {}) {
     activeMode = mode;
   }
   try {
-    return await runParallelBatch(commands, {
+    const result = await runParallelBatch(commands, {
       classify: classifyCommand,
       executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true }),
       mode: activeMode,
       taskQueue: appTaskQueue,
       activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
     });
+    return commandFeedback(commands, result, result.elapsedMs, { mode: activeMode });
   } finally {
     if (mode && prevMode !== activeMode) activeMode = prevMode;
   }
@@ -3034,7 +3110,7 @@ async function handleBridgeWatcher(body = {}) {
 // Run Modes: Turbo Decision + YOLO / Safety Mode
 // ---------------------------------------------------------------------------
 function runModesStatus(cfg = store.getAll()) {
-  return { turbo: turboStatus(cfg), yolo: yoloMode.status() };
+  return { turbo: turboStatus(cfg), yolo: yoloMode.status(), incognitoShield: cfg.incognitoShield !== false };
 }
 
 // Turbo Decision turns on by itself once a Gemini key is added (and off if it's removed).
@@ -3054,6 +3130,13 @@ async function handleBridgeModes(body = {}) {
   if (action === "status") {
     const modes = runModesStatus();
     return { ok: true, ...modes, reply: `${modes.turbo.reply} ${modes.yolo.reply}` };
+  }
+  if (action === "incognito_on" || action === "incognito_off") {
+    const on = action === "incognito_on";
+    const cfg = store.update({ incognitoShield: on });
+    snapshotCache?.noteMutation();
+    await refreshUiaSnapshot();
+    return { ok: true, ...runModesStatus(cfg), reply: `Incognito Shield is ${on ? "on" : "off"}.` };
   }
   if (action === "turbo_on" || action === "turbo_off" || action === "set_turbo") {
     const on = action === "turbo_on" ? true : action === "turbo_off" ? false : Boolean(body.on);
@@ -3260,13 +3343,13 @@ async function readCleanPage(body = {}, tabTarget = {}, extConnected = false, cd
   const maxChars = Math.max(500, Math.min(40000, Number(body.maxChars) || 12000));
   if (extConnected) {
     const res = await extensionBridge.request("dom.read_clean", { maxChars, ...tabTarget });
-    if (res && res.ok) return res;
+    if (res?.ok || res?.shielded) return res;
     // Older Browser Companion (before 2.3) doesn't know read_clean: fall back to the plain reader.
     const plain = await extensionBridge.request("dom.read", { maxChars: Math.min(6000, maxChars), ...tabTarget });
-    if (plain && plain.ok) return { ...plain, clean: false, note: "Reload the Skyfall Browser Companion (2.3) for the full clean reader." };
+    if (plain && plain.ok) return { ...plain, clean: false, note: "Reload the Skyfall Browser Companion to use the clean reader." };
     return res && res.error !== "extension_error" ? res : plain || res;
   }
-  const res = await actActiveTab(cdpPort, { action: "read" });
+  const res = await actActiveTab(cdpPort, { action: "read" }, store.getAll());
   return res && res.ok ? { ...res, clean: false } : res;
 }
 
@@ -3549,12 +3632,7 @@ async function fastPrivacyScan() {
     const targetPid = cfg.captureMode === "app" && cfg.targetApp && cfg.targetApp.pid ? Number(cfg.targetApp.pid) : 0;
     const scan = await uia.privacyScan({ selfPid: process.pid, targetPid });
     if (!scan || !scan.ok) return null;
-    autoPrivacyShieldState = evaluatePrivacyShield({
-      appName: scan.appName,
-      windowTitle: scan.windowTitle,
-      shieldEnabled: cfg.privacyShield !== false,
-      customBlockedApps: cfg.customBlockedApps || [],
-    });
+    autoPrivacyShieldState = windowPrivacy(scan);
     privacyShieldState = getEffectiveShieldState();
     const all = getNormalizedDisplays();
     const target = cfg.displayTarget;
@@ -3574,6 +3652,8 @@ async function fastPrivacyScan() {
 }
 
 async function handleBridgeScreenshot(opts = {}) {
+  const live = foregroundPrivacy();
+  if (live.shielded) return { ok: true, ...live, jpegBase64: null, dataUrl: null };
   const needElements = Boolean(opts && opts.needElements === true);
   let snap = null;
   let privacyVia = "walk";
@@ -3586,10 +3666,10 @@ async function handleBridgeScreenshot(opts = {}) {
   }
   if (!snap) {
     const warmSnap = await getUiaSnapshotFast(250).catch(() => null);
-    snap = (warmSnap && warmSnap.snapshot) || lastUiaSnapshot;
+    snap = warmSnap && warmSnap.snapshot;
     privacyVia = warmSnap && warmSnap.cached ? "warm" : "walk";
   }
-  const shield = getEffectiveShieldState();
+  const shield = readBlock() || windowPrivacy(snap);
   const capturedAt = new Date().toISOString();
   const activeApp = (snap && snap.appName) || "";
   const windowTitle = (snap && snap.windowTitle) || "";
@@ -3605,12 +3685,13 @@ async function handleBridgeScreenshot(opts = {}) {
       width: 0,
       height: 0,
       activeApp,
-      windowTitle,
+      windowTitle: "",
       passwordRectsMasked: 0,
       capturedAt,
     };
   }
 
+  if (!snap?.hwnd) return { ok: false, shielded: true, reason: "Could not check the active window." };
   const d = activeDisplay || resolveCurrentDisplay();
   const cfg = store.getAll();
   const passwordRects = (snap && Array.isArray(snap.passwordRects) ? snap.passwordRects : []);
@@ -3635,6 +3716,8 @@ async function handleBridgeScreenshot(opts = {}) {
           passwordRects,
           privateFrame,
         });
+        const blocked = readBlock();
+        if (blocked) return blocked;
         if (nativeRes && nativeRes.ok && nativeRes.jpegBase64) {
           lastCapturedFrame = {
             jpegBase64: nativeRes.jpegBase64,
@@ -3667,10 +3750,14 @@ async function handleBridgeScreenshot(opts = {}) {
       } catch {}
     }
 
+    const blocked = readBlock();
+    if (blocked) return blocked;
     const sources = await desktopCapturer.getSources({
       types: ["screen"],
       thumbnailSize: { width: thumbW, height: thumbH },
     });
+    const afterCapture = readBlock();
+    if (afterCapture) return afterCapture;
     const match = sources.find((s) => String(s.display_id) === String(d.id)) || sources[0];
     if (match && match.thumbnail && !match.thumbnail.isEmpty()) {
       const sz = match.thumbnail.getSize();
@@ -4027,7 +4114,11 @@ function registerIpc() {
 
   ipcMain.handle("bar:inspect-cdp", async (ev) => {
     if (!fromBarOnly(ev)) throw new Error("unauthorized");
-    return inspectActiveTab(store.getAll().cdpPort || 9222);
+    const blocked = readBlock();
+    if (blocked) return blocked;
+    const cfg = store.getAll();
+    const raw = await inspectActiveTab(cfg.cdpPort || 9222, cfg);
+    return raw?.ok ? shieldResult(raw, { source: "page" }) : raw;
   });
 
   ipcMain.handle("bar:list-windows", async (ev) => {
@@ -4099,7 +4190,7 @@ function registerIpc() {
   });
 
   ipcMain.on("capture:frame", (ev, jpegArrayBuf, meta) => {
-    if (!fromBarOnly(ev) || !brain || !brain.verified || privacyShieldState.shielded) return;
+    if (!fromBarOnly(ev) || !brain || !brain.verified || readBlock()) return;
     const buf = Buffer.from(jpegArrayBuf || []);
     if (buf.length < 16) return;
     lastRendererFrameAt = Date.now();
@@ -4520,6 +4611,7 @@ app.whenReady().then(async () => {
   const extDir = resolveExtensionDir();
   extensionBridge = new ExtensionBridge({
     extensionDir: extDir,
+    getIncognitoShield: () => store.getAll().incognitoShield !== false,
   });
   try {
     await extensionBridge.start();
@@ -4553,7 +4645,10 @@ app.whenReady().then(async () => {
       }
       const req = { maxChars: 2400 };
       if (tabQuery) req.tabQuery = tabQuery;
-      return extensionBridge.request("dom.read", req, 4500);
+      const blocked = readBlock();
+      if (blocked) return blocked;
+      const res = await extensionBridge.request("dom.read", req, 4500);
+      return res?.ok ? shieldResult(res, { source: "page" }) : res;
     },
     isShielded: () => Boolean(privacyShieldState.shielded || manualShieldPaused),
     onTrigger: (evt) => {

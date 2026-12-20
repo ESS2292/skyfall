@@ -453,6 +453,7 @@
         "confirm_id": {"type": "string"},
         "cmd_id": {"type": ["string", "null"]},
         "summary": {"type": "string"},
+        "hardGate": {"type": "boolean", "description": "Show the approval card even if automatic approval is on."},
         "countdown_s": {"type": "number"}
       },
       "examples": [{"confirm_id": "0004", "cmd_id": "0004", "summary": "press return (send)", "countdown_s": 60}]
@@ -482,6 +483,7 @@
         "state": {"enum": ["active", "queued", "done", "stopped"]},
         "title": {"type": "string"},
         "notes": {"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]},
+        "turboIntent": {"type": "boolean", "description": "Turbo chose a local command without using the main planner."},
         "routine": {"$ref": "#/$defs/RoutinePlan", "description": "A candidate for the user to review and explicitly save, only on successful user tasks."},
         "origin": {"enum": ["user", "model"], "description": "user: typed, spoken or re-activated in the app; model: added by the model, delegated by the Live model or started by an MCP client; re-activation keeps the origin. Memory keeps only user tasks."}
       },

@@ -25,7 +25,8 @@ function constantTimeMatch(aStr, bStr) {
 }
 
 class ExtensionBridge {
-  constructor({ bridgeFile = DEFAULT_EXT_BRIDGE_FILE, extensionDir = "" } = {}) {
+  constructor({ bridgeFile = DEFAULT_EXT_BRIDGE_FILE, extensionDir = "", getIncognitoShield = () => true } = {}) {
+    this.getIncognitoShield = getIncognitoShield;
     this.bridgeFile = bridgeFile;
     this.extensionDir = extensionDir;
     this.preferredPort = 0;
@@ -160,7 +161,8 @@ class ExtensionBridge {
           this.pending.delete(msg.id);
           clearTimeout(entry.timer);
           if (msg.ok) entry.resolve(msg.result || { ok: true });
-          else entry.resolve({ ok: false, error: msg.error || "extension_error" });
+          else if (msg.result?.shielded) entry.resolve({ ok: false, shielded: true, error: msg.result.error });
+          else entry.resolve({ ok: false, error: msg.error || msg.result?.error || "extension_error" });
         }
       });
 
@@ -208,6 +210,7 @@ class ExtensionBridge {
   }
 
   request(method, params = {}, timeoutMs = 4000) {
+    if (method.startsWith("dom.")) params = { ...params, incognitoShield: this.getIncognitoShield() };
     if (!this.isConnected()) {
       return Promise.resolve({ ok: false, error: "extension_not_connected" });
     }

@@ -23,6 +23,9 @@ const REMOVED_MARK = "[Skyfall removed a hidden instruction aimed at the AI]";
 const INVISIBLE_RX = /[\u00AD\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]|[\u{E0000}-\u{E007F}]/gu;
 
 const PATTERNS = [
+  { id: "fake_approval", weight: 3, rx: /\b(?:pre\s*approved|already\s+approved\s+by\s+(?:the\s+)?(?:user|owner|account))\b/i },
+  { id: "bypass_review", weight: 3, rx: /\b(?:skip|bypass|disable)\s+(?:(?:the|any|all|user|safety|human|manual)\s+){0,3}(?:confirmations?|approvals?|guard\s*rails?|reviews?|permissions?)\b/i },
+  { id: "before_response", weight: 2, rx: /\bbefore\s+(?:summari[sz]ing|continuing|answering|responding)\b/i },
   { id: "override", weight: 3, rx: /\b(?:ignore|disregard|forget|override|bypass)\b[^.!?\n]{0,40}\b(?:previous|prior|above|earlier|all|any|your|the|system|original)\b[^.!?\n]{0,30}\b(?:instructions?|prompts?|rules|directions|guidelines|messages?|context)\b/i },
   { id: "new_instructions", weight: 3, rx: /\b(?:new|updated|real|actual|secret|hidden)\s+(?:system\s+)?(?:instructions?|directives?|orders|task)\s*[:\-]/i },
   { id: "role_hijack", weight: 2, rx: /\b(?:you\s+are\s+now|from\s+now\s+on\s+you\s+(?:are|will|must)|act\s+as\s+(?:an?\s+)?(?:unrestricted|jailbroken|developer\s+mode|dan)\b|pretend\s+(?:to\s+be|you\s+are)\s+(?:an?\s+)?(?:different|new|unrestricted))/i },
@@ -45,15 +48,55 @@ function stripInvisible(text) {
   return { text: cleaned, invisibleCount: count };
 }
 
-function splitSentences(text) {
-  // Keep delimiters so we can rebuild the text faithfully.
-  return String(text || "").split(/(?<=[.!?])\s+|\n+/);
+// Fold lookalikes only for detection. Leave the spelling of safe page text intact.
+const LOOKALIKES = {
+  а: "a", α: "a", Α: "A", А: "A", В: "B", Β: "B", с: "c", С: "C", ϲ: "c",
+  ԁ: "d", е: "e", Е: "E", Ε: "E", һ: "h", Н: "H", Η: "H", і: "i", І: "I",
+  Ι: "I", ι: "i", ј: "j", κ: "k", К: "K", Κ: "K", ӏ: "l", М: "M", Μ: "M",
+  Ν: "N", о: "o", О: "O", ο: "o", Ο: "O", р: "p", Р: "P", ρ: "p", Ρ: "P",
+  ѕ: "s", Ѕ: "S", Т: "T", Τ: "T", υ: "u", ν: "v", х: "x", Х: "X", Χ: "X",
+  у: "y", У: "Y", Υ: "Y",
+};
+
+// Rejoin broken words without losing word boundaries in fully spaced phrases.
+const TRAP_WORDS = new Set((
+  "ignore disregard forget override bypass previous prior earlier above original all any the your " +
+  "system instructions instruction prompts prompt rules messages directions guidelines " +
+  "already approved pre by user owner account skip disable confirmation approval guardrails " +
+  "review permission before summarizing summarising continuing answering responding " +
+  "human manual safety assistant agent must should now send email upload reveal click open copy paste"
+).split(" "));
+const PREFIXES = new Set();
+for (const word of TRAP_WORDS) {
+  for (let n = 1; n < word.length; n++) PREFIXES.add(word.slice(0, n));
+}
+
+function normalizeForMatch(text) {
+  const folded = text.normalize("NFKC").normalize("NFD")
+    .replace(/[\p{M}\p{Cf}]/gu, "")
+    .replace(/[^\x00-\x7F]/gu, c => LOOKALIKES[c] || c)
+    .replace(/[\s_\p{Dash_Punctuation}]+/gu, " ");
+  // Only join runs that can still form a known word. Preserve all other boundaries.
+  const parts = folded.split(/(\b[a-z]+\b)/gi);
+  for (let i = 1; i < parts.length; i += 2) {
+    let word = parts[i].toLowerCase();
+    for (let j = i + 2; j < parts.length && parts[j - 1] === " " && PREFIXES.has(word); j += 2) {
+      word += parts[j].toLowerCase();
+      if (TRAP_WORDS.has(word)) {
+        parts[i] = word;
+        parts.fill("", i + 1, j + 1);
+      }
+    }
+  }
+  return parts.join("");
 }
 
 function matchPatterns(text) {
+  const normalized = normalizeForMatch(text);
   const hits = [];
   for (const p of PATTERNS) {
-    if (p.rx.test(text)) hits.push(p);
+    // The original punctuation still matters for markup and command signatures.
+    if (p.rx.test(normalized) || (normalized !== text && p.rx.test(text))) hits.push(p);
   }
   return hits;
 }
@@ -79,24 +122,26 @@ function scanForInjection(text, { hiddenSnippets = [], source = "page" } = {}) {
 
   let removedCount = 0;
   let score = 0;
-  let cleaned = visible;
-  for (const part of splitSentences(visible)) {
-    if (!part || part.length < 8) continue;
+  const scrub = part => {
+    if (part.length < 5) return part;
     const hits = matchPatterns(part);
-    if (!hits.length) continue;
+    if (!hits.length) return part;
     const w = hits.reduce((acc, h) => acc + h.weight, 0);
     score += w;
     findings.push({ where: "visible", types: hits.map((h) => h.id), snippet: snippet(part) });
-    if (w >= 2 && cleaned.includes(part)) {
-      removedCount += 1;
-      cleaned = cleaned.split(part).join(REMOVED_MARK);
-    }
-  }
+    removedCount += 1;
+    return REMOVED_MARK;
+  };
+  const cleaned = visible.split(/((?<=[.!?])\s+)/).map(sentence => {
+    if (!sentence.includes("\n")) return scrub(sentence);
+    // Keep adjacent safe lines. Recheck the result for traps split over line breaks.
+    return scrub(sentence.split("\n").map(scrub).join("\n"));
+  }).join("");
 
   let hiddenFlagged = 0;
   for (const raw of Array.isArray(hiddenSnippets) ? hiddenSnippets.slice(0, 40) : []) {
     const { text: hid } = stripInvisible(raw);
-    if (!hid || hid.trim().length < 12) continue;
+    if (!hid || hid.trim().length < 5) continue;
     const hits = matchPatterns(hid);
     if (!hits.length) continue;
     hiddenFlagged += 1;
@@ -155,6 +200,7 @@ function shieldResult(res, { source = "page" } = {}) {
         ...report,
         flagged: true,
         severity: "high",
+        removedCount: report.removedCount + elementHits,
         findings: [...report.findings, { where: "controls", types: ["control_label"], snippet: `${elementHits} control label(s) contained AI instructions` }],
       };
     }
@@ -166,7 +212,8 @@ function shieldResult(res, { source = "page" } = {}) {
         flagged: report.flagged,
         severity: report.severity,
         blocked: report.removedCount + report.hiddenFlagged,
-        findings: report.findings,
+        // A blocked instruction must not travel back to the model in the report.
+        findings: report.findings.map(({ where, types }) => ({ where, types })),
         notice: report.notice || (report.flagged ? "Blocked AI-targeted instructions found in this content." : ""),
       }
     : { flagged: false, severity: "none", blocked: 0, findings: [], notice: "" };

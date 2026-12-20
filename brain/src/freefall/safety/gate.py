@@ -1823,6 +1823,8 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    mandatory: bool = False  # this approval cannot be skipped by a setting
+    replan: bool = False  # the proposed line was refused before it could run
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -2256,7 +2258,7 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
-        if v.action == "confirm" and not self.confirmations:
+        if v.action == "confirm" and not self.confirmations and not v.mandatory:
             closes = self.closes(cmd)
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.

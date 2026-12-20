@@ -13,6 +13,13 @@ const CLOUD_VIDEO_TOKENS_PER_STEP = 3800;
 const ECO_VISION_TOKENS_PER_STEP = 1100;
 const MAX_VISION_TOKENS_PER_STEP = 2100;
 
+function formatReceipt({ lane = "L0", elapsedMs = 0, turboIntent = false, pending = false } = {}) {
+  const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
+  if (turboIntent) return `Turbo · ${ms} ms · main AI not needed`;
+  if (lane === "L4") return `Vision · ${ms} ms${pending ? " · started" : ""}`;
+  return `Local · ${ms} ms · 0 tokens`;
+}
+
 class MetricsTracker {
   constructor(maxTimeline = 60, { auditLedger = null } = {}) {
     this.maxTimeline = maxTimeline;
@@ -26,7 +33,7 @@ class MetricsTracker {
     this.tokensSaved = 0;
   }
 
-  record({ lane = "L0", action = "", ok = true, elapsedMs = 0, detail = "", tokensUsed = null, tokenMode = "eco" }) {
+  record({ lane = "L0", action = "", ok = true, elapsedMs = 0, detail = "", tokensUsed = null, tokenMode = "eco", turboIntent = false }) {
     const key = Object.prototype.hasOwnProperty.call(this.laneCounts, lane) ? lane : "L4";
     this.laneCounts[key]++;
     const ms = Math.max(0, Math.round(elapsedMs));
@@ -61,6 +68,7 @@ class MetricsTracker {
       action: safeAction,
       ok: Boolean(ok),
       elapsedMs: ms,
+      receipt: formatReceipt({ lane: key, elapsedMs: ms, turboIntent }),
       tokens: stepTokens,
       detail: String(detail || "").slice(0, 120),
     };
@@ -102,4 +110,4 @@ class MetricsTracker {
   }
 }
 
-module.exports = { MetricsTracker, CLOUD_VIDEO_TOKENS_PER_STEP };
+module.exports = { MetricsTracker, CLOUD_VIDEO_TOKENS_PER_STEP, formatReceipt };

@@ -14,6 +14,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const WebSocket = require("ws");
+const { evaluatePrivacyShield } = require("./privacy-shield");
 
 function assertLoopbackCdpUrl(rawUrl, allowedProtocols = ["http:", "ws:"]) {
   let u;
@@ -320,21 +321,34 @@ function launchCdpBrowser({ browser = "chrome", port = 9222, url = "about:blank"
   return { ok: true, exe, port: p, profileDir };
 }
 
-async function inspectActiveTab(port = 9222) {
+function tabReadBlock(tab, cfg) {
+  const shield = evaluatePrivacyShield({
+    windowTitle: tab.title,
+    incognitoShield: cfg.incognitoShield !== false,
+    shieldEnabled: cfg.privacyShield !== false,
+  });
+  return shield.shielded ? { ok: false, ...shield, error: shield.reason } : null;
+}
+
+async function inspectActiveTab(port = 9222, cfg = {}) {
   const disc = await discoverTabs(port);
   if (!disc.ok || !disc.tabs.length) return { ok: false, error: "no_cdp_tabs" };
   const tab = disc.tabs[0];
+  const blocked = tabReadBlock(tab, cfg);
+  if (blocked) return blocked;
   const data = await cdpEval(tab.wsUrl, buildInspectJs(100));
   return { ok: true, tab, ...data };
 }
 
-async function actActiveTab(port = 9222, { action, id, query, text, url }) {
+async function actActiveTab(port = 9222, { action, id, query, text, url }, cfg = {}) {
   const disc = await discoverTabs(port);
   if (!disc.ok || !disc.tabs.length) return { ok: false, error: "no_cdp_tabs" };
   const tab = disc.tabs[0];
   if (action === "goto") {
     return cdpNavigate(tab.wsUrl, url);
   }
+  const blocked = tabReadBlock(tab, cfg);
+  if (blocked) return blocked;
   if (action === "read") {
     const textVal = await cdpEval(
       tab.wsUrl,

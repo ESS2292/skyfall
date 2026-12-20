@@ -110,6 +110,9 @@ async function runInTargetTab(targetSpec, fnName, args = []) {
     const hint = targetSpec && (targetSpec.tabQuery || targetSpec.tabIndex || targetSpec.tabId);
     return { ok: false, error: hint ? `No browser tab matched "${hint}".` : "No active browser tab found." };
   }
+  if (tab.incognito && targetSpec.incognitoShield !== false) {
+    return { ok: false, shielded: true, error: "Incognito Shield is on. Switch to a regular tab." };
+  }
   if (INTERNAL_URL_RX.test(tab.url || "")) {
     return { ok: false, error: "Cannot inspect internal browser settings pages." };
   }
@@ -467,7 +470,7 @@ async function connectBridge() {
       reconnectDelayMs = 1500;
       const tabs = await chrome.tabs.query({});
       connectedState = { connected: true, port: cfg.port, lastError: "", connectedAt: Date.now() };
-      sendWs({ type: "hello", browser: "chrome", version: "2.1.0", tabsCount: tabs.length });
+      sendWs({ type: "hello", browser: "chrome", version: chrome.runtime.getManifest().version, tabsCount: tabs.length });
     });
 
     sock.addEventListener("message", async (ev) => {

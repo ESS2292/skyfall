@@ -355,7 +355,9 @@ def test_sdk_tools():
             create_connected_server_and_client_session(build(s)) as c,
         ):
             tools = (await c.list_tools()).tools
-            assert len(tools) == 26 and all(t.description and t.inputSchema for t in tools)
+            names = {tool.name for tool in tools}
+            assert len(names) == len(tools) == 27 and "skyfall_coach" in names
+            assert all(t.description and t.inputSchema for t in tools)
             assert (await c.call_tool("freefall_observe", {})).content[1].mimeType == "image/jpeg"
             assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
             q = dict(name="ok", kind="predicate", instructions="Ready?")

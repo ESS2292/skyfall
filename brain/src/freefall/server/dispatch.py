@@ -1,11 +1,13 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
 import uuid
 from contextlib import suppress
 from io import BytesIO
+from time import perf_counter
 
 from PIL import Image
 from .. import draw
@@ -17,7 +19,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
 
 
@@ -141,6 +143,7 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.ordered_checks = ("click", "double", "el_press") if getattr(decider, "turbo_ready", False) is True else ()
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -165,6 +168,43 @@ class WireGate(SafetyGate):
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
 
+    async def assess(self, cmd, frame=None, context="", under="", targets=(), held=(), **options):
+        if cmd.verb not in self.ordered_checks or not self.needs_risk_check(cmd, held):
+            return await super().assess(cmd, frame, context, under=under, targets=targets, held=held, **options)
+
+        rule = self.rule_check(cmd, held)
+        if rule and rule.action == "deny":
+            return rule
+        if frame is None or self.s.frame_hold(frame) is not None:
+            return Verdict("deny", "I need a current view of the screen before clicking.")
+        latest = self.s.ring.newest() or frame
+        if (frame.width, frame.height, frame.meta.get("display")) != (
+            latest.width, latest.height, latest.meta.get("display")
+        ):
+            return Verdict("deny", "The screen changed. Check the target again.", replan=True)
+        started = perf_counter()
+        try:
+            async with asyncio.timeout(self.timeout_s):
+                checks = await self.decider.check_click(
+                    text=f"{context}\nProposed action: {cmd.raw}",
+                    frame=latest,
+                    state={"point": target(cmd, frame), "control": self._describe(cmd, under, targets)},
+                )
+        except Exception:
+            return Verdict("deny", "I could not check this click, so I stopped.")
+
+        elapsed = (perf_counter() - started) * 1000
+        metrics = dict(risk=checks.risk, decision_ms=elapsed, backend=self.decider.name)
+        if checks.blocked:
+            return Verdict("deny", "I found suspicious instructions on the screen.", **metrics)
+        if checks.needs_planner:
+            return Verdict("deny", "Check the previous step and choose a clearer target.", replan=True, **metrics)
+        floor = self.floor(cmd, under, targets)
+        if rule or floor or checks.needs_approval or checks.risk >= self.threshold:
+            why = rule.reason if rule else floor or "This click may have an effect outside this app."
+            return Verdict("confirm", why, mandatory=True, **metrics)
+        return Verdict("allow", **metrics)
+
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
@@ -185,6 +225,7 @@ class WireGate(SafetyGate):
             cmd_id=s.cmd_id,
             summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
+            **({"hardGate": True} if verdict.mandatory else {}),
         )
         await s.label("Working")
         return approved is True
@@ -560,7 +601,10 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if timing.extra.get("replan") and self._recoveries < MAX_RECOVERIES:
+                self._recoveries += 1
+                self.feedback.append(f"{cmd.raw} did not run. {timing.extra['replan']}")
+            elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
@@ -653,7 +697,7 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, *, task="Direct commands"):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
@@ -663,7 +707,7 @@ class SessionBrain(Brain):
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
-        self.task = "Direct commands"
+        self.task = task
         # Keys an earlier act holds down turn these lines into chords, as in a turn.
         self._planned_held = set(self.gate.held)
         with self.acting():

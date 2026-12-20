@@ -113,6 +113,7 @@ function createWin32Driver(koffiModule) {
   const GetCursorPos = user32.func("int GetCursorPos(_Out_ uint8_t *pt)");
   const SendInput = user32.func("uint32_t SendInput(uint32_t count, const void *inputs, int cbSize)");
   const GetForegroundWindow = user32.func("void *GetForegroundWindow()");
+  const GetWindowTextW = user32.func("int GetWindowTextW(void *hwnd, _Out_ uint8_t *buf, int maxCount)");
   const SetForegroundWindow = user32.func("int SetForegroundWindow(void *hwnd)");
   const GetClassNameW = user32.func("int GetClassNameW(void *hwnd, _Out_ uint8_t *buf, int maxCount)");
   const GetAsyncKeyState = user32.func("int16_t GetAsyncKeyState(int vKey)");
@@ -431,6 +432,13 @@ function createWin32Driver(koffiModule) {
     VK,
     getCursorPos,
     getForegroundWindow: () => GetForegroundWindow(),
+    getForegroundTitle: () => {
+      const hwnd = GetForegroundWindow();
+      if (!hwnd) return "";
+      const buf = Buffer.alloc(8192);
+      const count = GetWindowTextW(hwnd, buf, buf.length / 2);
+      return buf.toString("utf16le", 0, count * 2);
+    },
     getForegroundHwnd: () => {
       try {
         const p = GetForegroundWindow();

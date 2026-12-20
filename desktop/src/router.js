@@ -609,6 +609,7 @@ function classifyCommand(rawInput) {
       target: searchRoute.url,
       label: searchRoute.label,
       forceWeb: true,
+      ...(searchRoute.videoIntent && { videoIntent: searchRoute.videoIntent }),
     };
   }
 

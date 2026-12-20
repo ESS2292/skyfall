@@ -1082,6 +1082,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             "modes_status",
             "turbo_on",
             "turbo_off",
+            "incognito_on",
+            "incognito_off",
             "yolo_on",
             "yolo_off",
         ],
@@ -1110,6 +1112,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         - Folder cleaner (`organize_desktop`/`organize_downloads`): sorts loose files into Images, Videos, Music,
           Documents, Installers, Zip Files, Code (shortcuts/folders stay put, nothing deleted). `organize_preview`
           (query='desktop'|'downloads') shows the plan first; `organize_undo` puts every file back.
+        - Use `incognito_on` or `incognito_off` to change private window protection. It starts on.
         - Run modes: `turbo_on`/`turbo_off` (quick screen checks via Gemini Decision 2, ~150 ms, needs a Gemini key),
           `yolo_on` (no approval popups; optional `minutes`; PowerShell/passwords/payments/permanent deletes still
           ask; resets to Safety Mode when Skyfall restarts), `yolo_off` (Safety Mode), `modes_status`."""
@@ -1127,7 +1130,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             if not res:
                 raise ValueError("Could not reach Skyfall Desktop bridge.")
             return res
-        if action in ("modes_status", "turbo_on", "turbo_off", "yolo_on", "yolo_off"):
+        if action in ("modes_status", "turbo_on", "turbo_off", "incognito_on", "incognito_off", "yolo_on", "yolo_off"):
             payload = {"action": "status" if action == "modes_status" else action}
             if minutes is not None:
                 payload["minutes"] = max(0, min(24 * 60, int(minutes)))

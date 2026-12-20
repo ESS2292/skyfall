@@ -51,9 +51,17 @@ flowchart LR
 | **L3 — Confirmed PowerShell** | `<150 ms` | `0` | Hard-policy command guard + isolated anti-clickjacking approval card before executing any shell command |
 | **L4 — On-Demand Vision Brain** | `~60 ms` capture | Capped | Native Win32 GDI single-monitor capture with server-side UIA password scan + pixel blackout, diff-gating, and hard per-task step/frame/token caps (**0% idle GPU**) |
 
+## Phase 15
+
+- **Incognito Shield** starts on. Skyfall skips page reads, screen captures and text recognition when it detects a private window. The browser helper also checks private tabs before it reads them. Change the switch under **Pro → Visuals** or say “turn off incognito shield.” Password protection stays in place.
+- **Direct video playback** accepts “play rain sounds video by River” or “play River’s latest video.” Skyfall looks up public results without cookies or redirects. It opens a validated video link or falls back to search if the match is unclear or the four-second limit expires. Plain searches skip the lookup. Neither path uses AI tokens.
+- **Trap Shield** checks disguised instructions, fake approvals and attempts to bypass review. It scans hidden text and labels inside open shadow roots. The browser helper checks changes while the tab is visible and reports suspected traps on the next read or inspection. Reload the helper after updating.
+- **Turbo Decision** checks the target, external effects, suspicious instructions, the previous step and match clarity together before a vision click. A suspected trap blocks the click. Risky clicks require approval and unclear matches go back to the planner. With a key configured, Turbo can spend up to 2.2 seconds identifying a missed scroll, zoom or tab request. The Control Panel shows a one-line timing receipt in the notification and Activity.
+- **Shortcut suggestions** appear after a second successful local command or sequence in the session. Say “save shortcut morning” to save the suggested steps, then “morning” to run them. Skyfall skips existing shortcuts, typed secrets and simple commands like “copy.” Suggestions stay in memory until you choose to save one.
+
 ## Key Capabilities
 
-- **New — Six Power-Ups:**
+- **Desktop tools**
   - **Turbo Decision:** one switch routes quick screen checks ("did that click work?", "which of these buttons?") to Google's non-generative **Gemini Decision 2** model — about **120–170 ms** per check and **0 output tokens** — so the big AI is only used for real planning. Needs a Gemini API key; turns on by itself once one is added.
   - **Hidden Webpage Trap Shield:** before any page or screen text reaches the AI, Skyfall strips invisible characters, finds instructions hidden from people (white-on-white, 1px fonts, off-screen boxes, HTML comments) or aimed at the AI (*"ignore previous instructions…"*), removes them, and tells you.
   - **YOLO Mode:** an opt-in no-popups switch next to Safety Mode. PowerShell, passwords, payments, and permanent deletes **always** still ask, `Esc×2` still stops everything, and it resets to Safety Mode whenever Skyfall restarts.

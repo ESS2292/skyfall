@@ -7,6 +7,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { splitCompoundCommand } = require("./parallel-runner");
 
 const SENSITIVE_STEP_RX = /(?:password|secret|api[_-]?key|token|skyfall-pair|atlas_live_|gho_|sk-proj-)/i;
 
@@ -126,13 +127,100 @@ function applyParameterization(steps, parameterize) {
   });
 }
 
+const TRIVIAL_STEP_RX = /^(?:scroll|copy|paste|undo|redo|back|forward|stop|cancel)$/i;
+const SKIP_SUGGESTION_RX = /^(?:type|fill|enter|record|stop recording|save (?:shortcut|workflow)|compile workflow|run|sync|shell)\b|^!|\{\{|(?:passcode|credential|private key|seed phrase|recovery code)/i;
+const SAVE_TIP = 'Tip: You’ve run this twice. Say “save shortcut” followed by a one-word name to use it again.';
+
+function taskKey(steps) {
+  return JSON.stringify(steps.map((step) => step.trim().replace(/\s+/g, " ").toLowerCase()));
+}
+
+function taskSteps(command) {
+  return Array.isArray(command) ? command.map((s) => String(s).trim()) : splitCompoundCommand(command);
+}
+
 class WorkflowStore {
   constructor(userDataDir) {
     this.filePath = path.join(userDataDir, "skyfall-workflows.json");
     fs.mkdirSync(userDataDir, { recursive: true });
     this.workflows = this._load();
+    this.completedTasks = new Set();
+    this.suggestedTasks = new Set();
+    this.recentSteps = [];
+    this.suggestion = null;
     this.recording = null; // { name, steps: [], startedAt }
     this.recentActions = []; // ring buffer of recent successful zero-token commands for 1-click auto-compilation
+  }
+
+  _alreadySaved(steps) {
+    const key = taskKey(steps);
+    return this.workflows.some((wf) => taskKey(wf.steps || []) === key ||
+      (steps.length === 1 && wf.name.toLowerCase() === steps[0].toLowerCase()));
+  }
+
+  noteCompletedCommand(cmd, { ok = true, lane = "L0" } = {}) {
+    const steps = taskSteps(cmd);
+    if (!ok || this.recording || !["L0", "L1", "L2"].includes(lane) || !steps.length || steps.length > 12 ||
+        steps.some((s) => !s || s.length > 2000 || SENSITIVE_STEP_RX.test(s) || SKIP_SUGGESTION_RX.test(s)) ||
+        (steps.length === 1 && TRIVIAL_STEP_RX.test(steps[0])) || this._alreadySaved(steps)) {
+      this.recentSteps.length = 0;
+      return;
+    }
+
+    // A batch counts as one task. For separate commands, prefer the longest repeated
+    // sequence ending here. Two occurrences must use distinct steps.
+    const key = taskKey(steps);
+    let candidate = steps;
+    if (steps.length === 1) {
+      const history = this.recentSteps;
+      history.push(steps[0]);
+      if (history.length > 32) history.shift();
+      const keys = history.map((step) => taskKey([step]));
+      for (let n = Math.min(12, Math.floor(history.length / 2)); n >= 2; n--) {
+        const tail = keys.slice(-n);
+        if (new Set(tail).size === 1) continue;
+        const starts = keys.slice(0, keys.length - 2 * n + 1);
+        if (starts.some((_, i) => tail.every((k, j) => k === keys[i + j]))) {
+          candidate = history.slice(-n);
+          if (n * 2 === history.length) history.length = 0;
+          break;
+        }
+      }
+    } else {
+      this.recentSteps.length = 0;
+    }
+
+    const repeated = this.completedTasks.has(key);
+    this.completedTasks.add(key);
+    if (candidate === steps && !repeated) return;
+    const candidateKey = taskKey(candidate);
+    if (candidate !== steps) this.suggestedTasks.add(key);
+    if (this.suggestedTasks.has(candidateKey) || this._alreadySaved(candidate)) return;
+    this.suggestedTasks.add(candidateKey);
+    this.suggestion = { key, steps: candidate, shown: false };
+  }
+
+  getSaveSuggestion(cmd) {
+    const pending = this.suggestion;
+    if (!pending || pending.shown || pending.key !== taskKey(taskSteps(cmd)) || this._alreadySaved(pending.steps)) return null;
+    pending.shown = true;
+    return SAVE_TIP;
+  }
+
+  saveSuggestedShortcut(name) {
+    const clean = String(name || "").trim().toLowerCase();
+    if (!/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,63}$/u.test(clean)) {
+      return { ok: false, reply: "Choose a one-word name for your shortcut." };
+    }
+    if (this.workflows.some((wf) => wf.name.toLowerCase() === clean)) {
+      return { ok: false, reply: "That shortcut already exists. Choose another name." };
+    }
+    if (!this.suggestion?.shown || this._alreadySaved(this.suggestion.steps)) {
+      return { ok: false, reply: "There’s no repeated task waiting to be saved." };
+    }
+    const workflow = this.saveWorkflow({ name: clean, steps: this.suggestion.steps });
+    this.suggestion = null;
+    return { ok: true, workflow: workflow.name, reply: `Saved “${clean}”. Say “${clean}” to run it.` };
   }
 
   recordRecentAction(stepText, { lane = "L0", ok = true } = {}) {

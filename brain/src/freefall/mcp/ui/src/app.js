@@ -90,6 +90,7 @@ const toggleGlow = $("toggle-glow");
 const togglePill = $("toggle-pill");
 const toggleReadOnly = $("toggle-readonly");
 const toggleTurbo = $("toggle-turbo");
+const toggleIncognito = $("toggle-incognito");
 const toggleYolo = $("toggle-yolo");
 const turboDesc = $("turbo-desc");
 const yoloDesc = $("yolo-desc");
@@ -425,6 +426,7 @@ function renderStatus() {
 }
 
 function renderVisuals() {
+  toggleIncognito.checked = state.status?.incognitoShield !== false;
   const v = state.visuals || {};
   toggleGlow.checked = v.edgeGlow !== false;
   togglePill.checked = v.statusPill !== false;
@@ -766,7 +768,7 @@ function renderActivity() {
     sub.className = "row-sub";
     const stamp = formatRelativeTime(item.at);
     const statusText = item.ok === false ? "Blocked" : "";
-    sub.textContent = [item.detail && item.detail !== item.action ? item.detail : "", statusText, stamp]
+    sub.textContent = [item.receipt || (item.detail !== item.action ? item.detail : ""), statusText, stamp]
       .filter(Boolean)
       .join(" · ");
 
@@ -777,7 +779,8 @@ function renderActivity() {
     ms.className = "latency";
     ms.textContent = typeof item.elapsedMs === "number" ? `${Math.round(item.elapsedMs)} ms` : "—";
 
-    row.append(main, ms);
+    row.append(main);
+    if (!item.receipt) row.append(ms);
     activityList.appendChild(row);
   }
 }
@@ -834,7 +837,11 @@ async function runToolAction(toolName, args, fallbackSummary) {
     const metaParts = [];
     if (data.lane) metaParts.push(String(data.lane));
     if (typeof data.elapsedMs === "number") metaParts.push(`${Math.round(data.elapsedMs)} ms`);
-    showToast(String(msg), { ok: !failed, meta: metaParts.join(" · ") });
+    showToast(String(msg), { ok: !failed, meta: data.receipt || metaParts.join(" · ") });
+    if (typeof data.incognitoShield === "boolean") {
+      state.status = { ...state.status, incognitoShield: data.incognitoShield };
+      renderVisuals();
+    }
 
     if (Array.isArray(data.remainingTabs)) {
       state.tabs = data.remainingTabs;
@@ -1148,6 +1155,17 @@ if (toggleReadOnly) {
     );
   });
 }
+
+toggleIncognito.addEventListener("change", async () => {
+  toggleIncognito.disabled = true;
+  const on = toggleIncognito.checked;
+  try {
+    await runToolAction("skyfall_os", { action: on ? "incognito_on" : "incognito_off" }, `Incognito Shield is ${on ? "on" : "off"}.`);
+  } finally {
+    toggleIncognito.disabled = false;
+    renderVisuals();
+  }
+});
 
 if (toggleTurbo) {
   toggleTurbo.addEventListener("change", () => {

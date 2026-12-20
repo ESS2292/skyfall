@@ -68,6 +68,12 @@ function classifyPowerUpCommand(rawText) {
     return { lane: "L0", kind: "notes_clear" };
   }
 
+  m = /^(?:(?:turn|switch)\s+(on|off)\s+(?:the\s+)?incognito shield|incognito shield (on|off)|(enable|disable) (?:the )?incognito shield)$/i.exec(text);
+  if (m) return { lane: "L0", kind: "run_mode", mode: "incognito", on: /^(?:on|enable)$/i.test(m[1] || m[2] || m[3]) };
+
+  m = /^save shortcut(?:\s+(.+))?$/i.exec(text);
+  if (m) return { lane: "L0", kind: "save_shortcut", name: m[1] || "" };
+
   // ---- Turbo Decision ----
   const turboWord = "turbo(?:\\s+decision)?(?:\\s+mode)?";
   if (new RegExp(`^(?:turn\\s+on|enable|start|activate|switch\\s+on|use|go)\\s+${turboWord}$|^${turboWord}\\s+on$`, "i").test(text)) {

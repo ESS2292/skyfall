@@ -34,6 +34,7 @@ const DEFAULT_SETTINGS = {
   targetApp: null,
   displayTarget: "auto", // "auto" | display id
   privacyShield: true,
+  incognitoShield: true,
   customBlockedApps: [],
   shellLaneEnabled: true,
   smartRouting: true,

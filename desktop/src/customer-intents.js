@@ -12,6 +12,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { parseYouTubeIntent, videoSearchUrl } = require("./youtube-resolver");
 
 const LEADING_POLITE_PATTERNS = [
   /^(?:hey\s+skyfall|ok(?:ay)?\s+skyfall|yo\s+skyfall|hi\s+skyfall|skyfall)[,:\s]+/i,
@@ -225,7 +226,7 @@ const KNOWN_SITES = {
 const SEARCH_ENGINES = {
   youtube: {
     label: "YouTube",
-    buildUrl: (q) => `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+    buildUrl: videoSearchUrl,
   },
   google: {
     label: "Google",
@@ -289,6 +290,16 @@ const GOOGLE_PRODUCT_WORDS = new Set([
 function classifySearchIntent(normalizedText) {
   const s = String(normalizedText || "").trim();
   if (!s) return null;
+
+  const video = parseYouTubeIntent(s);
+  if (video) {
+    const { query } = video;
+    const engine = SEARCH_ENGINES.youtube;
+    return {
+      url: engine.buildUrl(query), label: `${engine.label} search for "${query}"`, query, site: engine.label,
+      ...(video.kind === "search" ? {} : { videoIntent: video }),
+    };
+  }
 
   // 1) Compound: "open <site> and search/look for/find <query>"
   const compound = /^(?:open|go\s+to|launch)\s+(youtube|google|github|reddit|amazon|wikipedia|bing|duckduckgo|google\s+maps|maps|x|twitter)\s+and\s+(?:search(?:\s+for)?|look\s+(?:up|for)|find)\s+(.+)$/i.exec(s);

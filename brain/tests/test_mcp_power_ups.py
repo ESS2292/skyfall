@@ -43,6 +43,8 @@ def test_power_ups_route_to_desktop_bridge():
                     {"action": "notes", "notes": [{"text": "Not accurate", "near": "GDP grew 9%", "kind": "false"}]},
                 ),
                 await server.call_tool("skyfall_browser", {"action": "read_clean", "max_chars": 20000}),
+                await server.call_tool("skyfall_os", {"action": "incognito_off"}),
+                await server.call_tool("skyfall_os", {"action": "incognito_on"}),
             ]
 
         assert calls[0] == ("/v1/organize", {"action": "clean", "target": "desktop"}, "POST")
@@ -56,6 +58,8 @@ def test_power_ups_route_to_desktop_bridge():
         assert len(calls[6][1]["steps"]) == 2
         assert calls[7][1]["notes"][0]["near"] == "GDP grew 9%"
         assert calls[8] == ("/v1/browser", {"action": "read_clean", "maxChars": 20000}, "POST")
+        assert calls[9] == ("/v1/modes", {"action": "incognito_off"}, "POST")
+        assert calls[10] == ("/v1/modes", {"action": "incognito_on"}, "POST")
 
         for res in results:
             blocks = res[0] if isinstance(res, tuple) else res

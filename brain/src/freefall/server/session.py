@@ -32,6 +32,7 @@ from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
+from ..decide.gemini_decisions import navigation_options
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
@@ -289,6 +290,7 @@ class Session:
         self.acting = False
         self.acting_owner = None
         self.current = None
+        self.turbo_intent_id = None
         self.stopping = False
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
@@ -960,6 +962,8 @@ class Session:
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
                 data = self.describe(t)
+                if t.id == self.turbo_intent_id:
+                    data["turboIntent"] = True
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -1093,6 +1097,12 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
+    def _planner(self, provider=None, decider=None, routine=None):
+        self.require_key(provider or self.cfg.provider)
+        if scripted(provider or self.cfg.provider) and not self.scripted_ok(self.mode):
+            raise DryRunOnly()
+        return self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+
     async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -1102,6 +1112,7 @@ class Session:
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         routine = None
+        classifier = None
         if user and key is None and provider is None:
             routine = routines.match(self.routines, text)
             if routine and (
@@ -1121,15 +1132,14 @@ class Session:
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
-        self.require_key(provider or self.cfg.provider)
-        # A scripted planner (fake:demo and friends) replays fixed clicks and
-        # keys without looking at the screen: never let them reach a real app.
-        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
-            raise DryRunOnly()
+            if user and decider is None and (mode or self.mode) != "guide" and navigation_options(text):
+                candidate = get_decider(self.cfg.decider, self.cfg)
+                if getattr(candidate, "turbo_ready", False) is True:
+                    classifier = candidate
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+            b = None if classifier else self._planner(provider, decider, routine)
         except Exception:
             self.mode = previous
             raise
@@ -1141,9 +1151,8 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
-            b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        self.turbo_intent_id = None
+        self.job = asyncio.create_task(self.plan(b, t, routine, classifier=classifier))
         return self.describe(t)
 
     def note_frames_held(self, reason):
@@ -1224,13 +1233,29 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
-    async def plan(self, b, t, routine=None):
+    async def plan(self, b, t, routine=None, *, classifier=None):
         candidate = None
         try:
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
+                # Stay inside the cancellable task. Stop and privacy events must
+                # remain responsive while the optional classification runs.
+                if classifier is not None:
+                    phrase = await classifier.classify_navigation(t.title)
+                    if self.stopping or self.guard_tripped():
+                        raise asyncio.CancelledError
+                    intent = instant.match(phrase, platform=self.platform) if phrase else None
+                    if intent and intent.kind in ("scroll", "press"):
+                        self.turbo_intent_id = t.id
+                        return await self.run_instant(t, intent)
+                    b = self._planner()
+                if (
+                    not routine and t.id in self.user_tasks and self.private_capture
+                    and "routines" in self.capabilities and not b.cfg.guide
+                ):
+                    b.recording = Recording(t.title, self.target_app)
                 self.planning = b
                 try:
                     if routine is None:
@@ -1363,8 +1388,15 @@ class Session:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
-                await b.raw(lines)
+                await b.raw(lines, task=t.title if intent.kind == "click" else "Direct commands")
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                if failed and failed[0].extra.get("replan") and intent.kind == "click":
+                    if self.stopping or self.guard_tripped():
+                        raise asyncio.CancelledError
+                    planner = self._planner(decider=decider)
+                    planner.feedback.extend(b.feedback)
+                    status = "replan"
+                    return await self.plan(planner, t)
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
                 # point is over a part that does not scroll, or the app
@@ -1417,7 +1449,7 @@ class Session:
             status = "error"
             await self.task_crashed(t, exc)
         finally:
-            if self.telemetry:
+            if self.telemetry and status != "replan":
                 self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None

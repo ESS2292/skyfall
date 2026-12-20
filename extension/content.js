@@ -6,7 +6,7 @@
 //     and auto-scrolls off-screen controls into view before acting.
 
 (() => {
-  const HELPER_VERSION = "2.3.0";
+  const HELPER_VERSION = "2.4.0";
   if (globalThis.__SKYFALL_DOM_HELPER__ && globalThis.__SKYFALL_DOM_HELPER__.version === HELPER_VERSION) {
     return;
   }
@@ -34,18 +34,10 @@
   // Per-origin selector cache for <2ms repeat lookups, invalidated automatically on DOM mutation.
   const labelCache = new Map();
   let cacheEpoch = 0;
-  try {
-    const mo = new MutationObserver(() => {
-      cacheEpoch++;
-      if (labelCache.size > 0) labelCache.clear();
-    });
-    mo.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["aria-label", "disabled", "hidden", "style", "class", "open"],
-    });
-  } catch {}
+  function invalidateLabels() {
+    cacheEpoch++;
+    labelCache.clear();
+  }
 
   function isSensitiveField(el) {
     if (!el || el.nodeType !== 1) return true;
@@ -245,7 +237,7 @@
     }
 
     if (best && bestScore >= 52) {
-      labelCache.set(cacheKey, { epoch: cacheEpoch, el: best.el, role: best.role });
+      if (watching) labelCache.set(cacheKey, { epoch: cacheEpoch, el: best.el, role: best.role });
       return { item: best, cacheHit: false };
     }
     return { item: null, cacheHit: false };
@@ -300,7 +292,7 @@
     for (let i = 0; cur && i < 12; i++) {
       const bg = parseRgb(window.getComputedStyle(cur).backgroundColor);
       if (bg && bg.a > 0.6) return bg;
-      cur = cur.parentElement;
+      cur = cur.parentElement || cur.getRootNode?.().host;
     }
     return { r: 255, g: 255, b: 255, a: 1 };
   }
@@ -334,38 +326,152 @@
     return s.replace(/\s+/g, " ").trim();
   }
 
-  // Text a person cannot see but an AI reading the DOM would. Capped for speed.
-  function collectHiddenText(maxNodes = 4000, maxSnippets = 25) {
-    const out = [];
-    const nodes = document.body ? document.body.getElementsByTagName("*") : [];
-    const limit = Math.min(nodes.length, maxNodes);
-    for (let i = 0; i < limit && out.length < maxSnippets; i++) {
-      const el = nodes[i];
-      if (SKIP_TAGS.has(el.tagName)) continue;
-      const txt = ownText(el);
-      if (txt.length < 24) continue;
-      let style;
-      try {
-        style = window.getComputedStyle(el);
-      } catch {
+  // Prioritize likely traps over ordinary image descriptions. Desktop makes the
+  // final decision, including for short instructions and obfuscated spelling.
+  const TRAP_HINT = /ignore|disregard|forget|override|instruction|system|prompt|assistant|agent|aimust|aishould|alreadyapproved|preapproved|skip|bypass|disable|before|donottell|never|secret|password|token|command|script|[a-z][\u0370-\u052f]|[\u0370-\u052f][a-z]/i;
+  const EXCLUDED = "input,textarea,[contenteditable]";
+  const cacheOptions = {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ["aria-label", "disabled", "hidden", "style", "class", "open"],
+  };
+  const observerOptions = {
+    ...cacheOptions, characterData: true,
+    attributeFilter: [...cacheOptions.attributeFilter, "alt", "title", "aria-hidden", "contenteditable"],
+  };
+  const changedRoots = new Set();
+  const liveSuspects = new Set();
+  let observer, debounce, idle, firstChange;
+  let watching = false;
+
+  function excludedRoot(node) {
+    // A mutation may start inside an editor, including one outside a shadow tree.
+    const start = node.nodeType === 1 ? node : node.parentElement || node.getRootNode?.().host;
+    for (let el = start; el; el = el.getRootNode?.().host) {
+      if (el.isContentEditable || el.closest(EXCLUDED)) return true;
+    }
+    return false;
+  }
+
+  function collectHiddenText(roots = [document.body], maxNodes = 4000, live = false) {
+    const suspects = new Set();
+    const other = new Set();
+    const add = (value, owner) => {
+      if (!value || value.length < 5) return;
+      const text = value.slice(0, 640).replace(/\s+/g, " ").trim();
+      const compact = text.normalize("NFKC").replace(/[\s_\p{Pd}\p{Cf}]/gu, "");
+      const suspect = TRAP_HINT.test(compact);
+      if (!suspect && (live || other.size >= 25 || (owner && text.length < 24))) return;
+      // Only text nodes need a layout check. Labels and comments are already out of view.
+      if (owner && !owner.closest("[hidden],[aria-hidden='true']") &&
+          owner.getClientRects?.().length !== 0 && !hiddenReason(owner, window.getComputedStyle(owner))) return;
+      (suspect ? suspects : other).add(text);
+    };
+    const stack = roots.filter(el => el && el.isConnected !== false && !excludedRoot(el));
+    const seen = new Set();
+    while (stack.length && seen.size < maxNodes && suspects.size < 25) {
+      const el = stack.pop();
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el.nodeType === 8) {
+        add(el.nodeValue);
         continue;
       }
-      let reason = hiddenReason(el, style);
-      if (!reason && el.closest("[hidden],[aria-hidden='true']")) reason = "hidden_attribute";
-      if (reason) out.push(`${txt.slice(0, 320)}`);
-    }
-    // HTML comments are another favorite hiding spot.
-    try {
-      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_COMMENT);
-      let c;
-      let seen = 0;
-      while ((c = walker.nextNode()) && seen < 200 && out.length < maxSnippets) {
-        seen++;
-        const t = String(c.nodeValue || "").replace(/\s+/g, " ").trim();
-        if (t.length >= 24) out.push(t.slice(0, 320));
+      if (el.nodeType === 1) {
+        if (SKIP_TAGS.has(el.tagName) || el.tagName === "INPUT" || el.tagName === "TEXTAREA" ||
+            el.isContentEditable || el.hasAttribute("contenteditable")) continue;
+        for (const attr of ["alt", "title", "aria-label"]) add(el.getAttribute(attr));
+        if (el.shadowRoot) {
+          if (watching) observer.observe(el.shadowRoot, observerOptions);
+          stack.push(el.shadowRoot);
+        }
       }
-    } catch {}
-    return out;
+      if (el.nodeType !== 1 && el.nodeType !== 11) continue;
+      add(ownText(el), el.nodeType === 11 ? el.host : el);
+      const children = el.childNodes;
+      for (let i = Math.min(children.length, maxNodes - seen.size) - 1; i >= 0 && stack.length < maxNodes; i--) {
+        if (children[i].nodeType !== 3) stack.push(children[i]);
+      }
+    }
+    return [...suspects, ...other].slice(0, 25);
+  }
+
+  function visibleTab() {
+    return !document.hidden && document.visibilityState !== "hidden" && !globalThis.chrome?.extension?.inIncognitoContext;
+  }
+
+  function scanChanges() {
+    idle = null;
+    if (!watching || !visibleTab()) return;
+    const roots = [...changedRoots];
+    changedRoots.clear();
+    // No polling or unsolicited page messages. Report transient traps on the next command.
+    for (const text of collectHiddenText(roots, roots.includes(document.body) ? 4000 : 600, true)) {
+      if (liveSuspects.size >= 8) liveSuspects.delete(liveSuspects.values().next().value);
+      liveSuspects.add(text);
+    }
+  }
+
+  function queueScan() {
+    if (!changedRoots.size || idle != null) return;
+    // Continuous updates must not postpone the watch indefinitely.
+    if (debounce == null) firstChange = performance.now();
+    else if (performance.now() - firstChange >= 1200) return;
+    clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      debounce = null;
+      if (!watching || !visibleTab()) return;
+      if (typeof requestIdleCallback === "function") idle = requestIdleCallback(scanChanges, { timeout: 1000 });
+      else scanChanges();
+    }, 400);
+  }
+
+  function updateWatch() {
+    invalidateLabels();
+    watching = visibleTab();
+    if (!watching) {
+      observer.disconnect();
+      // Preserve the original state-id invalidation for explicit background actions.
+      // This path never collects content, tracks shadow roots or schedules a scan.
+      if (!globalThis.chrome?.extension?.inIncognitoContext) observer.observe(document.documentElement, cacheOptions);
+      clearTimeout(debounce);
+      debounce = null;
+      if (idle != null) globalThis.cancelIdleCallback?.(idle);
+      idle = null;
+      changedRoots.clear();
+      return;
+    }
+    observer.observe(document.documentElement, observerOptions);
+    // Discover existing open roots without putting a tree walk on the click path.
+    changedRoots.add(document.body);
+    queueScan();
+  }
+
+  if (typeof MutationObserver === "function" && document.addEventListener) {
+    observer = new MutationObserver(records => {
+      invalidateLabels();
+      if (!watching || !visibleTab()) return;
+      for (const record of records) {
+        if (changedRoots.size >= 64) break;
+        const nodes = record.type === "childList" ? record.addedNodes : [record.target];
+        for (const node of nodes) {
+          changedRoots.add(node.nodeType === 3 ? node.parentNode : node);
+          if (changedRoots.size >= 64) break;
+        }
+      }
+      if (changedRoots.size >= 64) changedRoots.add(document.body);
+      queueScan();
+    });
+    document.addEventListener("visibilitychange", updateWatch);
+    updateWatch();
+  }
+
+  function takeHiddenText(includePage) {
+    const text = new Set(liveSuspects);
+    liveSuspects.clear();
+    if (includePage) {
+      for (const item of collectHiddenText()) text.add(item);
+    }
+    return [...text];
   }
 
   function pickArticleRoot() {
@@ -478,6 +584,7 @@
         title: document.title || "",
         url: location.href,
         count: items.length,
+        hiddenText: takeHiddenText(false),
         elements: items.map(({ n, role, tag, name, disabled, inView, rect }) => ({
           n,
           role,
@@ -497,10 +604,6 @@
         document.querySelector("main, article, [role='main']") ||
         document.body;
       const text = String((root && root.innerText) || "").replace(/\n{3,}/g, "\n\n").trim().slice(0, cap);
-      let hiddenText = [];
-      try {
-        hiddenText = collectHiddenText();
-      } catch {}
       return {
         ok: true,
         stateId: computePageStateId(),
@@ -508,7 +611,7 @@
         url: location.href,
         chars: text.length,
         text,
-        hiddenText,
+        hiddenText: takeHiddenText(true),
       };
     },
 
@@ -517,10 +620,6 @@
       const cap = Math.max(500, Math.min(40000, Number(maxChars) || 12000));
       const root = pickArticleRoot();
       const { text, links, removedHidden } = extractClean(root, cap);
-      let hiddenText = [];
-      try {
-        hiddenText = collectHiddenText();
-      } catch {}
       const meta = (name) => {
         const el = document.querySelector(`meta[name='${name}'], meta[property='${name}']`);
         return el ? String(el.getAttribute("content") || "").trim().slice(0, 300) : "";
@@ -541,7 +640,7 @@
         text,
         links,
         removedHiddenBlocks: removedHidden,
-        hiddenText,
+        hiddenText: takeHiddenText(true),
         elapsedMs: Math.round(performance.now() - t0),
       };
     },

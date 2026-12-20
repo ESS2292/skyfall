@@ -140,6 +140,7 @@ class AuditLedger {
       action: redactAuditText(entry.action, 96),
       ok: Boolean(entry.ok !== false),
       elapsedMs: Math.max(0, Math.round(Number(entry.elapsedMs) || 0)),
+      ...(entry.receipt ? { receipt: redactAuditText(entry.receipt, 96) } : {}),
       tokens: Math.max(0, Math.round(Number(entry.tokens) || 0)),
       detail: redactAuditText(entry.detail, 120),
     };

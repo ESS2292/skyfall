@@ -122,6 +122,8 @@ function isSafeInstantRoute(rawCandidate, route, { shortcutDirs = null } = {}) {
   }
 
   if (kind === "open") {
+    // Playback can take four seconds. The fast hook stops listening after 2.4 seconds.
+    if (route.videoIntent) return false;
     const t = String(route.target || "").trim();
     if (!t) return false;
     if (!/^https?:\/\//i.test(t) && !/^mailto:/i.test(t) && NON_DOMAIN_FILE_EXT_RX.test(t)) {
@@ -197,6 +199,7 @@ function isSafeInstantRoute(rawCandidate, route, { shortcutDirs = null } = {}) {
     "coach_control",
     "notes_clear",
     "run_mode",
+    "save_shortcut",
   ]);
   return ALLOWED_KINDS.has(kind);
 }

@@ -111,6 +111,8 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
             # the send: it was never sent, so the replay neither moves on nor
             # counts it as done.
             return RunResult("stopped")
+        if timing.extra.get("replan") and not _halted(session, brain):
+            return None
         if brain.killswitch.stopped or timing.extra.get("verdict") not in ("allow", "confirm"):
             return RunResult("stopped", "routine action refused")
         if error and _halted(session, brain):
@@ -135,7 +137,7 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
 
 
 def handoff(brain, routine: Routine) -> str:
-    completed = sum(not t.extra.get("error") for t in brain.timings)
+    completed = sum(not t.extra.get("error") and t.extra.get("verdict") != "deny" for t in brain.timings)
     step = routine.steps[completed]
     label = f" Next target (untrusted app text): {step.role} {step.label!r}." if step.label else ""
     return (
