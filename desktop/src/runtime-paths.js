@@ -44,6 +44,17 @@ function resolveNativeHostExe({ resourcesPath = process.resourcesPath } = {}) {
   return null;
 }
 
+function resolveHookExe({ resourcesPath = process.resourcesPath } = {}) {
+  const res = getResourcesRoot(resourcesPath);
+  if (res) {
+    const p = path.join(res, "native", "skyfall-hook.exe");
+    if (fs.existsSync(p)) return p;
+  }
+  const devExe = path.join(getRepoRoot(), "native", "skyfall-hook", "skyfall-hook.exe");
+  if (fs.existsSync(devExe)) return devExe;
+  return null;
+}
+
 function resolvePythonExe({ brainDir = null, resourcesPath = process.resourcesPath } = {}) {
   if (process.env.SKYFALL_PYTHON_EXE && fs.existsSync(process.env.SKYFALL_PYTHON_EXE)) {
     return process.env.SKYFALL_PYTHON_EXE;
@@ -96,12 +107,15 @@ function ensureAntigravityPluginInstalled({
 
   const hooksPath = path.join(pluginDst, "hooks.json");
   const hookScriptDst = path.join(pluginDst, "hooks", "fast_dispatch.py");
+  const hookExeSrc = process.platform === "win32" ? resolveHookExe() : null;
+  const hookExeDst = path.join(pluginDst, "hooks", "skyfall-hook.exe");
   let needsInstall = Boolean(
     force ||
       !fs.existsSync(mcpPath) ||
       !fs.existsSync(path.join(pluginDst, "plugin.json")) ||
       !fs.existsSync(hooksPath) ||
-      !fs.existsSync(hookScriptDst)
+      !fs.existsSync(hookScriptDst) ||
+      (hookExeSrc && !fs.existsSync(hookExeDst))
   );
   if (!needsInstall) {
     try {
@@ -153,6 +167,15 @@ function ensureAntigravityPluginInstalled({
     const d = path.join(pluginDst, relDst);
     if (fs.existsSync(s)) fs.copyFileSync(s, d);
   }
+  let hasHookExe = false;
+  if (hookExeSrc && fs.existsSync(hookExeSrc)) {
+    try {
+      fs.copyFileSync(hookExeSrc, hookExeDst);
+      hasHookExe = true;
+    } catch {
+      hasHookExe = fs.existsSync(hookExeDst);
+    }
+  }
 
   const resolvedPy = pythonExe && fs.existsSync(pythonExe) ? pythonExe : "python";
   const mcpConfig = {
@@ -166,7 +189,10 @@ function ensureAntigravityPluginInstalled({
   };
   fs.writeFileSync(mcpPath, JSON.stringify(mcpConfig, null, 2) + "\n", { encoding: "utf8" });
 
-  const hookCmd = resolvedPy.includes(" ") ? `"${resolvedPy}" -S ./hooks/fast_dispatch.py` : `${resolvedPy} -S ./hooks/fast_dispatch.py`;
+  const pyHookCmd = resolvedPy.includes(" ") ? `"${resolvedPy}" -S ./hooks/fast_dispatch.py` : `${resolvedPy} -S ./hooks/fast_dispatch.py`;
+  const hookCmd = hasHookExe
+    ? (hookExeDst.includes(" ") ? `"${hookExeDst}"` : hookExeDst)
+    : pyHookCmd;
   const hooksConfig = {
     "skyfall-instant-dispatch": {
       SessionStart: [
@@ -194,6 +220,7 @@ module.exports = {
   getRepoRoot,
   getResourcesRoot,
   resolveExtensionDir,
+  resolveHookExe,
   resolveNativeHostExe,
   resolvePluginSrcDir,
   resolvePythonExe,

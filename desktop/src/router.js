@@ -290,7 +290,11 @@ function classifyCursorPointCommand(rawText) {
     if (val) return { lane: "L1", kind: "cursor_point", action: "type", text: val };
   }
 
-  if (/^(?:click|press|tap|activate)\s+(?:on\s+)?(?:this|here|that\s+one|under\s+(?:the\s+|my\s+)?cursor)$/i.test(trimmed)) {
+  if (
+    /^(?:click|press|tap|activate|open|play|launch|select)\s+(?:on\s+)?(?:this|here|that\s+one|under\s+(?:the\s+|my\s+)?(?:cursor|mouse|pointer))$/i.test(trimmed) ||
+    /^(?:open|play|click|tap|select)\s+this\s+(?:video|link|item|card|post|button|result|article|image|song|track|tab|file)$/i.test(trimmed) ||
+    /^(?:open|play|click|press|tap|select|activate)\s+(?:the\s+.+?\s+|what(?:ever)?\s+)(?:that\s+|which\s+)?(?:(?:my|the)\s+(?:cursor|mouse|pointer)\s+is\s+(?:on|over|at|hovering(?:\s+over|\s+on)?|pointing(?:\s+at|\s+to)?)|i(?:'m|\s+am)\s+(?:pointing|hovering)\s+(?:at|over|on|to))$/i.test(trimmed)
+  ) {
     return { lane: "L1", kind: "cursor_point", action: "press" };
   }
   if (/^(?:focus|select)\s+(?:this|here|under\s+(?:the\s+|my\s+)?cursor)$/i.test(trimmed)) {

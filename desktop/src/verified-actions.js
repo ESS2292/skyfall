@@ -118,6 +118,8 @@ async function waitForMatchingWindow({
 }) {
   if (!uia || typeof uia.windows !== "function") return null;
   const deadline = Date.now() + Math.max(50, timeoutMs);
+  let step = 0;
+  const fastSchedule = [12, 20, 32, 48];
   while (true) {
     try {
       const res = await uia.windows({ selfPid, includeMinimized: true });
@@ -132,7 +134,9 @@ async function waitForMatchingWindow({
       if (hit) return hit;
     } catch {}
     if (Date.now() >= deadline) break;
-    await sleep(intervalMs);
+    const waitMs = step < fastSchedule.length ? Math.min(intervalMs, fastSchedule[step]) : intervalMs;
+    step++;
+    await sleep(waitMs);
   }
   return null;
 }
@@ -215,18 +219,35 @@ async function executeVerifiedOpen(
       extensionConnected &&
       hasVisiblePreferredBrowser
     ) {
+      const preferredWin = beforeWins.find((w) => {
+        const p = String(w.appName || "").toLowerCase();
+        return preferredBrowser ? p === preferredBrowser : p === "chrome";
+      });
       let extRes = null;
-      try {
-        extRes = await extensionBridge.request("tabs.open", { url: plan.url, active: true }, 2500);
-      } catch {}
-      // Backward-compatible fallback if the live loaded extension has not yet reloaded `tabs.open`
+      if (!extensionBridge._tabsOpenUnsupported) {
+        try {
+          extRes = await extensionBridge.request("tabs.open", { url: plan.url, active: true }, 2500);
+          if (extRes && !extRes.ok && /Unknown method/i.test(String(extRes.error || ""))) {
+            extensionBridge._tabsOpenUnsupported = true;
+          }
+        } catch {}
+      }
+      // Backward-compatible single-hop fast path if the live loaded extension uses `tabs.goto`
       if (!extRes || !extRes.ok) {
         try {
           extRes = await extensionBridge.request("tabs.goto", { url: plan.url, newTab: true }, 2500);
         } catch {}
       }
       if (extRes && extRes.ok) {
-        const fg = await focusBrowserOnScreen(uia, preferredBrowser || "chrome", selfPid);
+        let fg = null;
+        if (preferredWin && preferredWin.hwnd && uia && typeof uia.focusApp === "function") {
+          try {
+            fg = await uia.focusApp({ hwnd: preferredWin.hwnd, query: preferredBrowser || "chrome", selfPid });
+          } catch {}
+        }
+        if (!fg || !fg.ok) {
+          fg = await focusBrowserOnScreen(uia, preferredBrowser || "chrome", selfPid);
+        }
         const fgConfirmed = !uia || Boolean(fg && fg.ok && Number(fg.hwnd || 0) > 0);
         if (fgConfirmed) {
           return {

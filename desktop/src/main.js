@@ -54,6 +54,7 @@ const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = requir
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
+const { PreInvokeCoordinator } = require("./preinvoke-fast");
 const { classifyCommand, isRiskyControlName } = require("./router");
 const {
   executeVerifiedOpen,
@@ -168,6 +169,7 @@ let lastEscTapAt = 0;
 let isBusy = false;
 let brainTaskActive = false;
 let pendingL4Metric = null;
+const preInvokeCoordinator = new PreInvokeCoordinator();
 
 function finalizePendingL4Metric(ok, detailOverride = "") {
   if (!pendingL4Metric || pendingL4Metric.recorded) return;
@@ -1420,8 +1422,26 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     // Cursor-Context Pointing ("click this", "read this", "what is this", "focus here", 'type "hi" here')
     // Uses the user's own mouse pointer purely as a target hint without moving it for normal commands.
     if (route.kind === "cursor_point") {
-      const probe = uia ? await uia.atCursor({ action: "inspect", selfPid: process.pid }) : { ok: false, error: "uia_unavailable" };
-      if (!probe || !probe.ok || !probe.hit) {
+      const isPreviewOrRead =
+        route.action === "read" || route.action === "highlight" || activeMode === "guide" || activeMode === "dry-run";
+      const singlePassAction = isPreviewOrRead
+        ? "inspect"
+        : route.action === "press"
+          ? (cfg.confirmations !== false ? "press_if_safe" : "press")
+          : route.action;
+
+      const probe = uia
+        ? await uia.atCursor({ action: singlePassAction, text: route.text || "", selfPid: process.pid })
+        : { ok: false, error: "uia_unavailable" };
+
+      if (probe && probe.error === "password_field_blocked") {
+        const msg = "Blocked by Privacy Shield: your cursor is over a password field.";
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "password_field_blocked" });
+        return { ok: false, lane: "L1", error: "password_field_blocked" };
+      }
+
+      if (!probe || (!probe.ok && probe.error !== "element_disabled") || !probe.hit) {
         const msg = `Nothing interactive found under your cursor (${(probe && probe.error) || "empty"}).`;
         sendBar({ type: "say", text: msg });
         recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: (probe && probe.error) || "no_hit" });
@@ -1435,7 +1455,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: false, lane: "L1", error: "password_field_blocked" };
       }
 
-      if (route.action === "read" || route.action === "highlight" || activeMode === "guide" || activeMode === "dry-run") {
+      if (isPreviewOrRead) {
         if (hit.rect) {
           sendOverlay({ kind: "spotlight", rect: hit.rect, label: `${hit.role}: "${hit.title || hit.text || "element"}"` });
         }
@@ -1462,7 +1482,8 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: true, lane: "L1", hit, appName: probe.appName, windowTitle: probe.windowTitle, hwnd: probe.hwnd, text: preview };
       }
 
-      if (route.action === "press" && isRiskyControlName(hit.title) && cfg.confirmations !== false) {
+      let actRes = probe;
+      if (probe.actError === "risky_requires_confirm" || (route.action === "press" && !probe.acted && isRiskyControlName(hit.title) && cfg.confirmations !== false)) {
         const ok = await requestLocalApproval({
           summary: `Click "${hit.title}" (${hit.role}) under cursor in ${probe.appName || "this app"}`,
           appLabel: probe.appName || "Active App",
@@ -1471,22 +1492,20 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           sendBar({ type: "say", text: `Cancelled clicking "${hit.title}".` });
           return { ok: false, lane: "L1", error: "denied" };
         }
+        actRes = await uia.atCursor({
+          action: "press",
+          x: probe.x,
+          y: probe.y,
+          selfPid: process.pid,
+        });
       }
-
-      const actRes = await uia.atCursor({
-        action: route.action,
-        text: route.text || "",
-        x: probe.x,
-        y: probe.y,
-        selfPid: process.pid,
-      });
 
       let finalOk = Boolean(actRes && actRes.ok && actRes.acted);
       let finalVia = (actRes && actRes.via) || "ax-cursor";
 
-      // If a web canvas or custom control lacks a UIA invoke pattern in Drive mode, click at its exact hit point cleanly.
+      // If a web card/canvas lacks a UIA invoke pattern in Drive mode, the user's cursor is ALREADY at (probe.x, probe.y) — click directly in <0.5 ms!
       if (!finalOk && route.action === "press" && activeMode === "drive" && cfg.driveConsent && !getEffectiveShieldState().shielded && win32) {
-        await win32.borrowAndAct(hit.cx, hit.cy, (ix, iy) => win32.clickAt(ix, iy, "left", 1));
+        win32.clickAt(probe.x, probe.y, "left", 1);
         finalOk = true;
         finalVia = "cursor-click";
       }
@@ -2631,6 +2650,16 @@ function handleBridgeMemory() {
 
 function handleBridgeQueue() {
   return { ok: true, ...(appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] }) };
+}
+
+async function handleBridgePreInvoke(body = {}) {
+  return preInvokeCoordinator.handle(body, {
+    executeDo: (opts) => handleBridgeDo(opts),
+    classify: classifyCommand,
+    matchWorkflow: workflows ? (cmd) => workflows.match(cmd) : null,
+    readOnly: Boolean(readOnlyScope),
+    shieldPaused: Boolean(manualShieldPaused),
+  });
 }
 
 async function handleBridgeHealth() {
@@ -4286,6 +4315,7 @@ app.whenReady().then(async () => {
     onMemory: handleBridgeMemory,
     onQueue: handleBridgeQueue,
     onHealth: handleBridgeHealth,
+    onPreInvoke: handleBridgePreInvoke,
   });
   try {
     await desktopBridge.start();

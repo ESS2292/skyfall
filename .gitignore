@@ -18,6 +18,8 @@ native/skyfall-uia/skyfall-uia.exe
 native/skyfall-uia/*.pdb
 native/skyfall-native-host/skyfall-native-host.exe
 native/skyfall-native-host/*.pdb
+native/skyfall-hook/skyfall-hook.exe
+native/skyfall-hook/*.pdb
 desktop/build-resources/
 release-dist/
 

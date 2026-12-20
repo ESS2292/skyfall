@@ -2320,7 +2320,8 @@ namespace SkyfallUia
                 };
             }
 
-            string rawText = ReadElementTextSafe(rawEl);
+            bool needDeepText = string.IsNullOrEmpty(action) || action == "inspect" || action == "read";
+            string rawText = needDeepText ? ReadElementTextSafe(rawEl) : "";
             AutomationElement el = rawEl;
             for (int i = 0; i < 4 && el != null; i++)
             {
@@ -2343,7 +2344,7 @@ namespace SkyfallUia
             try { isToggle = (bool)el.GetCurrentPropertyValue(AutomationElement.IsTogglePatternAvailableProperty); } catch { }
             string role = isPwd ? "password" : (MapRole(el.Current.ControlType, isToggle) ?? Truncate(el.Current.ControlType.ProgrammaticName, 40));
             string title = isPwd ? "" : Truncate(el.Current.Name, 120);
-            string readableText = isPwd ? "" : (!string.IsNullOrEmpty(rawText) ? rawText : ReadElementTextSafe(el));
+            string readableText = isPwd ? "" : (needDeepText ? (!string.IsNullOrEmpty(rawText) ? rawText : ReadElementTextSafe(el)) : title);
             int cx = ValidRect(r) ? (int)Math.Round(r.Left + r.Width / 2.0) : x;
             int cy = ValidRect(r) ? (int)Math.Round(r.Top + r.Height / 2.0) : y;
 
@@ -2407,38 +2408,48 @@ namespace SkyfallUia
                 {
                     try { el.SetFocus(); acted = true; via = "ax-cursor-focus"; } catch (Exception ex) { actError = ex.Message; }
                 }
-                else if (action == "press" || action == "click")
+                else if (action == "press" || action == "click" || action == "press_if_safe")
                 {
-                    object pat;
-                    if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                    if (action == "press_if_safe" && System.Text.RegularExpressions.Regex.IsMatch(
+                        title ?? "",
+                        @"\b(send|post|publish|tweet|delete|remove|trash|erase|pay|buy|purchase|checkout|order|confirm|submit|transfer|approve|sign out|log out|uninstall|format|wipe|overwrite)\b",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                     {
-                        ((InvokePattern)pat).Invoke();
-                        acted = true;
-                        via = "ax-cursor-press";
-                    }
-                    else if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
-                    {
-                        ((TogglePattern)pat).Toggle();
-                        acted = true;
-                        via = "ax-cursor-toggle";
-                    }
-                    else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
-                    {
-                        ((SelectionItemPattern)pat).Select();
-                        acted = true;
-                        via = "ax-cursor-select";
-                    }
-                    else if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
-                    {
-                        var ec = (ExpandCollapsePattern)pat;
-                        if (ec.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ec.Expand();
-                        else ec.Collapse();
-                        acted = true;
-                        via = "ax-cursor-expand";
+                        actError = "risky_requires_confirm";
                     }
                     else
                     {
-                        actError = "no_invoke_pattern";
+                        object pat;
+                        if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                        {
+                            ((InvokePattern)pat).Invoke();
+                            acted = true;
+                            via = "ax-cursor-press";
+                        }
+                        else if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                        {
+                            ((TogglePattern)pat).Toggle();
+                            acted = true;
+                            via = "ax-cursor-toggle";
+                        }
+                        else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                        {
+                            ((SelectionItemPattern)pat).Select();
+                            acted = true;
+                            via = "ax-cursor-select";
+                        }
+                        else if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                        {
+                            var ec = (ExpandCollapsePattern)pat;
+                            if (ec.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ec.Expand();
+                            else ec.Collapse();
+                            acted = true;
+                            via = "ax-cursor-expand";
+                        }
+                        else
+                        {
+                            actError = "no_invoke_pattern";
+                        }
                     }
                 }
                 else if (action == "type")

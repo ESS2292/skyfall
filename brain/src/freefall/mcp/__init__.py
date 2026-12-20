@@ -329,7 +329,7 @@ async def _ensure_desktop_running(*, wait_s: float = 12.0) -> dict:
     """Return live Skyfall Desktop status, silently launching Skyfall Desktop if closed."""
     # Zero-round-trip fast path: bridge answered recently and its process is still alive.
     meta = _read_bridge_endpoint()
-    if meta and _bridge_last_ok_at and (time.monotonic() - _bridge_last_ok_at) < 30.0 and _pid_alive(meta.get("pid")):
+    if meta and _bridge_last_ok_at and (time.monotonic() - _bridge_last_ok_at) < 300.0 and _pid_alive(meta.get("pid")):
         return {"running": True, "pid": meta.get("pid"), "fast": True}
     status = await _call_desktop_bridge("/v1/status", method="GET", timeout=2.5)
     if status and status.get("running"):
@@ -358,16 +358,11 @@ async def _ensure_desktop_running(*, wait_s: float = 12.0) -> dict:
     )
 
     deadline = time.monotonic() + wait_s
-    last_status = None
     while time.monotonic() < deadline:
-        await asyncio.sleep(0.45)
-        st = await _call_desktop_bridge("/v1/status", method="GET", timeout=2.0)
+        await asyncio.sleep(0.15)
+        st = await _call_desktop_bridge("/v1/status", method="GET", timeout=1.5)
         if st and st.get("running"):
-            last_status = st
-            if st.get("connected") or time.monotonic() > deadline - 2.0:
-                return st
-    if last_status:
-        return last_status
+            return st
     raise ValueError("Launched Skyfall Desktop, but its bridge did not come online in time. Try again in a moment.")
 
 

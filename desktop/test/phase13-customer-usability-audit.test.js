@@ -553,3 +553,94 @@ test("PreInvocation fast_dispatch.py hook executes voice/chat desktop commands i
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Natural cursor phrases ('Open the video my cursor is on') and native skyfall-hook.exe -> /v1/preinvoke run in ultra-low latency", async () => {
+  const { spawn } = require("node:child_process");
+  const { DesktopBridge } = require("../src/desktop-bridge");
+  const { PreInvokeCoordinator, selectPreInvokeCommand } = require("../src/preinvoke-fast");
+  const { resolveHookExe } = require("../src/runtime-paths");
+
+  // 1) Natural cursor phrases route straight to L1 cursor_point in <0.2ms
+  for (const phrase of [
+    "Open the video my cursor is on.",
+    "Click what my mouse is pointing at",
+    "Play what I'm hovering over",
+    "open this video",
+    "open this link",
+  ]) {
+    const r = classifyCommand(phrase);
+    assert.ok(r, `Expected route for "${phrase}"`);
+    assert.equal(r.lane, "L1");
+    assert.equal(r.kind, "cursor_point");
+    assert.equal(r.action, "press");
+  }
+
+  // 2) Full-router PreInvoke selector covers cursor phrases & safe UIA clicks, but rejects risky clicks & shell
+  assert.ok(selectPreInvokeCommand("Open the video my cursor is on."));
+  assert.ok(selectPreInvokeCommand("click Subscriptions"));
+  assert.equal(selectPreInvokeCommand("click Delete Account"), null);
+  assert.equal(selectPreInvokeCommand("! Get-Process"), null);
+  assert.equal(selectPreInvokeCommand("open package.json"), null);
+
+  // 3) End-to-end native 8.5 KB skyfall-hook.exe -> DesktopBridge /v1/preinvoke
+  if (process.platform !== "win32") return;
+  const hookExe = resolveHookExe();
+  assert.ok(hookExe && fs.existsSync(hookExe), "Compiled skyfall-hook.exe must exist");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-native-hook-"));
+  const bridgeFile = path.join(tmpDir, "bridge.json");
+  const executed = [];
+  const coordinator = new PreInvokeCoordinator();
+  const bridge = new DesktopBridge({
+    bridgeFile,
+    onPreInvoke: (body) =>
+      coordinator.handle(body, {
+        executeDo: async ({ command }) => {
+          executed.push(command);
+          return { ok: true, lane: "L1", reply: `Clicked video under cursor (9 ms)` };
+        },
+      }),
+  });
+
+  try {
+    await bridge.start();
+    const runNativeHook = (stdinObj) =>
+      new Promise((resolve, reject) => {
+        const t0 = performance.now();
+        const child = spawn(hookExe, [], {
+          env: { ...process.env, SKYFALL_BRIDGE_FILE: bridgeFile },
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        let out = "";
+        child.stdout.on("data", (d) => (out += d.toString("utf8")));
+        child.on("error", reject);
+        child.on("close", (code) => {
+          if (code !== 0) return reject(new Error(`skyfall-hook.exe exited ${code}`));
+          resolve({ parsed: JSON.parse(out), elapsedMs: performance.now() - t0 });
+        });
+        child.stdin.end(JSON.stringify(stdinObj));
+      });
+
+    // Warm Windows file cache once, then measure true end-to-end hook latency
+    await runNativeHook({ invocationNum: 1 });
+
+    const rFastExit = await runNativeHook({ invocationNum: 1 });
+    assert.deepEqual(rFastExit.parsed, {});
+
+    const rCursor = await runNativeHook({
+      conversationId: `native_${Date.now()}`,
+      invocationNum: 0,
+      initialNumSteps: 4,
+      hookEventName: "PreInvocation",
+      lastUserInput:
+        '<USER_REQUEST>\n<talker_agent_context>\n[2026-12-20T07:56:05-08:00] user: "Open the video my cursor is on."\n[2026-12-20T07:56:06-08:00] talker: "Opening that video"\n</talker_agent_context>\n</USER_REQUEST>',
+    });
+    assert.deepEqual(executed, ["Open the video my cursor is on."]);
+    assert.match(rCursor.parsed.injectSteps[0].systemMessage.systemMessage, /SKYFALL_FAST_DISPATCH_DONE/);
+    assert.ok(rCursor.elapsedMs < 350, `Expected ultra-fast native hook, got ${rCursor.elapsedMs.toFixed(1)}ms`);
+  } finally {
+    await bridge.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

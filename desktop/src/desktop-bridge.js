@@ -104,6 +104,7 @@ class DesktopBridge {
     onMemory,
     onQueue,
     onHealth,
+    onPreInvoke,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -146,6 +147,7 @@ class DesktopBridge {
       onMemory,
       onQueue,
       onHealth,
+      onPreInvoke,
     };
   }
 
@@ -210,7 +212,7 @@ class DesktopBridge {
       }
 
       // Mutating routes strictly require POST.
-      const postOnlyRoutes = new Set(["/v1/do", "/v1/batch", "/v1/stop", "/v1/mode", "/v1/tabs/close", "/v1/tabs/select", "/v1/secret-relay"]);
+      const postOnlyRoutes = new Set(["/v1/do", "/v1/preinvoke", "/v1/batch", "/v1/stop", "/v1/mode", "/v1/tabs/close", "/v1/tabs/select", "/v1/secret-relay"]);
       if (postOnlyRoutes.has(pathname) && method !== "POST") {
         return send(405, { ok: false, error: "method_not_allowed" });
       }
@@ -227,7 +229,7 @@ class DesktopBridge {
 
       // Optional Read-Only Scope enforcement (off by default; blocks all mutating routes cleanly when enabled)
       if (method === "POST" && this.handlers.onGetScope) {
-        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr", "/v1/doctor"]);
+        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr", "/v1/doctor", "/v1/preinvoke"]);
         if (!readOnlyAllowedPost.has(pathname)) {
           const actionLow = String(body.action || "").toLowerCase();
           const isReadOnlySubAction =
@@ -504,6 +506,10 @@ class DesktopBridge {
           const out = this.handlers.onHealth ? await this.handlers.onHealth(body) : { ok: true, healthy: true };
           return send(200, out);
         }
+        if (pathname === "/v1/preinvoke") {
+          const out = this.handlers.onPreInvoke ? await this.handlers.onPreInvoke(body) : {};
+          return send(200, out && typeof out === "object" ? out : {});
+        }
         return send(404, { ok: false, error: "not_found" });
       } catch (err) {
         return send(500, { ok: false, error: redactErrorText((err && err.message) || err) });
@@ -515,6 +521,11 @@ class DesktopBridge {
       // Keep warm loopback sockets alive between Antigravity tool calls (no reconnect per command).
       this.server.keepAliveTimeout = 30000;
       this.server.headersTimeout = 35000;
+      this.server.on("connection", (socket) => {
+        try {
+          socket.setNoDelay(true);
+        } catch {}
+      });
       this.server.listen(0, "127.0.0.1", () => {
         const addr = this.server.address();
         this.port = addr && typeof addr === "object" ? addr.port : 0;
