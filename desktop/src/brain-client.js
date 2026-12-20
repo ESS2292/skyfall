@@ -77,6 +77,7 @@ class BrainClient extends EventEmitter {
     this.audioSeq = 1;
     this.startedAt = Date.now();
     this.brainInfo = null;
+    this._stoppingIntentionally = false;
   }
 
   clockNow() {
@@ -173,6 +174,7 @@ class BrainClient extends EventEmitter {
     capabilities = ["ax.query", "ax.elements", "live", "voice.out", "draw", "routines"],
   } = {}) {
     const wsUrl = url || `ws://127.0.0.1:${this.port}/v1/session`;
+    this._stoppingIntentionally = false;
     this.verified = false;
     this.sessionId = null;
     this.startedAt = Date.now();
@@ -252,7 +254,7 @@ class BrainClient extends EventEmitter {
           }
           this.verified = true;
           this.sessionId = data.session || env.session || null;
-          this.brainInfo = data;
+          this.brainInfo = { ...data, mode: data.mode || mode };
           if (!settled) {
             settled = true;
             clearTimeout(timer);
@@ -280,12 +282,13 @@ class BrainClient extends EventEmitter {
       ws.on("close", (code, reason) => {
         this.verified = false;
         const msg = reason ? reason.toString("utf8") : "";
+        const intentional = Boolean(this._stoppingIntentionally);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
           reject(new Error(`WebSocket closed before session.created (${code}: ${msg})`));
         } else {
-          this.emit("disconnected", { code, reason: msg });
+          this.emit("disconnected", { code, reason: msg, intentional });
         }
       });
     });
@@ -370,12 +373,20 @@ class BrainClient extends EventEmitter {
   }
 
   async stop() {
+    this._stoppingIntentionally = true;
     this.verified = false;
     if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {}
+      const oldWs = this.ws;
       this.ws = null;
+      try {
+        oldWs.close();
+      } catch {}
+      const termTimer = setTimeout(() => {
+        try {
+          oldWs.terminate();
+        } catch {}
+      }, 25);
+      if (typeof termTimer.unref === "function") termTimer.unref();
     }
     if (this.proc) {
       const p = this.proc;

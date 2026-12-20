@@ -9,6 +9,13 @@
  *  - Lane 4: Escalate to Streaming Multi-Model Vision Brain (WebSocket)
  */
 
+const {
+  KNOWN_SITES,
+  normalizeCustomerSpeech,
+  cleanTargetPhrase,
+  classifySearchIntent,
+} = require("./customer-intents");
+
 const RISKY_BUTTON_RX = /\b(send|post|publish|tweet|delete|remove|trash|erase|pay|buy|purchase|checkout|order|confirm|submit|transfer|approve|sign out|log out|uninstall|format|wipe|overwrite)\b/i;
 
 const NUMBER_WORDS = {
@@ -238,13 +245,14 @@ function classifySpatialWindowCommand(rawText) {
 
   const parseAction = (verb) => {
     const v = String(verb || "").toLowerCase();
-    if (v === "close") return "close";
+    if (v === "close" || v === "quit") return "close";
     if (v === "minimize") return "minimize";
+    if (v === "maximize") return "maximize";
     return "focus";
   };
 
   // Relative to a named anchor: "close the app above Chrome", "switch to the window left of Code"
-  const anchored = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|minimize)\s+(?:the\s+)?(?:app|window)\s+(above|over|below|under|underneath|beneath|to\s+the\s+left\s+of|left\s+of|to\s+the\s+right\s+of|right\s+of|beside|next\s+to)\s+(.+)$/i.exec(trimmed);
+  const anchored = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize)\s+(?:the\s+)?(?:app|window)\s+(above|over|below|under|underneath|beneath|to\s+the\s+left\s+of|left\s+of|to\s+the\s+right\s+of|right\s+of|beside|next\s+to)\s+(.+)$/i.exec(trimmed);
   if (anchored) {
     return {
       lane: "L0",
@@ -256,7 +264,7 @@ function classifySpatialWindowCommand(rawText) {
   }
 
   // Relative/edge without named anchor: "switch to the window on the left", "close the leftmost window", "focus the right app"
-  const edge = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|minimize)\s+(?:the\s+)?(?:(leftmost|rightmost|topmost|bottommost|left|right|top|bottom)\s+(?:app|window)|(?:app|window)\s+(?:on\s+the\s+|to\s+the\s+)?(left|right|top|bottom|leftmost|rightmost))$/i.exec(trimmed);
+  const edge = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize)\s+(?:the\s+)?(?:(leftmost|rightmost|topmost|bottommost|left|right|top|bottom)\s+(?:app|window)|(?:app|window)\s+(?:on\s+the\s+|to\s+the\s+)?(left|right|top|bottom|leftmost|rightmost))$/i.exec(trimmed);
   if (edge) {
     return {
       lane: "L0",
@@ -306,7 +314,16 @@ function isRiskyControlName(name) {
  * Returns null if the request should escalate to Lane 4 (streaming Vision Brain).
  */
 function classifyCommand(rawInput) {
-  const text = String(rawInput || "").trim();
+  const raw = String(rawInput || "").trim();
+  if (!raw) return null;
+
+  // Lane 3: Explicit Shell Turbo (`shell ...` or `!...`) — check before speech normalization so commands stay verbatim.
+  const rawShellMatch = /^(?:shell|ps|powershell|run\s+command)\s+(.+)$/i.exec(raw) || /^!\s*(.+)$/.exec(raw);
+  if (rawShellMatch) {
+    return { lane: "L3", kind: "shell", command: rawShellMatch[1].trim() };
+  }
+
+  const text = normalizeCustomerSpeech(raw);
   if (!text) return null;
   const low = text.toLowerCase();
 
@@ -318,6 +335,17 @@ function classifyCommand(rawInput) {
   // 8-Step Short-Term Follow-Up Memory ("go back to that", "no, the other one", "is it done?", "repeat that")
   const followUpRoute = classifyFollowUpCommand(text);
   if (followUpRoute) return followUpRoute;
+
+  // Instant local mouse clicks at the user's current pointer ("right click", "double click", "right click this")
+  if (/^(?:right[\s-]+click)(?:\s+(?:on\s+)?(?:this|here|under\s+(?:the\s+|my\s+)?cursor))?$/i.test(text)) {
+    return { lane: "L0", kind: "mouse_local", button: "right", count: 1, label: "Right-clicked" };
+  }
+  if (/^(?:double[\s-]+click)(?:\s+(?:on\s+)?(?:this|here|under\s+(?:the\s+|my\s+)?cursor))?$/i.test(text)) {
+    return { lane: "L0", kind: "mouse_local", button: "left", count: 2, label: "Double-clicked" };
+  }
+  if (/^(?:middle[\s-]+click)(?:\s+(?:on\s+)?(?:this|here|under\s+(?:the\s+|my\s+)?cursor))?$/i.test(text)) {
+    return { lane: "L0", kind: "mouse_local", button: "middle", count: 1, label: "Middle-clicked" };
+  }
 
   // Cursor-Context Pointing ("click this", "read this", "what is this", "focus here", 'type "hi" here')
   const cursorRoute = classifyCursorPointCommand(text);
@@ -339,12 +367,6 @@ function classifyCommand(rawInput) {
   const numMatch = /^(click|press|focus)\s+#?(\d+)$/i.exec(text);
   if (numMatch) {
     return { lane: "L1", kind: "uia_number", action: numMatch[1].toLowerCase() === "focus" ? "focus" : "press", n: Number(numMatch[2]) };
-  }
-
-  // Lane 3: Explicit Shell Turbo (`shell ...` or `!...`)
-  const shellMatch = /^(?:shell|ps|powershell|run\s+command)\s+(.+)$/i.exec(text) || /^!\s*(.+)$/.exec(text);
-  if (shellMatch) {
-    return { lane: "L3", kind: "shell", command: shellMatch[1].trim() };
   }
 
   // Lane 2: Explicit Browser Companion / CDP commands (`dom tabs|inspect|read|goto|click|fill` + natural page read)
@@ -413,8 +435,23 @@ function classifyCommand(rawInput) {
     const level = Math.max(0, Math.min(100, Number(volMatch[1])));
     return { lane: "L0", kind: "audio_volume", level };
   }
-  if (/^(mute|unmute)\s+(?:system\s+)?(?:audio|sound|volume|speakers?)$/i.test(text)) {
+  if (/^(?:volume\s+up|turn\s+(?:the\s+)?(?:volume|sound|it)\s+up|louder)$/i.test(text)) {
+    return { lane: "L0", kind: "media_key", key: "volume_up", repeats: 3, label: "Turned volume up" };
+  }
+  if (/^(?:volume\s+down|turn\s+(?:the\s+)?(?:volume|sound|it)\s+down|quieter|softer)$/i.test(text)) {
+    return { lane: "L0", kind: "media_key", key: "volume_down", repeats: 3, label: "Turned volume down" };
+  }
+  if (/^(mute|unmute)(?:\s+(?:system\s+|pc\s+|my\s+|the\s+)?(?:audio|sound|volume|speakers?))?$/i.test(text)) {
     return { lane: "L0", kind: "audio_mute", muted: /^mute/i.test(text) };
+  }
+  if (/^(?:play\s*\/?\s*pause|toggle\s+play|(?:play|pause|resume)\s+(?:the\s+|my\s+)?(?:music|audio|media|song|track|video)|pause)$/i.test(text)) {
+    return { lane: "L0", kind: "media_key", key: "media_play_pause", repeats: 1, label: "Toggled play/pause" };
+  }
+  if (/^(?:next\s+(?:song|track)|skip\s+(?:song|track))$/i.test(text)) {
+    return { lane: "L0", kind: "media_key", key: "media_next_track", repeats: 1, label: "Skipped to next track" };
+  }
+  if (/^(?:prev(?:ious)?\s+(?:song|track)|last\s+(?:song|track))$/i.test(text)) {
+    return { lane: "L0", kind: "media_key", key: "media_prev_track", repeats: 1, label: "Previous track" };
   }
 
   // Lane 0: Clipboard Intelligence (`clipboard history`, `clean clipboard`, `pretty json clipboard`, `extract urls`)
@@ -463,14 +500,27 @@ function classifyCommand(rawInput) {
   if (tabRoute) return tabRoute;
 
   // Lane 0: Window management & focus switching
-  const switchMatch = /^(?:switch\s+to|focus\s+app|bring\s+up|go\s+to\s+app)\s+(.+)$/i.exec(text);
-  if (switchMatch) {
-    return { lane: "L0", kind: "focus_app", query: switchMatch[1].trim() };
-  }
   if (/^snap\s+left$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+left", label: "Snap window left" };
   if (/^snap\s+right$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+right", label: "Snap window right" };
-  if (/^maximize(?:\s+window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+up", label: "Maximize window" };
-  if (/^minimize(?:\s+window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+down", label: "Minimize window" };
+  if (/^maximize(?:\s+(?:(?:this|the|current|active)\s+)?window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+up", label: "Maximize window" };
+  if (/^minimize(?:\s+(?:(?:this|the|current|active)\s+)?window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+down", label: "Minimize window" };
+  if (/^(?:close|quit)\s+(?:(?:this|the|current|active)\s+)?window$/i.test(text)) {
+    return { lane: "L0", kind: "window_manage", action: "close", activeWindow: true };
+  }
+  const winManageMatch = /^(close|quit|exit|minimize|maximize)\s+(?:the\s+|my\s+)?(.+)$/i.exec(text);
+  if (winManageMatch) {
+    const rawVerb = winManageMatch[1].toLowerCase();
+    const targetApp = cleanTargetPhrase(winManageMatch[2]).replace(/\s+(?:app|application|window|program)$/i, "").trim();
+    if (targetApp && !/^(?:this|current|active|window|tab|tabs|all\s+tabs|duplicate\s+tabs|modal|dialog|popup|menu)$/i.test(targetApp)) {
+      const action = rawVerb === "minimize" ? "minimize" : rawVerb === "maximize" ? "maximize" : "close";
+      return { lane: "L0", kind: "window_manage", action, query: targetApp };
+    }
+  }
+
+  const switchMatch = /^(?:switch\s+to|focus\s+app|focus\s+on|bring\s+up|go\s+to\s+app|activate\s+app|restore|unminimize)\s+(.+)$/i.exec(text);
+  if (switchMatch) {
+    return { lane: "L0", kind: "focus_app", query: cleanTargetPhrase(switchMatch[1]) };
+  }
 
   // Lane 0: Fast navigation & editing shortcuts
   const chordMap = {
@@ -478,22 +528,52 @@ function classifyCommand(rawInput) {
     "previous tab": "ctrl+shift+tab",
     "prev tab": "ctrl+shift+tab",
     "new tab": "ctrl+t",
+    "open new tab": "ctrl+t",
+    "open a new tab": "ctrl+t",
     "reopen tab": "ctrl+shift+t",
+    "reopen closed tab": "ctrl+shift+t",
+    "new window": "ctrl+n",
+    "open new window": "ctrl+n",
+    "open a new window": "ctrl+n",
+    "new incognito window": "ctrl+shift+n",
+    "incognito window": "ctrl+shift+n",
+    "private window": "ctrl+shift+n",
     "go back": "alt+left",
     "back": "alt+left",
     "go forward": "alt+right",
     "forward": "alt+right",
     "reload": "ctrl+r",
+    "reload page": "ctrl+r",
     "refresh": "ctrl+r",
+    "refresh page": "ctrl+r",
+    "hard reload": "ctrl+shift+r",
+    "hard refresh": "ctrl+shift+r",
+    "fullscreen": "f11",
+    "full screen": "f11",
+    "toggle fullscreen": "f11",
+    "address bar": "ctrl+l",
+    "focus address bar": "ctrl+l",
+    "find on page": "ctrl+f",
+    "search on page": "ctrl+f",
+    "bookmark page": "ctrl+d",
+    "bookmark this page": "ctrl+d",
     "zoom in": "ctrl+=",
     "zoom out": "ctrl+-",
     "reset zoom": "ctrl+0",
     "undo": "ctrl+z",
     "redo": "ctrl+y",
+    "cut": "ctrl+x",
     "copy": "ctrl+c",
     "paste": "ctrl+v",
     "select all": "ctrl+a",
     "save": "ctrl+s",
+    "page down": "pagedown",
+    "page up": "pageup",
+    "scroll to top": "ctrl+home",
+    "top of page": "ctrl+home",
+    "scroll to bottom": "ctrl+end",
+    "bottom of page": "ctrl+end",
+    "show desktop": "win+d",
   };
   if (Object.prototype.hasOwnProperty.call(chordMap, low)) {
     return { lane: "L0", kind: "chord", chord: chordMap[low], label: text };
@@ -510,14 +590,43 @@ function classifyCommand(rawInput) {
     return { lane: "L0", kind: "scroll", dx, dy };
   }
 
-  // Lane 0: Open allowlisted app, folder, or domain
-  const openMatch = /^open\s+(.+)$/i.exec(text);
+  // Lane 0: Natural Web / YouTube / Site Search ("search YouTube for ...", "open YouTube and look for ...", "google ...")
+  const searchRoute = classifySearchIntent(text);
+  if (searchRoute) {
+    return {
+      lane: "L0",
+      kind: "open",
+      target: searchRoute.url,
+      label: searchRoute.label,
+      forceWeb: true,
+    };
+  }
+
+  // Lane 0: Open / launch / go to app, folder, popular site, or domain
+  const openMatch = /^(open(?:\s+up)?|launch|start|pull\s+up|go\s+to|visit|navigate\s+to)\s+(.+)$/i.exec(text);
   if (openMatch) {
-    let target = openMatch[1].trim().replace(/\.$/, "");
-    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+\/?.*$/i.test(target) && !/^https?:\/\//i.test(target)) {
-      target = `https://${target}`;
+    const verbLow = openMatch[1].toLowerCase().replace(/\s+/g, " ");
+    const forceWeb = verbLow === "go to" || verbLow === "visit" || verbLow === "navigate to";
+    let target = cleanTargetPhrase(openMatch[2]);
+    if (!target) return null;
+
+    // Fast pure-memory URL resolution for explicit domains, localhost, and web-only popular sites
+    const stripped = target.replace(/^(?:a|an|my|the)\s+/i, "").trim();
+    const siteKey = stripped.toLowerCase().replace(/\s+/g, " ");
+    const knownSite = Object.prototype.hasOwnProperty.call(KNOWN_SITES, siteKey) ? KNOWN_SITES[siteKey] : null;
+    if (knownSite && (forceWeb || !knownSite.preferDesktopApp)) {
+      return { lane: "L0", kind: "open", target: knownSite.url, label: knownSite.label, forceWeb: true };
     }
-    return { lane: "L0", kind: "open", target };
+    if (/^(?:localhost|127\.0\.0\.1)(?::\d{2,5})?(?:\/.*)?$/i.test(stripped)) {
+      return { lane: "L0", kind: "open", target: `http://${stripped}`, label: stripped, forceWeb: true };
+    }
+    if (/^(?:[a-z0-9-]+\.)+[a-z]{2,12}(?::\d{2,5})?(?:\/.*)?$/i.test(stripped) && !/\.(?:exe|lnk|bat|cmd|ps1|msi)$/i.test(stripped)) {
+      const url = /^https?:\/\//i.test(stripped) ? stripped : `https://${stripped}`;
+      return { lane: "L0", kind: "open", target: url, label: stripped, forceWeb: true };
+    }
+    const out = { lane: "L0", kind: "open", target };
+    if (forceWeb) out.forceWeb = true;
+    return out;
   }
 
   // Lane 1: Guide / Point-to named control (`point to Search`, `highlight New Note`)

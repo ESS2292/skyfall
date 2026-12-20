@@ -8,9 +8,11 @@
  */
 
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { intersectsPasswordRect, verifyBeforeAct } = require("./guard");
+const { BUILTIN_WIN_APPS, KNOWN_FOLDERS } = require("./customer-intents");
 
 const DRAW_VERBS = new Set([
   "point",
@@ -604,8 +606,20 @@ class CommandExecutor {
       return { cmd_id: cmdId, ok: true, at: this.clockNow(), observed: { via: "noop" } };
     }
 
-    if (Object.prototype.hasOwnProperty.call(ALLOWED_WIN_APPS, low)) {
-      const [exe, ...args] = ALLOWED_WIN_APPS[low];
+    if (Object.prototype.hasOwnProperty.call(KNOWN_FOLDERS, low)) {
+      const info = KNOWN_FOLDERS[low]();
+      if (this.shell) await this.shell.openPath(info.folderPath);
+      return { cmd_id: cmdId, ok: true, at: this.clockNow(), observed: { via: "noop" } };
+    }
+
+    const appEntry = Object.prototype.hasOwnProperty.call(ALLOWED_WIN_APPS, low)
+      ? ALLOWED_WIN_APPS[low]
+      : Object.prototype.hasOwnProperty.call(BUILTIN_WIN_APPS, low)
+        ? BUILTIN_WIN_APPS[low].cmd
+        : null;
+
+    if (appEntry) {
+      const [exe, ...args] = appEntry;
       // Strip all API keys before spawning any external app.
       const cleanEnv = {};
       for (const [k, v] of Object.entries(process.env)) {
@@ -613,6 +627,12 @@ class CommandExecutor {
       }
       const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env: cleanEnv });
       child.unref();
+      return { cmd_id: cmdId, ok: true, at: this.clockNow(), observed: { via: "noop" } };
+    }
+
+    if (/\.(?:lnk|appref-ms)$/i.test(target) && fs.existsSync(target) && this.shell) {
+      const errMsg = await this.shell.openPath(target);
+      if (errMsg) return { cmd_id: cmdId, ok: false, at: this.clockNow(), error: errMsg };
       return { cmd_id: cmdId, ok: true, at: this.clockNow(), observed: { via: "noop" } };
     }
 

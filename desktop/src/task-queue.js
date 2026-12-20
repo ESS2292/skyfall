@@ -17,6 +17,7 @@ const RESOURCE_LOCK_BY_KIND = {
   audio_switch: "lane:audio",
   audio_volume: "lane:audio",
   audio_mute: "lane:audio",
+  media_key: "lane:audio",
   clipboard_op: "lane:clipboard",
   workspace_list: "lane:workspace",
   workspace_save: "lane:workspace",
@@ -64,6 +65,10 @@ function resolveLockKey(route, { activeApp = "", command = "" } = {}) {
     return `app:${normalizeLockToken(route.query)}`;
   }
 
+  if (kind === "window_manage") {
+    return route.query ? `app:${normalizeLockToken(route.query)}` : "foreground";
+  }
+
   if (kind === "spatial_window") {
     const anchor = normalizeLockToken(route.anchorQuery || "");
     return anchor ? `window:spatial:${anchor}` : "foreground";
@@ -83,7 +88,7 @@ function resolveLockKey(route, { activeApp = "", command = "" } = {}) {
 
   // Foreground UIA / typing / chords lock on the active app (or shared foreground)
   const appTok = normalizeLockToken(activeApp);
-  if (appTok && (kind.startsWith("uia_") || kind === "type_text" || kind === "chord" || kind === "scroll")) {
+  if (appTok && (kind.startsWith("uia_") || kind === "type_text" || kind === "chord" || kind === "scroll" || kind === "mouse_local")) {
     return `app:${appTok}`;
   }
 

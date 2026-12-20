@@ -1,0 +1,362 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const { BrainClient } = require("../src/brain-client");
+const {
+  normalizeCustomerSpeech,
+  classifySearchIntent,
+  findInstalledShortcut,
+  resolveOpenTarget,
+} = require("../src/customer-intents");
+const { classifyCommand } = require("../src/router");
+const { resolveSpatialWindow } = require("../src/spatial-windows");
+const { UiaClient } = require("../src/uia-client");
+const {
+  executeVerifiedOpen,
+  executeVerifiedWindowManage,
+  executeVerifiedFocusApp,
+} = require("../src/verified-actions");
+
+test("normalizeCustomerSpeech strips natural polite wrappers while preserving shell and quoted type text", () => {
+  assert.equal(
+    normalizeCustomerSpeech("Hey Skyfall, can you please open YouTube for me?"),
+    "open YouTube for me"
+  );
+  assert.equal(
+    normalizeCustomerSpeech("Could you please close Chrome."),
+    "close Chrome"
+  );
+  assert.equal(
+    normalizeCustomerSpeech("I want you to open a browser."),
+    "open a browser"
+  );
+  // Verbatim shell & quoted typing must never lose trailing words
+  assert.equal(normalizeCustomerSpeech("! Get-Process | Select-Object -First 3"), "! Get-Process | Select-Object -First 3");
+  assert.equal(
+    normalizeCustomerSpeech('Please type "call me right now please"'),
+    'type "call me right now please"'
+  );
+});
+
+test("classifyCommand routes plain-name popular websites and polite customer phrasing in Lane 0 (<1ms, 0 tokens)", () => {
+  const t0 = performance.now();
+  const yt = classifyCommand("open YouTube");
+  const elapsed = performance.now() - t0;
+
+  assert.equal(yt.lane, "L0");
+  assert.equal(yt.kind, "open");
+  assert.equal(yt.target, "https://www.youtube.com");
+  assert.equal(yt.label, "YouTube");
+  assert.ok(elapsed < 10, `Expected <10ms router classification, got ${elapsed.toFixed(2)}ms`);
+
+  const politeGmail = classifyCommand("Hey Skyfall, could you please open my Gmail right now?");
+  assert.equal(politeGmail.lane, "L0");
+  assert.equal(politeGmail.kind, "open");
+  assert.equal(politeGmail.target, "https://mail.google.com");
+
+  const gotoGh = classifyCommand("go to GitHub");
+  assert.equal(gotoGh.lane, "L0");
+  assert.equal(gotoGh.target, "https://github.com");
+
+  const localhost = classifyCommand("open localhost:3000");
+  assert.equal(localhost.lane, "L0");
+  assert.equal(localhost.target, "http://localhost:3000");
+
+  const browser = classifyCommand("I want you to open a browser.");
+  assert.equal(browser.lane, "L0");
+  assert.equal(browser.kind, "open");
+  assert.equal(resolveOpenTarget(browser.target).kind, "builtin_app");
+});
+
+test("classifyCommand & classifySearchIntent handle compound and natural YouTube/Google/GitHub searches", () => {
+  const ytCompound = classifyCommand("Open YouTube and look for a video where two AIs work together.");
+  assert.equal(ytCompound.lane, "L0");
+  assert.equal(ytCompound.kind, "open");
+  assert.match(ytCompound.target, /^https:\/\/www\.youtube\.com\/results\?search_query=/);
+  assert.ok(ytCompound.target.includes("two%20AIs%20work%20together"));
+
+  const ytSearch = classifyCommand("search YouTube for lofi hip hop beats");
+  assert.equal(ytSearch.target, "https://www.youtube.com/results?search_query=lofi%20hip%20hop%20beats");
+
+  const googleVerb = classifyCommand("google best flights to tokyo");
+  assert.equal(googleVerb.target, "https://www.google.com/search?q=best%20flights%20to%20tokyo");
+
+  // Must NOT hijack "open Google Chrome" or "open Google Docs" as a search!
+  const gdocs = classifyCommand("open Google Docs");
+  assert.equal(gdocs.target, "https://docs.google.com");
+
+  const ghSearch = classifySearchIntent("search GitHub for fastmcp");
+  assert.equal(ghSearch.url, "https://github.com/search?q=fastmcp");
+});
+
+test("Start Menu shortcut discovery finds installed apps and skips Uninstaller shortcuts", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-shortcuts-"));
+  try {
+    const subDir = path.join(tmpDir, "Discord Inc");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, "Uninstall Discord.lnk"), "");
+    fs.writeFileSync(path.join(subDir, "Discord.lnk"), "");
+    fs.writeFileSync(path.join(tmpDir, "Obsidian.lnk"), "");
+
+    const hit = findInstalledShortcut("discord", { extraDirs: [tmpDir] });
+    assert.ok(hit);
+    assert.equal(hit.name, "Discord");
+
+    // Hybrid app resolves to desktop shortcut when installed, and web URL when not installed
+    const installedPlan = resolveOpenTarget("Discord", { shortcutDirs: [tmpDir] });
+    assert.equal(installedPlan.kind, "shortcut");
+    assert.equal(installedPlan.label, "Discord");
+
+    const uninstalledPlan = resolveOpenTarget("Spotify", { shortcutDirs: [tmpDir] });
+    assert.equal(uninstalledPlan.kind, "url");
+    assert.equal(uninstalledPlan.url, "https://open.spotify.com");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("classifyCommand routes window close/minimize/maximize, volume/media keys, and local mouse clicks", () => {
+  assert.deepEqual(classifyCommand("please close Chrome for me"), {
+    lane: "L0",
+    kind: "window_manage",
+    action: "close",
+    query: "Chrome",
+  });
+  assert.deepEqual(classifyCommand("minimize Spotify"), {
+    lane: "L0",
+    kind: "window_manage",
+    action: "minimize",
+    query: "Spotify",
+  });
+  assert.deepEqual(classifyCommand("maximize VS Code"), {
+    lane: "L0",
+    kind: "window_manage",
+    action: "maximize",
+    query: "VS Code",
+  });
+  assert.deepEqual(classifyCommand("close this window"), {
+    lane: "L0",
+    kind: "window_manage",
+    action: "close",
+    activeWindow: true,
+  });
+
+  assert.equal(classifyCommand("volume up").kind, "media_key");
+  assert.equal(classifyCommand("turn it down").key, "volume_down");
+  assert.deepEqual(classifyCommand("mute"), { lane: "L0", kind: "audio_mute", muted: true });
+  assert.deepEqual(classifyCommand("unmute"), { lane: "L0", kind: "audio_mute", muted: false });
+  // Tab mute must remain on L2 tab route, not system audio mute!
+  assert.equal(classifyCommand("mute tab").kind, "ext_mute_tab");
+
+  assert.equal(classifyCommand("right click this").kind, "mouse_local");
+  assert.equal(classifyCommand("double click").count, 2);
+  assert.equal(classifyCommand("open a new tab").chord, "ctrl+t");
+  assert.equal(classifyCommand("fullscreen").chord, "f11");
+});
+
+test("executeVerifiedOpen opens URLs via Extension (with tabs.goto fallback) and focuses browser, or fails honestly when no browser opens", async () => {
+  const calls = [];
+  const mockExt = {
+    isConnected: () => true,
+    request: async (method, params) => {
+      calls.push({ method, params });
+      if (method === "tabs.open") return { ok: false, error: "Unknown method: tabs.open" };
+      if (method === "tabs.goto") return { ok: true, tab: { id: 7, index: 3, title: "YouTube" } };
+      return { ok: false };
+    },
+  };
+  const mockUia = {
+    focusApp: async ({ query }) => {
+      calls.push({ focus: query });
+      return { ok: true, appName: "chrome", title: "YouTube - Google Chrome", hwnd: 101 };
+    },
+  };
+
+  const okRes = await executeVerifiedOpen(
+    { target: "https://www.youtube.com", label: "YouTube" },
+    { uia: mockUia, extensionBridge: mockExt, selfPid: 999 }
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.lane, "L2");
+  assert.equal(okRes.verified, true);
+  assert.equal(okRes.reply, "Opened YouTube");
+  assert.ok(calls.some((c) => c.method === "tabs.goto" && c.params.newTab === true));
+  assert.ok(calls.some((c) => c.focus === "chrome"));
+
+  // Disconnected extension + shell opens nothing -> must report ok: false (zero false-success lies!)
+  const emptyUia = {
+    windows: async () => ({ ok: true, windows: [] }),
+    focusApp: async () => ({ ok: false }),
+  };
+  const failRes = await executeVerifiedOpen(
+    { target: "https://www.youtube.com", label: "YouTube", pollTimeoutMs: 60, pollIntervalMs: 15 },
+    {
+      uia: emptyUia,
+      extensionBridge: { isConnected: () => false },
+      shell: { openExternal: async () => {} },
+      selfPid: 999,
+    }
+  );
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.error, "browser_window_not_verified");
+  assert.match(failRes.reply, /couldn't confirm a browser window opened/i);
+});
+
+test("executeVerifiedOpen rejects unknown/uninstalled apps immediately instead of hanging in Vision", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-empty-"));
+  try {
+    const t0 = performance.now();
+    const res = await executeVerifiedOpen(
+      { target: "NonExistentSuperApp999", shortcutDirs: [tmpDir], pollTimeoutMs: 50 },
+      {
+        uia: { windows: async () => ({ ok: true, windows: [] }), focusApp: async () => ({ ok: false }) },
+        selectTabFn: async () => ({ ok: false }),
+        selfPid: 999,
+      }
+    );
+    const elapsed = performance.now() - t0;
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "target_not_found");
+    assert.match(res.reply, /Couldn't find an installed app or known website/i);
+    assert.ok(elapsed < 50, `Expected immediate <50ms failure, got ${elapsed.toFixed(1)}ms`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("executeVerifiedWindowManage verifies close completion and warns honestly when a save prompt blocks close", async () => {
+  // 1) App not open -> honest ok: false
+  const notOpen = await executeVerifiedWindowManage(
+    { action: "close", query: "Photoshop", verifyDelayMs: 0 },
+    { uia: { windows: async () => ({ ok: true, windows: [] }) }, selfPid: 1 }
+  );
+  assert.equal(notOpen.ok, false);
+  assert.equal(notOpen.error, "window_not_open");
+  assert.match(notOpen.reply, /Photoshop isn't open/i);
+
+  // 2) Window closes cleanly -> ok: true
+  let openList = [{ hwnd: 555, appName: "chrome", title: "YouTube - Google Chrome", minimized: false }];
+  const closedOk = await executeVerifiedWindowManage(
+    { action: "close", query: "Chrome", verifyDelayMs: 0 },
+    {
+      uia: {
+        windows: async () => ({ ok: true, windows: openList }),
+        closeWindow: async ({ hwnd }) => {
+          openList = openList.filter((w) => w.hwnd !== hwnd);
+          return { ok: true };
+        },
+      },
+      selfPid: 1,
+    }
+  );
+  assert.equal(closedOk.ok, true);
+  assert.equal(closedOk.closedVerified, true);
+
+  // 3) Window stays open (e.g. Notepad "Save changes?" prompt) -> honest ok: false warning!
+  const stuckWins = [{ hwnd: 777, appName: "notepad", title: "*Untitled - Notepad", minimized: false }];
+  const blockedBySave = await executeVerifiedWindowManage(
+    { action: "close", query: "Notepad", verifyDelayMs: 0 },
+    {
+      uia: {
+        windows: async () => ({ ok: true, windows: stuckWins }),
+        closeWindow: async () => ({ ok: true }),
+        focusApp: async () => ({ ok: true }),
+      },
+      selfPid: 1,
+    }
+  );
+  assert.equal(blockedBySave.ok, false);
+  assert.equal(blockedBySave.error, "close_pending_confirmation");
+  assert.match(blockedBySave.reply, /asking to save changes/i);
+});
+
+test("executeVerifiedFocusApp falls back seamlessly to open browser tabs when no desktop app matches", async () => {
+  const res = await executeVerifiedFocusApp(
+    { query: "YouTube" },
+    {
+      uia: {
+        focusApp: async ({ query }) => {
+          if (query === "chrome") return { ok: true, appName: "chrome", title: "YouTube - Google Chrome", hwnd: 321 };
+          return { ok: false, error: "window_not_found" };
+        },
+      },
+      selectTabFn: async ({ query }) => {
+        assert.equal(query, "YouTube");
+        return { ok: true, tab: { index: 2, title: "YouTube Home", browser: "chrome" } };
+      },
+      selfPid: 1,
+    }
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.viaTab, true);
+  assert.match(res.reply, /Switched to tab "YouTube Home"/);
+});
+
+test("Ghost Windows 11 shell processes (TabTip / Shell Handwriting Canvas / TextInputHost) are excluded from spatial & live UIA windows", async () => {
+  const wins = [
+    { hwnd: 10, appName: "TabTip", title: "Shell Handwriting Canvas", rect: { x: 0, y: 0, w: 1920, h: 1080 } },
+    { hwnd: 11, appName: "TextInputHost", title: "Windows Input Experience", rect: { x: 10, y: 10, w: 400, h: 300 } },
+    { hwnd: 20, appName: "chrome", title: "YouTube - Google Chrome", rect: { x: 50, y: 40, w: 900, h: 900 } },
+    { hwnd: 30, appName: "Code", title: "Skyfall - Visual Studio Code", rect: { x: 980, y: 40, w: 900, h: 900 }, foreground: true },
+  ];
+  const leftRes = resolveSpatialWindow(wins, { direction: "left", foregroundHwnd: 30 });
+  assert.equal(leftRes.ok, true);
+  assert.equal(leftRes.target.appName, "chrome");
+
+  if (process.platform === "win32") {
+    const uia = new UiaClient();
+    try {
+      const live = await uia.windows({ selfPid: process.pid, includeMinimized: true });
+      assert.equal(live.ok, true);
+      for (const w of live.windows || []) {
+        assert.notEqual(String(w.appName || "").toLowerCase(), "tabtip", "TabTip ghost window must be filtered");
+        assert.notEqual(String(w.title || "").toLowerCase(), "shell handwriting canvas", "Handwriting canvas must be filtered");
+        assert.notEqual(String(w.appName || "").toLowerCase(), "textinputhost", "TextInputHost ghost window must be filtered");
+      }
+    } finally {
+      uia.close();
+    }
+  }
+});
+
+test("BrainClient.stop() marks disconnect event as intentional so mode switches never self-kill active tasks", async () => {
+  const WebSocket = require("ws");
+  const WSS = WebSocket.WebSocketServer || WebSocket.Server;
+  const wss = new WSS({ host: "127.0.0.1", port: 0 });
+  let client = null;
+  try {
+    await new Promise((resolve, reject) => {
+      if (wss.address()) return resolve();
+      wss.once("listening", resolve);
+      wss.once("error", reject);
+    });
+    client = new BrainClient({ port: wss.address().port });
+    wss.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8"));
+        if (msg.type === "session.create") {
+          socket.send(JSON.stringify({ type: "session.created", data: { session: "s1", provider: "fake:demo" } }));
+        }
+      });
+    });
+
+    await client.connectSession({ mode: "drive" });
+    assert.equal(client.brainInfo.mode, "drive");
+
+    const discPromise = new Promise((resolve) => client.once("disconnected", resolve));
+    await client.stop();
+    const discInfo = await discPromise;
+    assert.equal(discInfo.intentional, true);
+  } finally {
+    if (client) await client.stop();
+    for (const s of wss.clients) {
+      try { s.terminate(); } catch {}
+    }
+    await new Promise((r) => wss.close(r));
+  }
+});

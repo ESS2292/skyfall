@@ -1,0 +1,674 @@
+"use strict";
+
+/**
+ * Verified Customer Window, App, and Website Lifecycle Engine.
+ *
+ * Eliminates silent failures and false "Opened / Completed" claims:
+ *  - Every URL open uses the connected Browser Companion first (<15 ms) or OS shell fallback,
+ *    brings the browser window into view, and confirms a real browser window exists on screen.
+ *  - Every app/folder launch focuses an existing window instantly when appropriate or polls
+ *    until the new window appears and brings it to the foreground.
+ *  - Unknown or uninstalled apps fail immediately with a plain-English message instead of
+ *    falling through to a 25-second Vision timeout.
+ *  - Window close/minimize/maximize verifies whether the target app is actually open and
+ *    confirms whether the window closed or stayed open on a save dialog.
+ */
+
+const { spawn } = require("node:child_process");
+const { KNOWN_SITES, resolveOpenTarget } = require("./customer-intents");
+
+const BROWSER_PROCESS_SET = new Set(["chrome", "msedge", "brave", "firefox", "vivaldi", "opera", "arc"]);
+
+const PROCESS_ALIASES = {
+  "google chrome": "chrome",
+  chrome: "chrome",
+  "microsoft edge": "msedge",
+  edge: "msedge",
+  msedge: "msedge",
+  "brave browser": "brave",
+  brave: "brave",
+  "mozilla firefox": "firefox",
+  firefox: "firefox",
+  "vs code": "code",
+  vscode: "code",
+  "visual studio code": "code",
+  "file explorer": "explorer",
+  files: "explorer",
+  calculator: "calculatorapp",
+  calc: "calculatorapp",
+  terminal: "windowsterminal",
+  "windows terminal": "windowsterminal",
+  "task manager": "taskmgr",
+  settings: "systemsettings",
+  "windows settings": "systemsettings",
+  "system settings": "systemsettings",
+  paint: "mspaint",
+  "ms paint": "mspaint",
+};
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function cleanEnvForSpawn() {
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!/_(API_KEY|TOKEN|SECRET)$/i.test(k)) cleanEnv[k] = v;
+  }
+  return cleanEnv;
+}
+
+function findMatchingOpenWindow(windows, { query = "", processHints = [] } = {}) {
+  const list = Array.isArray(windows) ? windows : [];
+  if (!list.length) return null;
+
+  const qRaw = String(query || "").trim().toLowerCase();
+  const qAlias = PROCESS_ALIASES[qRaw] || qRaw;
+  const hints = (Array.isArray(processHints) ? processHints : []).map((h) => String(h || "").toLowerCase()).filter(Boolean);
+
+  let best = null;
+  let bestScore = 0;
+
+  for (const w of list) {
+    if (!w || !w.hwnd) continue;
+    const appLow = String(w.appName || "").trim().toLowerCase();
+    const titleLow = String(w.title || "").trim().toLowerCase();
+    let score = 0;
+
+    if (hints.length && hints.includes(appLow)) {
+      score = 96;
+    } else if (qAlias && appLow === qAlias) {
+      score = 100;
+    } else if (qRaw && appLow === qRaw) {
+      score = 98;
+    } else if (qAlias && qAlias.length >= 3 && appLow.includes(qAlias)) {
+      score = 84;
+    } else if (qRaw && qRaw.length >= 3 && titleLow.includes(qRaw)) {
+      score = 68;
+    } else if (qAlias && qAlias.length >= 3 && titleLow.includes(qAlias)) {
+      score = 64;
+    }
+
+    if (score > 0) {
+      if (!w.minimized) score += 3;
+      if (w.foreground) score += 2;
+      if (score > bestScore) {
+        bestScore = score;
+        best = w;
+      }
+    }
+  }
+
+  return bestScore >= 60 ? best : null;
+}
+
+async function waitForMatchingWindow({
+  uia,
+  selfPid = process.pid,
+  matchFn,
+  timeoutMs = 3200,
+  intervalMs = 100,
+}) {
+  if (!uia || typeof uia.windows !== "function") return null;
+  const deadline = Date.now() + Math.max(50, timeoutMs);
+  while (true) {
+    try {
+      const res = await uia.windows({ selfPid, includeMinimized: true });
+      const wins = (res && Array.isArray(res.windows)) ? res.windows : [];
+      const hit = wins.find((w) => {
+        try {
+          return Boolean(matchFn(w, wins));
+        } catch {
+          return false;
+        }
+      });
+      if (hit) return hit;
+    } catch {}
+    if (Date.now() >= deadline) break;
+    await sleep(intervalMs);
+  }
+  return null;
+}
+
+async function focusBrowserOnScreen(uia, preferredBrowser = "", selfPid = process.pid) {
+  if (!uia || typeof uia.focusApp !== "function") return null;
+  const candidates = preferredBrowser
+    ? [preferredBrowser, "chrome", "msedge", "brave", "firefox"]
+    : ["chrome", "msedge", "brave", "firefox"];
+  const tried = new Set();
+  for (const b of candidates) {
+    if (!b || tried.has(b)) continue;
+    tried.add(b);
+    try {
+      const fg = await uia.focusApp({ query: b, selfPid });
+      if (fg && fg.ok) return fg;
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Open a URL, folder, built-in Windows app, or installed Start Menu app AND verify it appeared.
+ */
+async function executeVerifiedOpen(
+  {
+    target,
+    label = "",
+    forceWeb = false,
+    allowReuseExisting = true,
+    shortcutDirs = null,
+    pollTimeoutMs = 3400,
+    pollIntervalMs = 100,
+  },
+  {
+    uia,
+    extensionBridge,
+    executor,
+    shell,
+    selectTabFn = null,
+    selfPid = process.pid,
+  } = {}
+) {
+  const plan = resolveOpenTarget(target, { forceWeb, shortcutDirs });
+
+  // 1) Website / Search URL
+  if (plan.kind === "url") {
+    const displayLabel = label || plan.label || plan.url;
+    const isHttp = /^https?:\/\//i.test(plan.url);
+    const preferredBrowser = plan.browser || "";
+
+    // Fast Path 1: Connected Browser Companion Extension (<15 ms, 0 tokens)
+    if (
+      isHttp &&
+      (!preferredBrowser || preferredBrowser === "chrome") &&
+      extensionBridge &&
+      typeof extensionBridge.isConnected === "function" &&
+      extensionBridge.isConnected()
+    ) {
+      let extRes = null;
+      try {
+        extRes = await extensionBridge.request("tabs.open", { url: plan.url, active: true }, 2500);
+      } catch {}
+      // Backward-compatible fallback if the live loaded extension has not yet reloaded `tabs.open`
+      if (!extRes || !extRes.ok) {
+        try {
+          extRes = await extensionBridge.request("tabs.goto", { url: plan.url, newTab: true }, 2500);
+        } catch {}
+      }
+      if (extRes && extRes.ok) {
+        const fg = await focusBrowserOnScreen(uia, preferredBrowser || "chrome", selfPid);
+        return {
+          ok: true,
+          lane: "L2",
+          verified: true,
+          url: plan.url,
+          label: displayLabel,
+          appName: (fg && fg.appName) || "chrome",
+          windowTitle: (extRes.tab && extRes.tab.title) || (fg && fg.title) || displayLabel,
+          hwnd: (fg && fg.hwnd) || 0,
+          reply: `Opened ${displayLabel}`,
+        };
+      }
+    }
+
+    // Fast Path 2: Explicit browser or OS default URL handler + real browser window verification
+    const beforeWinsRes = uia ? await uia.windows({ selfPid, includeMinimized: true }).catch(() => null) : null;
+    const beforeBrowserHwnds = new Set(
+      ((beforeWinsRes && beforeWinsRes.windows) || [])
+        .filter((w) => BROWSER_PROCESS_SET.has(String(w.appName || "").toLowerCase()))
+        .map((w) => Number(w.hwnd))
+    );
+
+    try {
+      if (preferredBrowser && isHttp) {
+        const child = spawn("cmd.exe", ["/c", "start", "", preferredBrowser, plan.url], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env: cleanEnvForSpawn(),
+        });
+        child.unref();
+      } else if (shell && typeof shell.openExternal === "function") {
+        await shell.openExternal(plan.url);
+      } else if (executor) {
+        const exRes = await executor.executeOne({ cmd_id: `open_url_${Date.now()}`, line: `open "${plan.url}"` }, "background");
+        if (!exRes || !exRes.ok) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: (exRes && exRes.error) || "open_failed",
+            reply: `Couldn't open ${displayLabel}.`,
+          };
+        }
+      } else {
+        return { ok: false, lane: "L0", error: "shell_unavailable", reply: `Couldn't open ${displayLabel} (shell unavailable).` };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: String((err && err.message) || err),
+        reply: `Couldn't open ${displayLabel}: ${(err && err.message) || err}`,
+      };
+    }
+
+    if (!isHttp) {
+      return { ok: true, lane: "L0", verified: true, url: plan.url, label: displayLabel, reply: `Opened ${displayLabel}` };
+    }
+
+    // Wait briefly if a browser was already open so the newly opened tab updates/activates, or wait up to pollTimeoutMs for cold browser startup
+    if (beforeBrowserHwnds.size > 0 && pollIntervalMs >= 20) {
+      await sleep(Math.min(120, pollIntervalMs));
+    }
+
+    const browserWin = await waitForMatchingWindow({
+      uia,
+      selfPid,
+      timeoutMs: pollTimeoutMs,
+      intervalMs: pollIntervalMs,
+      matchFn: (w) => {
+        const p = String(w.appName || "").toLowerCase();
+        if (preferredBrowser && p !== preferredBrowser) return false;
+        if (!BROWSER_PROCESS_SET.has(p)) return false;
+        return !beforeBrowserHwnds.has(Number(w.hwnd)) || beforeBrowserHwnds.size > 0;
+      },
+    });
+
+    if (!browserWin && uia) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "browser_window_not_verified",
+        reply: `Tried to open ${displayLabel}, but couldn't confirm a browser window opened on screen.`,
+      };
+    }
+
+    if (browserWin && uia && typeof uia.focusApp === "function") {
+      await uia.focusApp({ hwnd: browserWin.hwnd, selfPid }).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      lane: "L0",
+      verified: true,
+      url: plan.url,
+      label: displayLabel,
+      appName: (browserWin && browserWin.appName) || preferredBrowser || "browser",
+      windowTitle: (browserWin && browserWin.title) || displayLabel,
+      hwnd: (browserWin && browserWin.hwnd) || 0,
+      reply: `Opened ${displayLabel}`,
+    };
+  }
+
+  // 2) Known Local Folder ("open Downloads", "open Documents")
+  if (plan.kind === "folder") {
+    if (!shell || typeof shell.openPath !== "function") {
+      return { ok: false, lane: "L0", error: "shell_unavailable", reply: `Couldn't open ${plan.label}.` };
+    }
+    const beforeRes = uia ? await uia.windows({ selfPid }).catch(() => null) : null;
+    const beforeHwnds = new Set(((beforeRes && beforeRes.windows) || []).map((w) => Number(w.hwnd)));
+    const errMsg = await shell.openPath(plan.folderPath);
+    if (errMsg) {
+      return { ok: false, lane: "L0", error: errMsg, reply: `Couldn't open ${plan.label}: ${errMsg}` };
+    }
+    const folderTitleToken = plan.label.replace(/\s+folder$/i, "").toLowerCase();
+    const expWin = await waitForMatchingWindow({
+      uia,
+      selfPid,
+      timeoutMs: Math.min(2400, pollTimeoutMs),
+      intervalMs: pollIntervalMs,
+      matchFn: (w) => {
+        const appLow = String(w.appName || "").toLowerCase();
+        const titleLow = String(w.title || "").toLowerCase();
+        return appLow === "explorer" && (!beforeHwnds.has(Number(w.hwnd)) || titleLow.includes(folderTitleToken));
+      },
+    });
+    if (expWin && uia && typeof uia.focusApp === "function") {
+      await uia.focusApp({ hwnd: expWin.hwnd, selfPid }).catch(() => {});
+    }
+    return {
+      ok: true,
+      lane: "L0",
+      verified: Boolean(expWin || !uia),
+      label: plan.label,
+      appName: (expWin && expWin.appName) || "explorer",
+      windowTitle: (expWin && expWin.title) || plan.label,
+      hwnd: (expWin && expWin.hwnd) || 0,
+      reply: `Opened ${plan.label}`,
+    };
+  }
+
+  // 3) Built-in Windows App or Installed Start Menu Shortcut
+  if (plan.kind === "builtin_app" || plan.kind === "shortcut") {
+    const beforeRes = uia ? await uia.windows({ selfPid, includeMinimized: true }).catch(() => null) : null;
+    const beforeWins = (beforeRes && beforeRes.windows) || [];
+
+    // Focus existing window immediately (~3 ms) if the app is already open and user didn't request a new window
+    if (allowReuseExisting && beforeWins.length && plan.query !== "explorer" && plan.query !== "files") {
+      const existing = findMatchingOpenWindow(beforeWins, {
+        query: plan.query || plan.label,
+        processHints: plan.processHints || [],
+      });
+      if (existing && uia && typeof uia.focusApp === "function") {
+        const fg = await uia.focusApp({ hwnd: existing.hwnd, selfPid }).catch(() => null);
+        if (fg && fg.ok) {
+          return {
+            ok: true,
+            lane: "L0",
+            verified: true,
+            reused: true,
+            label: plan.label,
+            appName: fg.appName || existing.appName,
+            windowTitle: fg.title || existing.title,
+            hwnd: fg.hwnd || existing.hwnd,
+            reply: `Opened ${plan.label}`,
+          };
+        }
+      }
+    }
+
+    const beforeHwnds = new Set(beforeWins.filter((w) => !w.minimized).map((w) => Number(w.hwnd)));
+
+    // Launch via shortcut or built-in command
+    if (plan.kind === "shortcut") {
+      if (!shell || typeof shell.openPath !== "function") {
+        return { ok: false, lane: "L0", error: "shell_unavailable", reply: `Couldn't launch ${plan.label}.` };
+      }
+      const errMsg = await shell.openPath(plan.shortcutPath);
+      if (errMsg) {
+        const fallbackSite = KNOWN_SITES[String(plan.query || "").toLowerCase()];
+        if (fallbackSite) {
+          return executeVerifiedOpen(
+            { target: fallbackSite.url, label: fallbackSite.label, forceWeb: true, pollTimeoutMs, pollIntervalMs },
+            { uia, extensionBridge, executor, shell, selectTabFn, selfPid }
+          );
+        }
+        return { ok: false, lane: "L0", error: errMsg, reply: `Couldn't launch ${plan.label}: ${errMsg}` };
+      }
+    } else if (executor) {
+      const exRes = await executor.executeOne({ cmd_id: `open_app_${Date.now()}`, line: `open "${plan.query}"` }, "background");
+      if (!exRes || !exRes.ok) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: (exRes && exRes.error) || "launch_failed",
+          reply: `Couldn't launch ${plan.label}.`,
+        };
+      }
+    } else {
+      const [exe, ...args] = plan.cmd;
+      const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env: cleanEnvForSpawn() });
+      child.unref();
+    }
+
+    const hints = (plan.processHints || []).map((h) => h.toLowerCase());
+    const qLow = String(plan.query || "").toLowerCase();
+    const labelLow = String(plan.label || "").toLowerCase();
+
+    const launchedWin = await waitForMatchingWindow({
+      uia,
+      selfPid,
+      timeoutMs: pollTimeoutMs,
+      intervalMs: pollIntervalMs,
+      matchFn: (w) => {
+        if (!beforeHwnds.has(Number(w.hwnd))) return true;
+        const appLow = String(w.appName || "").toLowerCase();
+        const titleLow = String(w.title || "").toLowerCase();
+        if (hints.length && hints.includes(appLow)) return true;
+        if (qLow && (appLow.includes(qLow) || titleLow.includes(qLow))) return true;
+        if (labelLow && (appLow.includes(labelLow) || titleLow.includes(labelLow))) return true;
+        return false;
+      },
+    });
+
+    if (!launchedWin && uia) {
+      const fallbackSite = KNOWN_SITES[qLow];
+      if (fallbackSite) {
+        return executeVerifiedOpen(
+          { target: fallbackSite.url, label: fallbackSite.label, forceWeb: true, pollTimeoutMs, pollIntervalMs },
+          { uia, extensionBridge, executor, shell, selectTabFn, selfPid }
+        );
+      }
+      return {
+        ok: false,
+        lane: "L0",
+        error: "window_did_not_appear",
+        reply: `Tried to open ${plan.label}, but no window appeared on screen — make sure ${plan.label} is installed on this PC.`,
+      };
+    }
+
+    if (launchedWin && uia && typeof uia.focusApp === "function") {
+      await uia.focusApp({ hwnd: launchedWin.hwnd, selfPid }).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      lane: "L0",
+      verified: true,
+      label: plan.label,
+      appName: (launchedWin && launchedWin.appName) || plan.label,
+      windowTitle: (launchedWin && launchedWin.title) || plan.label,
+      hwnd: (launchedWin && launchedWin.hwnd) || 0,
+      reply: `Opened ${plan.label}`,
+    };
+  }
+
+  // 4) Unknown Target — check already-open desktop windows & browser tabs first; otherwise fail fast & honestly!
+  const cleanName = plan.cleanName || String(target || "").trim();
+  if (uia && typeof uia.windows === "function" && cleanName) {
+    const winsRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
+    const existing = findMatchingOpenWindow((winsRes && winsRes.windows) || [], { query: cleanName });
+    if (existing && typeof uia.focusApp === "function") {
+      const fg = await uia.focusApp({ hwnd: existing.hwnd, selfPid }).catch(() => null);
+      if (fg && fg.ok) {
+        return {
+          ok: true,
+          lane: "L0",
+          verified: true,
+          reused: true,
+          label: existing.appName,
+          appName: fg.appName || existing.appName,
+          windowTitle: fg.title || existing.title,
+          hwnd: fg.hwnd || existing.hwnd,
+          reply: `Switched to ${fg.appName || existing.appName} (${fg.title || existing.title})`,
+        };
+      }
+    }
+  }
+
+  if (typeof selectTabFn === "function" && cleanName) {
+    try {
+      const tabRes = await selectTabFn({ query: cleanName });
+      if (tabRes && tabRes.ok && tabRes.tab) {
+        const fg = await focusBrowserOnScreen(uia, tabRes.tab.browser || "chrome", selfPid);
+        return {
+          ok: true,
+          lane: "L0",
+          verified: true,
+          viaTab: true,
+          appName: (fg && fg.appName) || "chrome",
+          windowTitle: tabRes.tab.title,
+          hwnd: (fg && fg.hwnd) || 0,
+          reply: `Switched to open tab "${tabRes.tab.title}"`,
+        };
+      }
+    } catch {}
+  }
+
+  const domainHint = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return {
+    ok: false,
+    lane: "L0",
+    error: "target_not_found",
+    reply: `Couldn't find an installed app or known website named "${cleanName}".${domainHint ? ` If it's a website, try "open ${domainHint}.com".` : ""}`,
+  };
+}
+
+/**
+ * Close, minimize, or maximize an app window with open-state & post-close verification.
+ */
+async function executeVerifiedWindowManage(
+  {
+    action = "close",
+    query = "",
+    activeWindow = false,
+    verifyDelayMs = 140,
+  },
+  {
+    uia,
+    selfPid = process.pid,
+  } = {}
+) {
+  if (!uia || typeof uia.windows !== "function") {
+    return { ok: false, lane: "L0", error: "uia_unavailable", reply: "Window control is unavailable right now." };
+  }
+
+  const winsRes = await uia.windows({ selfPid, includeMinimized: true });
+  const wins = (winsRes && Array.isArray(winsRes.windows)) ? winsRes.windows : [];
+  let target = null;
+
+  if (activeWindow) {
+    const fgHwnd = Number((winsRes && winsRes.foregroundHwnd) || 0);
+    target = wins.find((w) => Number(w.hwnd) === fgHwnd) || wins.find((w) => w.foreground) || wins.find((w) => !w.minimized) || null;
+  } else {
+    target = findMatchingOpenWindow(wins, { query });
+  }
+
+  if (!target) {
+    const name = query || "That window";
+    return {
+      ok: false,
+      lane: "L0",
+      error: "window_not_open",
+      reply: `${name} isn't open right now.`,
+    };
+  }
+
+  if (action === "minimize") {
+    const res = await uia.minimizeWindow({ hwnd: target.hwnd, selfPid });
+    return {
+      ok: Boolean(res && res.ok),
+      lane: "L0",
+      appName: target.appName,
+      windowTitle: target.title,
+      hwnd: target.hwnd,
+      error: res && res.ok ? undefined : (res && res.error) || "minimize_failed",
+      reply: res && res.ok ? `Minimized ${target.appName} (${target.title})` : `Couldn't minimize ${target.appName}.`,
+    };
+  }
+
+  if (action === "maximize") {
+    const res = typeof uia.maximizeWindow === "function"
+      ? await uia.maximizeWindow({ hwnd: target.hwnd, selfPid })
+      : await uia.focusApp({ hwnd: target.hwnd, selfPid });
+    return {
+      ok: Boolean(res && res.ok),
+      lane: "L0",
+      appName: target.appName,
+      windowTitle: target.title,
+      hwnd: target.hwnd,
+      error: res && res.ok ? undefined : (res && res.error) || "maximize_failed",
+      reply: res && res.ok ? `Maximized ${target.appName} (${target.title})` : `Couldn't maximize ${target.appName}.`,
+    };
+  }
+
+  // Close window + verify it actually closed!
+  const closeRes = await uia.closeWindow({ hwnd: target.hwnd, selfPid });
+  if (!closeRes || !closeRes.ok) {
+    return {
+      ok: false,
+      lane: "L0",
+      error: (closeRes && closeRes.error) || "close_failed",
+      reply: `Couldn't close ${target.appName}: ${(closeRes && closeRes.error) || "blocked"}.`,
+    };
+  }
+
+  if (verifyDelayMs > 0) {
+    await sleep(verifyDelayMs);
+  }
+  const afterRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
+  const stillOpen = ((afterRes && afterRes.windows) || []).some((w) => Number(w.hwnd) === Number(target.hwnd));
+  if (stillOpen) {
+    if (typeof uia.focusApp === "function") {
+      await uia.focusApp({ hwnd: target.hwnd, selfPid }).catch(() => {});
+    }
+    return {
+      ok: false,
+      lane: "L0",
+      error: "close_pending_confirmation",
+      appName: target.appName,
+      windowTitle: target.title,
+      hwnd: target.hwnd,
+      reply: `Asked ${target.appName} to close, but its window is still open (check if it's asking to save changes).`,
+    };
+  }
+
+  return {
+    ok: true,
+    lane: "L0",
+    closedVerified: true,
+    appName: target.appName,
+    windowTitle: target.title,
+    hwnd: target.hwnd,
+    reply: `Closed ${target.appName} (${target.title})`,
+  };
+}
+
+/**
+ * Focus an open app window, or seamlessly switch to a matching open browser tab if no desktop app matches.
+ */
+async function executeVerifiedFocusApp(
+  { query = "" },
+  { uia, selectTabFn = null, selfPid = process.pid } = {}
+) {
+  if (!uia || typeof uia.focusApp !== "function") {
+    return { ok: false, lane: "L0", error: "uia_unavailable", reply: "Window switching is unavailable right now." };
+  }
+
+  const res = await uia.focusApp({ query, selfPid });
+  if (res && res.ok) {
+    return {
+      ok: true,
+      lane: "L0",
+      appName: res.appName,
+      windowTitle: res.title,
+      hwnd: res.hwnd || 0,
+      reply: `Switched to ${res.appName} (${res.title})`,
+    };
+  }
+
+  if (typeof selectTabFn === "function" && query) {
+    try {
+      const tabRes = await selectTabFn({ query });
+      if (tabRes && tabRes.ok && tabRes.tab) {
+        const fg = await focusBrowserOnScreen(uia, tabRes.tab.browser || "chrome", selfPid);
+        return {
+          ok: true,
+          lane: "L0",
+          viaTab: true,
+          appName: (fg && fg.appName) || "chrome",
+          windowTitle: tabRes.tab.title,
+          hwnd: (fg && fg.hwnd) || 0,
+          reply: `Switched to tab "${tabRes.tab.title}"`,
+        };
+      }
+    } catch {}
+  }
+
+  return {
+    ok: false,
+    lane: "L0",
+    error: "window_not_found",
+    reply: `Couldn't find an open window or browser tab matching "${query}".`,
+  };
+}
+
+module.exports = {
+  BROWSER_PROCESS_SET,
+  PROCESS_ALIASES,
+  findMatchingOpenWindow,
+  waitForMatchingWindow,
+  executeVerifiedOpen,
+  executeVerifiedWindowManage,
+  executeVerifiedFocusApp,
+};

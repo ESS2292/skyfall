@@ -56,6 +56,11 @@ const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resi
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
 const { classifyCommand, isRiskyControlName } = require("./router");
 const {
+  executeVerifiedOpen,
+  executeVerifiedWindowManage,
+  executeVerifiedFocusApp,
+} = require("./verified-actions");
+const {
   ensureAntigravityPluginInstalled,
   resolveExtensionDir,
   resolveNativeHostExe,
@@ -162,6 +167,19 @@ let lastEscDown = false;
 let lastEscTapAt = 0;
 let isBusy = false;
 let brainTaskActive = false;
+let pendingL4Metric = null;
+
+function finalizePendingL4Metric(ok, detailOverride = "") {
+  if (!pendingL4Metric || pendingL4Metric.recorded) return;
+  pendingL4Metric.recorded = true;
+  recordAndPushMetric({
+    lane: "L4",
+    action: pendingL4Metric.action,
+    ok: Boolean(ok),
+    elapsedMs: Math.max(1, Date.now() - pendingL4Metric.startedAt),
+    detail: detailOverride || pendingL4Metric.provider || "vision",
+  });
+}
 let sessionTargetApp = null;
 let sessionIsLocal = false;
 let numbersVisible = false;
@@ -938,8 +956,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         let actRes;
         if (cand.action === "close") actRes = await uia.closeWindow({ hwnd: cand.hwnd, selfPid: process.pid });
         else if (cand.action === "minimize") actRes = await uia.minimizeWindow({ hwnd: cand.hwnd, selfPid: process.pid });
+        else if (cand.action === "maximize") actRes = await uia.maximizeWindow({ hwnd: cand.hwnd, selfPid: process.pid });
         else actRes = await uia.focusApp({ hwnd: cand.hwnd, selfPid: process.pid });
-        const verb = cand.action === "close" ? "Closed" : cand.action === "minimize" ? "Minimized" : "Switched to";
+        const verb = cand.action === "close" ? "Closed" : cand.action === "minimize" ? "Minimized" : cand.action === "maximize" ? "Maximized" : "Switched to";
         const msg = actRes && actRes.ok
           ? `${verb} alternate window ${cand.appName} (${cand.title}) [${alt.index + 1}/${alt.total}]`
           : `Couldn't switch to alternate window: ${(actRes && actRes.error) || "not found"}`;
@@ -1005,10 +1024,19 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         actRes = await uia.closeWindow({ hwnd: target.hwnd, selfPid: process.pid });
       } else if (route.action === "minimize") {
         actRes = await uia.minimizeWindow({ hwnd: target.hwnd, selfPid: process.pid });
+      } else if (route.action === "maximize") {
+        actRes = await uia.maximizeWindow({ hwnd: target.hwnd, selfPid: process.pid });
       } else {
         actRes = await uia.focusApp({ hwnd: target.hwnd, selfPid: process.pid });
       }
-      const verb = route.action === "close" ? "Closed" : route.action === "minimize" ? "Minimized" : "Switched to";
+      const verb =
+        route.action === "close"
+          ? "Closed"
+          : route.action === "minimize"
+            ? "Minimized"
+            : route.action === "maximize"
+              ? "Maximized"
+              : "Switched to";
       const msg = actRes && actRes.ok
         ? `${verb} ${target.appName} (${target.title}) (${Date.now() - t0} ms)`
         : `Couldn't ${route.action} ${target.appName}: ${(actRes && actRes.error) || "failed"}`;
@@ -1208,25 +1236,111 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       return { ok: true, lane: "L0" };
     }
 
-    if (route.kind === "focus_app") {
-      const res = await uia.focusApp({ query: route.query, selfPid: process.pid });
-      const msg = res.ok ? `Switched to ${res.appName} (${res.title})` : `Couldn't find an open window matching "${route.query}"`;
+    if (route.kind === "media_key") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        const msg = `${modeWord}: would run ${route.label}`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: true, lane: "L0" };
+      }
+      const repeats = Math.max(1, Math.min(10, Number(route.repeats) || 1));
+      if (win32 && typeof win32.pressChord === "function") {
+        for (let i = 0; i < repeats; i++) {
+          win32.pressChord(route.key);
+        }
+      }
+      const msg = `${route.label} (${Date.now() - t0} ms)`;
       sendBar({ type: "say", text: msg });
-      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: route.key });
+      return { ok: true, lane: "L0" };
+    }
+
+    if (route.kind === "mouse_local") {
+      const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true, label: route.label });
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        const msg = `${modeWord}: would ${route.label.toLowerCase()} at cursor`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: true, lane: "L0" };
+      }
+      if (getEffectiveShieldState().shielded) {
+        const msg = "Blocked by Privacy Shield.";
+        sendBar({ type: "say", text: msg });
+        return { ok: false, lane: "L0", error: "privacy_shielded" };
+      }
+      if (win32 && typeof win32.clickAt === "function") {
+        win32.clickAt(ptr.x, ptr.y, route.button || "left", route.count || 1);
+      }
+      sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true });
+      const msg = `${route.label} (${Date.now() - t0} ms)`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: route.label });
+      return { ok: true, lane: "L0" };
+    }
+
+    if (route.kind === "window_manage") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        const msg = `${modeWord}: would ${route.action} ${route.query || "current window"}`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: true, lane: "L0" };
+      }
+      const res = await executeVerifiedWindowManage(
+        {
+          action: route.action,
+          query: route.query || "",
+          activeWindow: Boolean(route.activeWindow),
+        },
+        { uia, selfPid: process.pid }
+      );
+      const msg = `${res.reply} (${Date.now() - t0} ms)`;
+      sendBar({ type: "say", text: res.ok ? msg : res.reply });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: res.reply });
+      if (followUpMemory && res.ok) {
+        followUpMemory.record({
+          command: clean,
+          lane: "L0",
+          kind: "window_manage",
+          ok: true,
+          reply: res.reply,
+          appName: res.appName || "",
+          windowTitle: res.windowTitle || "",
+          hwnd: res.hwnd || 0,
+          target: res.windowTitle || res.appName || "",
+        });
+      }
+      return res;
+    }
+
+    if (route.kind === "focus_app") {
+      const res = await executeVerifiedFocusApp(
+        { query: route.query },
+        {
+          uia,
+          selectTabFn: (opts) => handleBridgeSelectTab(opts),
+          selfPid: process.pid,
+        }
+      );
+      sendBar({ type: "say", text: res.reply });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: res.reply });
       if (followUpMemory && res.ok) {
         followUpMemory.record({
           command: clean,
           lane: "L0",
           kind: "focus_app",
           ok: true,
-          reply: msg,
-          appName: res.appName,
-          windowTitle: res.title,
+          reply: res.reply,
+          appName: res.appName || "",
+          windowTitle: res.windowTitle || "",
           hwnd: res.hwnd || 0,
-          target: res.title,
+          target: res.windowTitle || "",
         });
       }
-      return { ok: Boolean(res.ok), lane: "L0", appName: res.appName, windowTitle: res.title, hwnd: res.hwnd };
+      return res;
     }
 
     if (route.kind === "chord") {
@@ -1255,13 +1369,49 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "open") {
-      const res = await executor.executeOne({ cmd_id: `open_${Date.now()}`, line: `open "${route.target}"` }, activeMode === "guide" ? "background" : activeMode);
-      if (res.ok) {
-        sendBar({ type: "say", text: `Opened ${route.target} (${Date.now() - t0} ms)` });
-        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: route.target });
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        const msg = `${modeWord}: would open ${route.label || route.target}`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
         return { ok: true, lane: "L0" };
       }
-      // If not in local allowlist, fall through to Vision Brain or app focus!
+      const allowReuseExisting = !/\bnew\b/i.test(clean);
+      const res = await executeVerifiedOpen(
+        {
+          target: route.target,
+          label: route.label || "",
+          forceWeb: Boolean(route.forceWeb),
+          allowReuseExisting,
+        },
+        {
+          uia,
+          extensionBridge,
+          executor,
+          shell,
+          selectTabFn: (opts) => handleBridgeSelectTab(opts),
+          selfPid: process.pid,
+        }
+      );
+      const usedLane = res.lane || "L0";
+      const timedMsg = res.ok ? `${res.reply} (${Date.now() - t0} ms)` : res.reply;
+      sendBar({ type: "say", text: timedMsg });
+      recordAndPushMetric({ lane: usedLane, action: clean, ok: Boolean(res.ok), elapsedMs: Date.now() - t0, detail: res.reply });
+      if (followUpMemory && res.ok) {
+        followUpMemory.record({
+          command: clean,
+          lane: usedLane,
+          kind: "open",
+          ok: true,
+          reply: res.reply,
+          appName: res.appName || "",
+          windowTitle: res.windowTitle || "",
+          hwnd: res.hwnd || 0,
+          target: res.label || route.target,
+        });
+      }
+      if (res.ok && workflows) workflows.recordRecentAction(clean, { lane: usedLane, ok: true });
+      return res;
     }
   }
 
@@ -1686,13 +1836,25 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     return { ok: false, lane: "L4", error: "privacy_shielded" };
   }
   brainTaskActive = true;
+  pendingL4Metric = {
+    action: clean,
+    startedAt: t0,
+    provider: (brain && brain.brainInfo && brain.brainInfo.provider) || "vision",
+    recorded: false,
+  };
   if (visionBudget) visionBudget.beginTask(cfg.tokenMode || "eco");
   if (l4CapturePump) {
     await l4CapturePump.captureOnce({ force: true }).catch(() => {});
     l4CapturePump.start();
   }
-  brain.sendText(clean);
-  recordAndPushMetric({ lane: "L4", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: brain.brainInfo?.provider || "vision" });
+  const sent = brain.sendText(clean);
+  if (!sent) {
+    brainTaskActive = false;
+    if (l4CapturePump) l4CapturePump.stop();
+    if (visionBudget) visionBudget.endTask();
+    finalizePendingL4Metric(false, "brain_send_failed");
+    return { ok: false, lane: "L4", error: "Skyfall's vision connection wasn't ready — please try again." };
+  }
   return { ok: true, lane: "L4" };
 }
 
@@ -1720,14 +1882,21 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   if (visionBudget) visionBudget.endTask();
   sessionTargetApp = null;
   sessionIsLocal = false;
+  brainReconnectBackoff.cancel();
   if (brain) await brain.stop();
-  brain = new BrainClient();
+  const currentBrain = new BrainClient();
+  brain = currentBrain;
 
-  brain.on("log", (line) => sendBar({ type: "brain.log", line }));
-  brain.on("disconnected", (info) => {
+  currentBrain.on("log", (line) => {
+    if (brain === currentBrain) sendBar({ type: "brain.log", line });
+  });
+  currentBrain.on("disconnected", (info) => {
+    if (brain !== currentBrain) return;
     isBusy = false;
     brainTaskActive = false;
     if (l4CapturePump) l4CapturePump.stop();
+    if (visionBudget) visionBudget.endTask();
+    finalizePendingL4Metric(false, (info && info.reason) || "disconnected");
     sessionTargetApp = null;
     sendBar({ type: "brain.disconnected", ...info });
     sendOverlay({ kind: "cursor", state: "idle" });
@@ -1771,28 +1940,33 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   });
 
   brain.on("msg:task.updated", (data) => {
+    if (brain !== currentBrain) return;
     activeTask = data;
     if (data.state === "done") {
       isBusy = false;
       brainTaskActive = false;
       if (l4CapturePump) l4CapturePump.stop();
       if (visionBudget) visionBudget.endTask();
+      finalizePendingL4Metric(true);
       sendOverlay({ kind: "cursor", state: "done" });
-    } else if (data.state === "stopped" || data.state === "failed") {
+    } else if (data.state === "stopped" || data.state === "failed" || data.state === "cancelled" || data.state === "error") {
       isBusy = false;
       brainTaskActive = false;
       if (l4CapturePump) l4CapturePump.stop();
       if (visionBudget) visionBudget.endTask();
-      sendOverlay({ kind: "cursor", state: data.state === "failed" ? "error" : "paused" });
+      finalizePendingL4Metric(false, data.error || data.reason || data.state);
+      sendOverlay({ kind: "cursor", state: data.state === "failed" || data.state === "error" ? "error" : "paused" });
     }
     sendBar({ type: "task", task: data });
   });
 
   brain.on("msg:error", (data) => {
+    if (brain !== currentBrain) return;
     isBusy = false;
     brainTaskActive = false;
     if (l4CapturePump) l4CapturePump.stop();
     if (visionBudget) visionBudget.endTask();
+    finalizePendingL4Metric(false, (data && data.message) || "brain_error");
     sendOverlay({ kind: "cursor", state: "error", detail: data.message || "" });
     sendBar({ type: "error", code: data.code, message: data.message });
   });
@@ -2032,15 +2206,45 @@ async function handleBridgeDo({ command, mode }) {
               clearTimeout(timer);
               activeBrain.removeListener("msg:task.updated", onTask);
               activeBrain.removeListener("msg:error", onErr);
+              activeBrain.removeListener("disconnected", onDisc);
               resolve(payload);
             };
             const onTask = (d) => {
-              if (d && (d.state === "done" || d.state === "stopped")) finish({ done: true, task: d });
+              if (!d || !d.state) return;
+              if (d.state === "done") {
+                finish({ done: true, state: "done", task: d });
+              } else if (d.state === "stopped" || d.state === "failed" || d.state === "cancelled" || d.state === "error") {
+                const noteText = Array.isArray(d.notes) && d.notes.length ? d.notes.join("; ") : "";
+                finish({
+                  done: false,
+                  state: d.state,
+                  task: d,
+                  error: d.error || d.reason || noteText || `Action ${d.state} before finishing.`,
+                });
+              }
             };
-            const onErr = (e) => finish({ done: false, error: (e && e.message) || "brain error" });
-            const timer = setTimeout(() => finish({ done: false, timedOut: true }), 25000);
+            const onErr = (e) => finish({ done: false, error: (e && e.message) || "Vision engine error." });
+            const onDisc = (info) =>
+              finish({
+                done: false,
+                disconnected: true,
+                error: `Vision connection closed before finishing${info && info.reason ? ` (${info.reason})` : ""}.`,
+              });
+            const timer = setTimeout(() => {
+              brainTaskActive = false;
+              isBusy = false;
+              if (l4CapturePump) l4CapturePump.stop();
+              if (visionBudget) visionBudget.endTask();
+              finalizePendingL4Metric(false, "timeout_25s");
+              finish({
+                done: false,
+                timedOut: true,
+                error: "Timed out after 25 seconds before finishing the action.",
+              });
+            }, 25000);
             activeBrain.on("msg:task.updated", onTask);
             activeBrain.on("msg:error", onErr);
+            activeBrain.on("disconnected", onDisc);
           });
         }
 
@@ -2049,8 +2253,16 @@ async function handleBridgeDo({ command, mode }) {
           sendOverlay({ kind: "ambient", state: "thinking", label: "Skyfall · Thinking", detail: command.slice(0, 56) });
           const outcome = await waitForBrainTask;
           const ok = Boolean(outcome && outcome.done && !outcome.error);
-          const l4Reply = replies.join("\n") || (outcome && outcome.task && (outcome.task.notes || []).join("; ")) || (outcome && outcome.error) || "Completed";
-          sendOverlay({ kind: "ambient", state: ok ? "done" : "error", detail: (replies[0] || command).slice(0, 56) });
+          const taskNotes = outcome && outcome.task && Array.isArray(outcome.task.notes) ? outcome.task.notes.join("; ") : "";
+          const l4Reply = ok
+            ? (replies.join("\n") || taskNotes || "Done")
+            : (replies.join("\n") || (outcome && outcome.error) || taskNotes || "Couldn't complete that action.");
+          sendOverlay({
+            kind: "ambient",
+            state: ok ? "done" : "error",
+            label: ok ? "Skyfall · Done" : "Skyfall · Attention",
+            detail: l4Reply.split("\n")[0].slice(0, 60),
+          });
           if (followUpMemory) {
             followUpMemory.record({
               command,
@@ -2065,6 +2277,7 @@ async function handleBridgeDo({ command, mode }) {
           }
           return {
             ok,
+            error: ok ? undefined : (outcome && outcome.error) || "vision_task_failed",
             lane: "L4",
             mode: desiredMode,
             elapsedMs: Date.now() - t0,

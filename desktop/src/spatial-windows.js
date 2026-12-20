@@ -36,6 +36,7 @@ function windowCenter(win) {
 
 const IGNORED_SHELL_TITLES = new Set([
   "program manager",
+  "shell handwriting canvas",
   "windows input experience",
   "default ime",
   "msctfime ui",
@@ -43,12 +44,23 @@ const IGNORED_SHELL_TITLES = new Set([
   "text input application",
 ]);
 
+const IGNORED_GHOST_PROCESSES = new Set([
+  "tabtip",
+  "textinputhost",
+  "searchhost",
+  "startmenuexperiencehost",
+  "shellexperiencehost",
+  "lockapp",
+  "gamebarftserver",
+]);
+
 function isUsableWindow(win) {
-  if (!win || !win.hwnd || !win.rect) return false;
+  if (!win || !win.hwnd || !win.rect || win.minimized) return false;
   const titleLow = String(win.title || "").trim().toLowerCase();
   const appLow = String(win.appName || "").trim().toLowerCase();
   if (!titleLow || IGNORED_SHELL_TITLES.has(titleLow)) return false;
-  if (appLow === "textinputhost" || appLow === "applicationframehost" && titleLow === "settings" && (Number(win.rect.w) || 0) < 120) return false;
+  if (IGNORED_GHOST_PROCESSES.has(appLow)) return false;
+  if (appLow === "applicationframehost" && titleLow === "settings" && (Number(win.rect.w) || 0) < 120) return false;
   const w = Number(win.rect.w) || 0;
   const h = Number(win.rect.h) || 0;
   return w >= 80 && h >= 60;

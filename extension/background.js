@@ -348,6 +348,34 @@ async function handleRpc(method, params = {}) {
     return { ok: true, title: target.title || "", muted: nextMuted, elapsedMs: Math.round(performance.now() - t0) };
   }
 
+  if (method === "tabs.open") {
+    const raw = String(params.url || "").trim();
+    if (raw && !/^https?:\/\//i.test(raw)) {
+      return { ok: false, error: "Only http/https URLs are allowed." };
+    }
+    const active = params.active !== false && params.background !== true;
+    let created = null;
+    try {
+      created = await chrome.tabs.create(raw ? { url: raw, active } : { active });
+    } catch {
+      // No browser window open yet inside Chrome background mode — create a fresh normal window.
+      const win = await chrome.windows.create(raw ? { url: raw, focused: active } : { focused: active });
+      created = (win && Array.isArray(win.tabs) && win.tabs[0]) || null;
+    }
+    if (!created) return { ok: false, error: "Failed to open browser tab." };
+    if (active && created.windowId) {
+      try {
+        await chrome.windows.update(created.windowId, { focused: true, drawAttention: false });
+      } catch {}
+    }
+    return {
+      ok: true,
+      tab: mapTab(created),
+      windowId: created.windowId || null,
+      elapsedMs: Math.round(performance.now() - t0),
+    };
+  }
+
   if (method === "tabs.goto") {
     const raw = String(params.url || "").trim();
     if (!/^https?:\/\//i.test(raw)) return { ok: false, error: "Only http/https URLs are allowed." };

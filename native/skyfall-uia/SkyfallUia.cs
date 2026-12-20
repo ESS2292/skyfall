@@ -77,6 +77,12 @@ namespace SkyfallUia
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         internal static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+        [DllImport("user32.dll")]
+        internal static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("dwmapi.dll")]
+        internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
         internal delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll")]
@@ -261,6 +267,9 @@ namespace SkyfallUia
                                 break;
                             case "minimize_window":
                                 resp = HandleMinimizeWindow(req);
+                                break;
+                            case "maximize_window":
+                                resp = HandleMaximizeWindow(req);
                                 break;
                             case "move_window":
                                 resp = HandleMoveWindow(req);
@@ -464,29 +473,108 @@ namespace SkyfallUia
             return n > 0 ? Truncate(sb.ToString(), 120) : "";
         }
 
+        private static readonly HashSet<string> GhostProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "tabtip",
+            "textinputhost",
+            "searchhost",
+            "startmenuexperiencehost",
+            "shellexperiencehost",
+            "lockapp",
+            "gamebarftserver"
+        };
+
+        private static readonly HashSet<string> GhostWindowTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Program Manager",
+            "Shell Handwriting Canvas",
+            "Windows Input Experience",
+            "Default IME",
+            "MSCTFIME UI",
+            "Text Input Application",
+            "NVIDIA GeForce Overlay"
+        };
+
+        private static bool IsWindowCloaked(IntPtr hWnd)
+        {
+            try
+            {
+                int cloaked = 0;
+                // DWMWA_CLOAKED = 14
+                int hr = NativeWin32.DwmGetWindowAttribute(hWnd, 14, out cloaked, sizeof(int));
+                return hr == 0 && cloaked != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsToolWindowWithoutAppStyle(IntPtr hWnd)
+        {
+            try
+            {
+                const int GWL_EXSTYLE = -20;
+                const int WS_EX_TOOLWINDOW = 0x00000080;
+                const int WS_EX_APPWINDOW = 0x00040000;
+                const int WS_EX_NOACTIVATE = 0x08000000;
+                int ex = NativeWin32.GetWindowLong(hWnd, GWL_EXSTYLE);
+                if ((ex & WS_EX_APPWINDOW) != 0) return false;
+                return (ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsGhostShellWindow(IntPtr hWnd, string procName, string title)
+        {
+            if (string.IsNullOrEmpty(title) || GhostWindowTitles.Contains(title.Trim())) return true;
+            if (!string.IsNullOrEmpty(procName) && GhostProcessNames.Contains(procName.Trim())) return true;
+            if (IsWindowCloaked(hWnd)) return true;
+            if (IsToolWindowWithoutAppStyle(hWnd)) return true;
+            string cls = WindowClassName(hWnd);
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "IPTip_Main_Window")
+            {
+                return true;
+            }
+            return false;
+        }
+
         private static Dictionary<string, object> HandleWindows(Dictionary<string, object> req)
         {
             int selfPid = GetInt(req, "selfPid", 0);
+            bool includeMinimized = GetBool(req, "includeMinimized", false);
             IntPtr fgHwnd = NativeWin32.GetForegroundWindow();
             var list = new List<Dictionary<string, object>>();
             var seenPids = new HashSet<int>();
             NativeWin32.EnumWindows((hWnd, _) =>
             {
-                if (!NativeWin32.IsWindowVisible(hWnd) || NativeWin32.IsIconic(hWnd)) return true;
+                if (!NativeWin32.IsWindowVisible(hWnd)) return true;
+                bool iconic = NativeWin32.IsIconic(hWnd);
+                if (iconic && !includeMinimized) return true;
                 int pid;
                 NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
                 if (pid <= 0 || pid == selfPid) return true;
                 string title = WindowTitle(hWnd);
                 if (string.IsNullOrEmpty(title)) return true;
-                NativeWin32.RECT r;
-                if (!NativeWin32.GetWindowRect(hWnd, out r)) return true;
-                int w = r.Right - r.Left;
-                int h = r.Bottom - r.Top;
-                if (w < 80 || h < 60) return true;
+                int w = 0;
+                int h = 0;
+                NativeWin32.RECT r = new NativeWin32.RECT();
+                if (!iconic)
+                {
+                    if (!NativeWin32.GetWindowRect(hWnd, out r)) return true;
+                    w = r.Right - r.Left;
+                    h = r.Bottom - r.Top;
+                    if (w < 80 || h < 60) return true;
+                }
 
                 string procName;
                 string winId = ProcessIdentity(pid, hWnd, out procName);
                 if (string.IsNullOrEmpty(procName)) return true;
+                if (IsGhostShellWindow(hWnd, procName, title)) return true;
+
                 list.Add(new Dictionary<string, object>
                 {
                     { "hwnd", hWnd.ToInt64() },
@@ -495,6 +583,7 @@ namespace SkyfallUia
                     { "title", title },
                     { "windowId", winId },
                     { "foreground", hWnd == fgHwnd },
+                    { "minimized", iconic },
                     { "rect", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "w", w }, { "h", h } } }
                 });
                 seenPids.Add(pid);
@@ -571,8 +660,15 @@ namespace SkyfallUia
             if (q == "google chrome") return "chrome";
             if (q == "microsoft edge" || q == "edge") return "msedge";
             if (q == "brave browser") return "brave";
+            if (q == "mozilla firefox") return "firefox";
             if (q == "vs code" || q == "vscode" || q == "visual studio code") return "code";
-            if (q == "file explorer") return "explorer";
+            if (q == "file explorer" || q == "files") return "explorer";
+            if (q == "calculator" || q == "calc") return "calculatorapp";
+            if (q == "windows terminal" || q == "terminal") return "windowsterminal";
+            if (q == "task manager") return "taskmgr";
+            if (q == "settings" || q == "windows settings" || q == "system settings") return "systemsettings";
+            if (q == "command prompt") return "cmd";
+            if (q == "paint" || q == "ms paint") return "mspaint";
             return q;
         }
 
@@ -637,6 +733,7 @@ namespace SkyfallUia
 
                 string procName;
                 ProcessIdentity(pid, hWnd, out procName);
+                if (IsGhostShellWindow(hWnd, procName, title)) return true;
                 string pLow = (procName ?? "").ToLowerInvariant();
                 string tLow = title.ToLowerInvariant();
 
@@ -1256,7 +1353,7 @@ namespace SkyfallUia
                 {
                     int pid;
                     NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
-                    if (pid == targetPid && NativeWin32.IsWindowVisible(hWnd) && !NativeWin32.IsIconic(hWnd))
+                    if (pid == targetPid && NativeWin32.IsWindowVisible(hWnd) && !NativeWin32.IsIconic(hWnd) && !IsWindowCloaked(hWnd))
                     {
                         found = hWnd;
                         return false;
@@ -1368,7 +1465,7 @@ namespace SkyfallUia
             Action<AutomationElement, int, bool> visit = null;
             visit = (parent, depth, inDialog) =>
             {
-                if (depth > 34 || budget <= 0 || sw.ElapsedMilliseconds > 600)
+                if (depth > 34 || budget <= 0 || sw.ElapsedMilliseconds > 380)
                 {
                     truncated = true;
                     return;
@@ -1379,7 +1476,7 @@ namespace SkyfallUia
                 while (child != null)
                 {
                     budget--;
-                    if (budget <= 0 || sw.ElapsedMilliseconds > 600)
+                    if (budget <= 0 || sw.ElapsedMilliseconds > 380)
                     {
                         truncated = true;
                         return;
@@ -2044,6 +2141,39 @@ namespace SkyfallUia
             ProcessIdentity(pid, hwnd, out appName);
             string title = WindowTitle(hwnd);
             NativeWin32.ShowWindow(hwnd, 6 /* SW_MINIMIZE */);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "hwnd", rawHwnd },
+                { "appName", appName },
+                { "title", title }
+            };
+        }
+
+        private static Dictionary<string, object> HandleMaximizeWindow(Dictionary<string, object> req)
+        {
+            long rawHwnd = GetLong(req, "hwnd", 0);
+            int selfPid = GetInt(req, "selfPid", 0);
+            if (rawHwnd <= 0)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "invalid_hwnd" } };
+            }
+            IntPtr hwnd = new IntPtr(rawHwnd);
+            if (!NativeWin32.IsWindowVisible(hwnd))
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "window_not_visible" } };
+            }
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid <= 0 || pid == selfPid)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "cannot_maximize_self" } };
+            }
+            string appName;
+            ProcessIdentity(pid, hwnd, out appName);
+            string title = WindowTitle(hwnd);
+            NativeWin32.ShowWindow(hwnd, 3 /* SW_MAXIMIZE */);
+            ForceForegroundWindow(hwnd);
             return new Dictionary<string, object>
             {
                 { "ok", true },

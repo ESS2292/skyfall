@@ -144,8 +144,10 @@ class UiaClient {
     return this.request("ping", {}, 5000);
   }
 
-  windows({ selfPid = process.pid } = {}) {
-    return this.request("windows", { selfPid }, 1200);
+  windows({ selfPid = process.pid, includeMinimized = false } = {}) {
+    const payload = { selfPid };
+    if (includeMinimized) payload.includeMinimized = true;
+    return this.request("windows", payload, 1200);
   }
 
   focusApp({ query = "", hwnd = 0, selfPid = process.pid } = {}) {
@@ -160,6 +162,10 @@ class UiaClient {
 
   minimizeWindow({ hwnd, selfPid = process.pid } = {}) {
     return this.request("minimize_window", { hwnd: Number(hwnd) || 0, selfPid }, 1200);
+  }
+
+  maximizeWindow({ hwnd, selfPid = process.pid } = {}) {
+    return this.request("maximize_window", { hwnd: Number(hwnd) || 0, selfPid }, 1200);
   }
 
   atCursor({ action = "inspect", text = "", x, y, selfPid = process.pid } = {}) {
@@ -212,7 +218,7 @@ class UiaClient {
   }
 
   snapshot({ selfPid = process.pid, targetPid = 0, maxElements = 96 } = {}) {
-    return this.request("snapshot", { selfPid, targetPid, maxElements }, 1800);
+    return this.request("snapshot", { selfPid, targetPid, maxElements }, 3200);
   }
 
   find({ query, role = "" }) {
