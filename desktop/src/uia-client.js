@@ -102,6 +102,23 @@ class UiaClient {
     return this.request("focus_app", payload, 1500);
   }
 
+  closeWindow({ hwnd, selfPid = process.pid } = {}) {
+    return this.request("close_window", { hwnd: Number(hwnd) || 0, selfPid }, 1200);
+  }
+
+  minimizeWindow({ hwnd, selfPid = process.pid } = {}) {
+    return this.request("minimize_window", { hwnd: Number(hwnd) || 0, selfPid }, 1200);
+  }
+
+  atCursor({ action = "inspect", text = "", x, y, selfPid = process.pid } = {}) {
+    const payload = { action: String(action || "inspect"), text: String(text || ""), selfPid };
+    if (x !== undefined && x !== null && y !== undefined && y !== null) {
+      payload.x = Math.round(Number(x));
+      payload.y = Math.round(Number(y));
+    }
+    return this.request("at_cursor", payload, 1500);
+  }
+
   moveWindow({ hwnd, x, y, w, h, activate = false } = {}) {
     return this.request(
       "move_window",

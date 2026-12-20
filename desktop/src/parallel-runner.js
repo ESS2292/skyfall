@@ -12,6 +12,8 @@
  * foreground-exclusive steps strictly ordered so your physical mouse stays free.
  */
 
+const { AppTaskQueue, resolveLockKey } = require("./task-queue");
+
 const PARALLEL_SAFE_KINDS = new Set([
   "browser_tabs_list",
   "browser_tabs_close",
@@ -75,7 +77,7 @@ function isParallelSafeRoute(route) {
   return Boolean(route && PARALLEL_SAFE_KINDS.has(route.kind));
 }
 
-async function runParallelBatch(commands, { classify, executeOne, mode = null, maxCommands = 12 } = {}) {
+async function runParallelBatch(commands, { classify, executeOne, mode = null, maxCommands = 12, taskQueue = null, activeApp = "" } = {}) {
   const t0 = Date.now();
   const list = (Array.isArray(commands) ? commands : [])
     .map((c) => String(c || "").trim())
@@ -88,30 +90,41 @@ async function runParallelBatch(commands, { classify, executeOne, mode = null, m
 
   const annotated = list.map((command, index) => {
     const route = typeof classify === "function" ? classify(command) : null;
-    return { index, command, route, parallel: isParallelSafeRoute(route) };
+    const lockKey = resolveLockKey(route, { activeApp, command });
+    return { index, command, route, lockKey, parallel: isParallelSafeRoute(route) };
   });
 
   const parallelItems = annotated.filter((x) => x.parallel);
   const serialItems = annotated.filter((x) => !x.parallel);
   const results = new Array(list.length);
+  const queue = taskQueue || new AppTaskQueue();
 
-  // Run all independent parallel-safe lanes simultaneously while running serial foreground steps in order.
+  // Run independent parallel-safe lanes simultaneously while per-lock queues serialize any colliding resources.
   const parallelTask = Promise.allSettled(
     parallelItems.map(async (item) => {
-      const res = await executeOne(item.command, { mode, isBatchChild: true });
-      results[item.index] = { index: item.index, command: item.command, parallel: true, ...res };
+      const res = await queue.enqueue({
+        lockKey: item.lockKey,
+        command: item.command,
+        fn: () => executeOne(item.command, { mode, isBatchChild: true }),
+      });
+      results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, parallel: true, ...res };
     })
   );
 
   const serialTask = (async () => {
     for (const item of serialItems) {
       try {
-        const res = await executeOne(item.command, { mode, isBatchChild: true });
-        results[item.index] = { index: item.index, command: item.command, parallel: false, ...res };
+        const res = await queue.enqueue({
+          lockKey: "foreground",
+          command: item.command,
+          fn: () => executeOne(item.command, { mode, isBatchChild: true }),
+        });
+        results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, parallel: false, ...res };
       } catch (err) {
         results[item.index] = {
           index: item.index,
           command: item.command,
+          lockKey: item.lockKey,
           parallel: false,
           ok: false,
           error: String((err && err.message) || err),

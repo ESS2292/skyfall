@@ -58,6 +58,12 @@ namespace SkyfallUia
         internal static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
+        internal static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        internal static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
         internal static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
         [DllImport("kernel32.dll")]
@@ -180,7 +186,8 @@ namespace SkyfallUia
                                     { "version", "3.0" },
                                     { "pid", Process.GetCurrentProcess().Id },
                                     { "dpiAware", dpiOk },
-                                    { "ocrAvailable", GetOcrEngine() != null }
+                                    { "ocrAvailable", GetOcrEngine() != null },
+                                    { "cursorPointAvailable", true }
                                 };
                                 break;
                             case "ocr":
@@ -192,8 +199,17 @@ namespace SkyfallUia
                             case "focus_app":
                                 resp = HandleFocusApp(req);
                                 break;
+                            case "close_window":
+                                resp = HandleCloseWindow(req);
+                                break;
+                            case "minimize_window":
+                                resp = HandleMinimizeWindow(req);
+                                break;
                             case "move_window":
                                 resp = HandleMoveWindow(req);
+                                break;
+                            case "at_cursor":
+                                resp = HandleAtCursor(req);
                                 break;
                             case "snapshot":
                                 resp = HandleSnapshot(req);
@@ -368,6 +384,7 @@ namespace SkyfallUia
         private static Dictionary<string, object> HandleWindows(Dictionary<string, object> req)
         {
             int selfPid = GetInt(req, "selfPid", 0);
+            IntPtr fgHwnd = NativeWin32.GetForegroundWindow();
             var list = new List<Dictionary<string, object>>();
             var seenPids = new HashSet<int>();
             NativeWin32.EnumWindows((hWnd, _) =>
@@ -394,13 +411,14 @@ namespace SkyfallUia
                     { "appName", procName },
                     { "title", title },
                     { "windowId", winId },
+                    { "foreground", hWnd == fgHwnd },
                     { "rect", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "w", w }, { "h", h } } }
                 });
                 seenPids.Add(pid);
                 return list.Count < 48;
             }, IntPtr.Zero);
 
-            return new Dictionary<string, object> { { "ok", true }, { "windows", list } };
+            return new Dictionary<string, object> { { "ok", true }, { "foregroundHwnd", fgHwnd.ToInt64() }, { "windows", list } };
         }
 
         private static bool ForceForegroundWindow(IntPtr targetHwnd)
@@ -1886,6 +1904,373 @@ namespace SkyfallUia
             }
 
             return new Dictionary<string, object> { { "ok", false }, { "error", "bad_command" } };
+        }
+
+        private static Dictionary<string, object> HandleCloseWindow(Dictionary<string, object> req)
+        {
+            long rawHwnd = GetLong(req, "hwnd", 0);
+            int selfPid = GetInt(req, "selfPid", 0);
+            if (rawHwnd <= 0)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "invalid_hwnd" } };
+            }
+            IntPtr hwnd = new IntPtr(rawHwnd);
+            if (!NativeWin32.IsWindowVisible(hwnd))
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "window_not_visible" } };
+            }
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid <= 0 || pid == selfPid)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "cannot_close_self" } };
+            }
+            string cls = WindowClassName(hwnd);
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "shell_window_protected" } };
+            }
+            string appName;
+            ProcessIdentity(pid, hwnd, out appName);
+            string title = WindowTitle(hwnd);
+            const uint WM_CLOSE = 0x0010;
+            bool posted = NativeWin32.PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            return new Dictionary<string, object>
+            {
+                { "ok", posted },
+                { "hwnd", rawHwnd },
+                { "appName", appName },
+                { "title", title }
+            };
+        }
+
+        private static Dictionary<string, object> HandleMinimizeWindow(Dictionary<string, object> req)
+        {
+            long rawHwnd = GetLong(req, "hwnd", 0);
+            int selfPid = GetInt(req, "selfPid", 0);
+            if (rawHwnd <= 0)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "invalid_hwnd" } };
+            }
+            IntPtr hwnd = new IntPtr(rawHwnd);
+            if (!NativeWin32.IsWindowVisible(hwnd))
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "window_not_visible" } };
+            }
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid <= 0 || pid == selfPid)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "cannot_minimize_self" } };
+            }
+            string appName;
+            ProcessIdentity(pid, hwnd, out appName);
+            string title = WindowTitle(hwnd);
+            NativeWin32.ShowWindow(hwnd, 6 /* SW_MINIMIZE */);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "hwnd", rawHwnd },
+                { "appName", appName },
+                { "title", title }
+            };
+        }
+
+        private static string ReadElementTextSafe(AutomationElement el)
+        {
+            if (el == null) return "";
+            try
+            {
+                if (el.Current.IsPassword) return "";
+            }
+            catch { return ""; }
+
+            var sb = new StringBuilder();
+            try
+            {
+                object vpObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                {
+                    string v = ((ValuePattern)vpObj).Current.Value;
+                    if (!string.IsNullOrEmpty(v)) sb.Append(v.Trim());
+                }
+            }
+            catch { }
+
+            if (sb.Length == 0)
+            {
+                try
+                {
+                    object tpObj;
+                    if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj))
+                    {
+                        string t = ((TextPattern)tpObj).DocumentRange.GetText(1200);
+                        if (!string.IsNullOrEmpty(t)) sb.Append(t.Trim());
+                    }
+                }
+                catch { }
+            }
+
+            if (sb.Length == 0)
+            {
+                try
+                {
+                    string name = el.Current.Name;
+                    if (!string.IsNullOrEmpty(name)) sb.Append(name.Trim());
+                }
+                catch { }
+            }
+
+            if (sb.Length < 40)
+            {
+                try
+                {
+                    var child = Walker.GetFirstChild(el);
+                    int visited = 0;
+                    while (child != null && visited < 16 && sb.Length < 1200)
+                    {
+                        visited++;
+                        try
+                        {
+                            if (!child.Current.IsPassword)
+                            {
+                                string cn = (child.Current.Name ?? "").Trim();
+                                if (!string.IsNullOrEmpty(cn) && !sb.ToString().Contains(cn))
+                                {
+                                    if (sb.Length > 0) sb.Append(" ");
+                                    sb.Append(cn);
+                                }
+                            }
+                        }
+                        catch { }
+                        child = Walker.GetNextSibling(child);
+                    }
+                }
+                catch { }
+            }
+
+            return Truncate(sb.ToString(), 1200);
+        }
+
+        private static Dictionary<string, object> HandleAtCursor(Dictionary<string, object> req)
+        {
+            var sw = Stopwatch.StartNew();
+            int selfPid = GetInt(req, "selfPid", 0);
+            string action = GetString(req, "action").Trim().ToLowerInvariant();
+            string text = GetString(req, "text");
+
+            int x, y;
+            if (HasValue(req, "x") && HasValue(req, "y"))
+            {
+                x = GetInt(req, "x", 0);
+                y = GetInt(req, "y", 0);
+            }
+            else
+            {
+                NativeWin32.POINT cur;
+                if (!NativeWin32.GetCursorPos(out cur))
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "cursor_pos_unavailable" }, { "elapsedMs", sw.ElapsedMilliseconds } };
+                }
+                x = cur.X;
+                y = cur.Y;
+            }
+
+            IntPtr ptHwnd = NativeWin32.WindowFromPoint(new NativeWin32.POINT { X = x, Y = y });
+            if (ptHwnd == IntPtr.Zero)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "no_window_at_cursor" }, { "x", x }, { "y", y }, { "elapsedMs", sw.ElapsedMilliseconds } };
+            }
+            IntPtr rootHwnd = NativeWin32.GetAncestor(ptHwnd, 2 /* GA_ROOT */);
+            if (rootHwnd == IntPtr.Zero) rootHwnd = ptHwnd;
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(rootHwnd, out pid);
+            if (pid == selfPid)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "cursor_on_self" }, { "isSelf", true }, { "x", x }, { "y", y }, { "elapsedMs", sw.ElapsedMilliseconds } };
+            }
+            string appName;
+            string winId = ProcessIdentity(pid, rootHwnd, out appName);
+            string winTitle = WindowTitle(rootHwnd);
+
+            AutomationElement rawEl = null;
+            try { rawEl = AutomationElement.FromPoint(new Point(x, y)); } catch { rawEl = null; }
+            if (rawEl == null)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "x", x },
+                    { "y", y },
+                    { "windowId", winId },
+                    { "hwnd", rootHwnd.ToInt64() },
+                    { "pid", pid },
+                    { "appName", appName },
+                    { "windowTitle", winTitle },
+                    { "hit", null },
+                    { "acted", false },
+                    { "elapsedMs", sw.ElapsedMilliseconds }
+                };
+            }
+
+            string rawText = ReadElementTextSafe(rawEl);
+            AutomationElement el = rawEl;
+            for (int i = 0; i < 4 && el != null; i++)
+            {
+                ControlType ct = null;
+                try { ct = el.Current.ControlType; } catch { break; }
+                if (ct != ControlType.Text && ct != ControlType.Image) break;
+                AutomationElement parent = null;
+                try { parent = Walker.GetParent(el); } catch { break; }
+                if (parent == null) break;
+                el = parent;
+            }
+
+            bool isPwd = false;
+            try { isPwd = el.Current.IsPassword || rawEl.Current.IsPassword; } catch { }
+            Rect r = Rect.Empty;
+            try { r = el.Current.BoundingRectangle; } catch { }
+            bool enabled = true;
+            try { enabled = el.Current.IsEnabled; } catch { }
+            bool isToggle = false;
+            try { isToggle = (bool)el.GetCurrentPropertyValue(AutomationElement.IsTogglePatternAvailableProperty); } catch { }
+            string role = isPwd ? "password" : (MapRole(el.Current.ControlType, isToggle) ?? Truncate(el.Current.ControlType.ProgrammaticName, 40));
+            string title = isPwd ? "" : Truncate(el.Current.Name, 120);
+            string readableText = isPwd ? "" : (!string.IsNullOrEmpty(rawText) ? rawText : ReadElementTextSafe(el));
+            int cx = ValidRect(r) ? (int)Math.Round(r.Left + r.Width / 2.0) : x;
+            int cy = ValidRect(r) ? (int)Math.Round(r.Top + r.Height / 2.0) : y;
+
+            var hit = new Dictionary<string, object>
+            {
+                { "id", ElementId(el, winId) },
+                { "role", role },
+                { "title", title },
+                { "text", readableText },
+                { "enabled", enabled },
+                { "isPassword", isPwd },
+                { "rect", ValidRect(r) ? RectDict(r) : null },
+                { "cx", cx },
+                { "cy", cy }
+            };
+
+            bool acted = false;
+            string via = "ax-cursor-inspect";
+            string actError = "";
+
+            if (!string.IsNullOrEmpty(action) && action != "inspect" && action != "read")
+            {
+                if (isPwd)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", "password_field_blocked" },
+                        { "x", x },
+                        { "y", y },
+                        { "windowId", winId },
+                        { "hwnd", rootHwnd.ToInt64() },
+                        { "pid", pid },
+                        { "appName", appName },
+                        { "windowTitle", winTitle },
+                        { "hit", hit },
+                        { "acted", false },
+                        { "elapsedMs", sw.ElapsedMilliseconds }
+                    };
+                }
+                if (!enabled)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", "element_disabled" },
+                        { "x", x },
+                        { "y", y },
+                        { "windowId", winId },
+                        { "hwnd", rootHwnd.ToInt64() },
+                        { "pid", pid },
+                        { "appName", appName },
+                        { "windowTitle", winTitle },
+                        { "hit", hit },
+                        { "acted", false },
+                        { "elapsedMs", sw.ElapsedMilliseconds }
+                    };
+                }
+
+                if (action == "focus")
+                {
+                    try { el.SetFocus(); acted = true; via = "ax-cursor-focus"; } catch (Exception ex) { actError = ex.Message; }
+                }
+                else if (action == "press" || action == "click")
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                    {
+                        ((InvokePattern)pat).Invoke();
+                        acted = true;
+                        via = "ax-cursor-press";
+                    }
+                    else if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                    {
+                        ((TogglePattern)pat).Toggle();
+                        acted = true;
+                        via = "ax-cursor-toggle";
+                    }
+                    else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                    {
+                        ((SelectionItemPattern)pat).Select();
+                        acted = true;
+                        via = "ax-cursor-select";
+                    }
+                    else if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                    {
+                        var ec = (ExpandCollapsePattern)pat;
+                        if (ec.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ec.Expand();
+                        else ec.Collapse();
+                        acted = true;
+                        via = "ax-cursor-expand";
+                    }
+                    else
+                    {
+                        actError = "no_invoke_pattern";
+                    }
+                }
+                else if (action == "type")
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
+                    {
+                        var vp = (ValuePattern)pat;
+                        if (!vp.Current.IsReadOnly)
+                        {
+                            vp.SetValue(text);
+                            acted = true;
+                            via = "ax-cursor-value";
+                        }
+                    }
+                    if (!acted)
+                    {
+                        try { el.SetFocus(); acted = true; via = "ax-cursor-focus-only"; } catch (Exception ex) { actError = ex.Message; }
+                    }
+                }
+            }
+
+            var outDict = new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "x", x },
+                { "y", y },
+                { "windowId", winId },
+                { "hwnd", rootHwnd.ToInt64() },
+                { "pid", pid },
+                { "appName", appName },
+                { "windowTitle", winTitle },
+                { "hit", hit },
+                { "acted", acted },
+                { "via", via },
+                { "elapsedMs", sw.ElapsedMilliseconds }
+            };
+            if (!string.IsNullOrEmpty(actError)) outDict["actError"] = actError;
+            return outDict;
         }
 
         private static Dictionary<string, object> HandleMoveWindow(Dictionary<string, object> req)

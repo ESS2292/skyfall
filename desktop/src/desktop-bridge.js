@@ -99,6 +99,8 @@ class DesktopBridge {
     onAudit,
     onDoctor,
     onUpdateCheck,
+    onMemory,
+    onQueue,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -138,6 +140,8 @@ class DesktopBridge {
       onAudit,
       onDoctor,
       onUpdateCheck,
+      onMemory,
+      onQueue,
     };
   }
 
@@ -482,6 +486,14 @@ class DesktopBridge {
         }
         if (pathname === "/v1/update-check") {
           const out = this.handlers.onUpdateCheck ? await this.handlers.onUpdateCheck(body) : { ok: true, updateAvailable: false };
+          return send(200, out);
+        }
+        if (pathname === "/v1/memory") {
+          const out = this.handlers.onMemory ? await this.handlers.onMemory(body) : { ok: true, entries: [], count: 0 };
+          return send(200, out);
+        }
+        if (pathname === "/v1/queue") {
+          const out = this.handlers.onQueue ? await this.handlers.onQueue(body) : { ok: true, activeCount: 0, queuedCount: 0, active: [], queued: [] };
           return send(200, out);
         }
         return send(404, { ok: false, error: "not_found" });

@@ -839,6 +839,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             "audit_recent",
             "doctor",
             "update_check",
+            "recent_memory",
+            "queue_status",
         ],
         query: str | None = None,
         flow: Literal["render", "capture"] | None = None,
@@ -907,6 +909,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             res = await _call_desktop_bridge("/v1/doctor", method="GET", timeout=8.0)
         elif action == "update_check":
             res = await _call_desktop_bridge("/v1/update-check", method="GET", timeout=6.0)
+        elif action == "recent_memory":
+            res = await _call_desktop_bridge("/v1/memory", method="GET", timeout=4.0)
+        elif action == "queue_status":
+            res = await _call_desktop_bridge("/v1/queue", method="GET", timeout=4.0)
         elif action.startswith("audio_"):
             sub = action.replace("audio_", "")
             payload = {"action": sub}
@@ -958,11 +964,14 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def skyfall_do(command: str, mode: Mode | None = None) -> dict:
         """Execute a plain-English Windows desktop command immediately through Skyfall's 5-Lane Hybrid Engine.
         Handles instant app/URL launching ('open Spotify', 'open https://youtube.com'), window switching
-        ('switch to Chrome', 'snap left'), keyboard shortcuts ('mute', 'new tab', 'copy'), zero-mouse UIA
-        clicking ('click Submit', 'click #4', 'show numbers'), Spotlight highlighting ('point to Export'),
-        live Chrome/Edge DOM actions, confirmed PowerShell ('! ...'), and escalates visual multi-step tasks
-        to Skyfall's Vision Brain. When `mode` is omitted, executes live immediately in drive/background
-        instead of dry-run preview. Auto-launches Skyfall Desktop if it is not running yet."""
+        ('switch to Chrome', 'snap left'), spatial window commands ('switch to the window on the left',
+        'close the app above Chrome'), cursor-context pointing ('click this', 'read this', 'type "hi" here'),
+        8-step follow-up memory ('go back to that', 'no, the other one', 'is it done?', 'repeat that'),
+        keyboard shortcuts ('mute', 'new tab', 'copy'), zero-mouse UIA clicking ('click Submit', 'click #4',
+        'show numbers'), Spotlight highlighting ('point to Export'), live Chrome/Edge DOM actions, confirmed
+        PowerShell ('! ...'), per-app queued multitasking, and escalates visual multi-step tasks to Skyfall's
+        Vision Brain. When `mode` is omitted, executes live immediately in drive/background instead of
+        dry-run preview. Auto-launches Skyfall Desktop if it is not running yet."""
         clean = str(command or "").strip()
         if not clean:
             raise ValueError("command cannot be empty")

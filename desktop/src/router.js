@@ -196,6 +196,107 @@ function classifyBrowserTabCommand(rawText) {
   return null;
 }
 
+function classifyFollowUpCommand(rawText) {
+  const trimmed = String(rawText || "").trim().replace(/[.?!]+$/, "").trim();
+  if (!trimmed) return null;
+
+  if (/^(?:(?:no,?\s+)?(?:try\s+|pick\s+|click\s+|use\s+)?(?:the\s+)?other\s+one|(?:try\s+|pick\s+|click\s+)?(?:the\s+)?next\s+(?:one|match|result))$/i.test(trimmed)) {
+    return { lane: "L0", kind: "followup_other" };
+  }
+
+  if (/^(?:do\s+that\s+again|repeat\s+(?:that|last(?:\s+command)?)|run\s+that\s+again)$/i.test(trimmed)) {
+    return { lane: "L0", kind: "followup_repeat" };
+  }
+
+  if (/^(?:(?:list|show)\s+)?(?:recent\s+(?:tasks|commands|memory)|what\s+did\s+i\s+just\s+do)$/i.test(trimmed)) {
+    return { lane: "L0", kind: "followup_list" };
+  }
+
+  const checkMatch = /^(?:is\s+(?:it|that|the\s+(.+?))\s+(?:done|finished|ready|complete)|check\s+on\s+(?:that|the\s+(.+)|(.+))|how\s+is\s+(?:that|(.+))\s+going|status\s+of\s+(?:that|(.+)))$/i.exec(trimmed);
+  if (checkMatch) {
+    const q = (checkMatch[1] || checkMatch[2] || checkMatch[3] || checkMatch[4] || checkMatch[5] || "").trim();
+    const out = { lane: "L0", kind: "followup_check" };
+    if (q && !/^(?:it|that|this)$/i.test(q)) out.query = q;
+    return out;
+  }
+
+  const retMatch = /^(?:(?:go|switch|jump)\s+back\s+to|return\s+to|back\s+to)\s+(that|the\s+last\s+(?:app|window|task)|last\s+(?:app|window|task)|.+)$/i.exec(trimmed);
+  if (retMatch) {
+    const rawTarget = retMatch[1].trim();
+    const isGeneric = /^(?:that|the\s+last\s+(?:app|window|task)|last\s+(?:app|window|task))$/i.test(rawTarget);
+    const out = { lane: "L0", kind: "followup_return" };
+    if (!isGeneric) out.query = rawTarget;
+    return out;
+  }
+
+  return null;
+}
+
+function classifySpatialWindowCommand(rawText) {
+  const trimmed = String(rawText || "").trim().replace(/[.?!]+$/, "").trim();
+  if (!trimmed) return null;
+
+  const parseAction = (verb) => {
+    const v = String(verb || "").toLowerCase();
+    if (v === "close") return "close";
+    if (v === "minimize") return "minimize";
+    return "focus";
+  };
+
+  // Relative to a named anchor: "close the app above Chrome", "switch to the window left of Code"
+  const anchored = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|minimize)\s+(?:the\s+)?(?:app|window)\s+(above|over|below|under|underneath|beneath|to\s+the\s+left\s+of|left\s+of|to\s+the\s+right\s+of|right\s+of|beside|next\s+to)\s+(.+)$/i.exec(trimmed);
+  if (anchored) {
+    return {
+      lane: "L0",
+      kind: "spatial_window",
+      action: parseAction(anchored[1]),
+      direction: anchored[2].toLowerCase().replace(/\s+/g, " "),
+      anchorQuery: anchored[3].trim(),
+    };
+  }
+
+  // Relative/edge without named anchor: "switch to the window on the left", "close the leftmost window", "focus the right app"
+  const edge = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|minimize)\s+(?:the\s+)?(?:(leftmost|rightmost|topmost|bottommost|left|right|top|bottom)\s+(?:app|window)|(?:app|window)\s+(?:on\s+the\s+|to\s+the\s+)?(left|right|top|bottom|leftmost|rightmost))$/i.exec(trimmed);
+  if (edge) {
+    return {
+      lane: "L0",
+      kind: "spatial_window",
+      action: parseAction(edge[1]),
+      direction: (edge[2] || edge[3] || "").toLowerCase(),
+      anchorQuery: "",
+    };
+  }
+
+  return null;
+}
+
+function classifyCursorPointCommand(rawText) {
+  const trimmed = String(rawText || "").trim().replace(/[.?!]+$/, "").trim();
+  if (!trimmed) return null;
+
+  // "type hello here" or `type "hello world" here`
+  const typeHere = /^type\s+(?:"([^"]+)"|'([^']+)'|(.+?))\s+here$/i.exec(trimmed);
+  if (typeHere) {
+    const val = (typeHere[1] ?? typeHere[2] ?? typeHere[3] ?? "").trim();
+    if (val) return { lane: "L1", kind: "cursor_point", action: "type", text: val };
+  }
+
+  if (/^(?:click|press|tap|activate)\s+(?:on\s+)?(?:this|here|that\s+one|under\s+(?:the\s+|my\s+)?cursor)$/i.test(trimmed)) {
+    return { lane: "L1", kind: "cursor_point", action: "press" };
+  }
+  if (/^(?:focus|select)\s+(?:this|here|under\s+(?:the\s+|my\s+)?cursor)$/i.test(trimmed)) {
+    return { lane: "L1", kind: "cursor_point", action: "focus" };
+  }
+  if (/^(?:read|inspect|describe)\s+(?:this|here|under\s+(?:the\s+|my\s+)?cursor)$|^what(?:'s|\s+is)\s+(?:this|here|under\s+(?:the\s+|my\s+)?cursor)$/i.test(trimmed)) {
+    return { lane: "L1", kind: "cursor_point", action: "read" };
+  }
+  if (/^(?:point|highlight|show)\s+(?:at\s+)?(?:this|here)$/i.test(trimmed)) {
+    return { lane: "L1", kind: "cursor_point", action: "highlight" };
+  }
+
+  return null;
+}
+
 function isRiskyControlName(name) {
   return RISKY_BUTTON_RX.test(String(name || ""));
 }
@@ -213,6 +314,18 @@ function classifyCommand(rawInput) {
   if (/^(?:run\s+)?(?:skyfall\s+)?demo$/i.test(text)) {
     return { lane: "L0", kind: "showcase_demo" };
   }
+
+  // 8-Step Short-Term Follow-Up Memory ("go back to that", "no, the other one", "is it done?", "repeat that")
+  const followUpRoute = classifyFollowUpCommand(text);
+  if (followUpRoute) return followUpRoute;
+
+  // Cursor-Context Pointing ("click this", "read this", "what is this", "focus here", 'type "hi" here')
+  const cursorRoute = classifyCursorPointCommand(text);
+  if (cursorRoute) return cursorRoute;
+
+  // Spatial Window Targeting ("close the app above Chrome", "switch to the window on the left")
+  const spatialRoute = classifySpatialWindowCommand(text);
+  if (spatialRoute) return spatialRoute;
 
   // Number overlay toggles
   if (/^(?:show\s+numbers|numbers|badges)$/i.test(text)) {
@@ -429,6 +542,9 @@ function classifyCommand(rawInput) {
 module.exports = {
   classifyCommand,
   classifyBrowserTabCommand,
+  classifyFollowUpCommand,
+  classifySpatialWindowCommand,
+  classifyCursorPointCommand,
   parseTabNumber,
   isRiskyControlName,
 };
