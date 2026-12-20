@@ -1173,11 +1173,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: select tab` });
         return { ok: true, lane: "L0" };
       }
-      const res = await uia.selectBrowserTab({
+      const res = await handleBridgeSelectTab({
         index: route.index,
         query: route.query,
         browser: route.browser || "",
-        selfPid: process.pid,
       });
       const msg =
         res && res.ok && res.tab
@@ -2783,7 +2782,41 @@ async function handleBridgeUpdateCheck() {
   return checkLatestRelease({ currentVersion: app.getVersion ? app.getVersion() : "3.0.0" });
 }
 
+/** Use the in-browser companion (~1-3 ms) for tab ops when it can serve the request exactly. */
+function canUseExtensionForTabs(browser = "", hwnd = 0) {
+  if (hwnd) return false;
+  if (!extensionBridge || !extensionBridge.isConnected()) return false;
+  const extBrowser = String((extensionBridge.getStatus() || {}).browser || "chrome").toLowerCase();
+  const want = String(browser || "").toLowerCase();
+  if (!want) return true;
+  const norm = want === "edge" ? "msedge" : want;
+  const normExt = extBrowser === "edge" ? "msedge" : extBrowser;
+  return norm === normExt;
+}
+
+function mapExtensionTab(t) {
+  return {
+    hwnd: 0,
+    browser: t.browser || "chrome",
+    index: t.index,
+    title: t.title || "",
+    selected: Boolean(t.selected),
+    url: t.url || "",
+    tabId: t.id,
+    windowId: t.windowId,
+  };
+}
+
 async function handleBridgeTabs({ browser = "", hwnd = 0 } = {}) {
+  if (canUseExtensionForTabs(browser, hwnd)) {
+    try {
+      const ext = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 2500);
+      if (ext && ext.ok && Array.isArray(ext.tabs)) {
+        const tabs = ext.tabs.map(mapExtensionTab);
+        return { ok: true, tabs, count: tabs.length, elapsedMs: ext.elapsedMs || 0, via: "extension" };
+      }
+    } catch {}
+  }
   if (!uia) return { ok: false, error: "uia_unavailable", tabs: [], count: 0 };
   const res = await uia.browserTabs({ browser, hwnd, selfPid: process.pid });
   return {
@@ -2791,6 +2824,7 @@ async function handleBridgeTabs({ browser = "", hwnd = 0 } = {}) {
     tabs: res && Array.isArray(res.tabs) ? res.tabs : [],
     count: res && Array.isArray(res.tabs) ? res.tabs.length : 0,
     elapsedMs: (res && res.elapsedMs) || 0,
+    via: "uia",
     ...(res && res.error ? { error: res.error } : {}),
   };
 }
@@ -2807,6 +2841,29 @@ async function handleBridgeCloseTabs({ keepFirst, index, indices, activeOnly, qu
       remainingTabs: [],
       elapsedMs: Date.now() - t0,
     };
+  }
+  if (canUseExtensionForTabs(browser, hwnd)) {
+    try {
+      const ext = await extensionBridge.request("tabs.close", { keepFirst, index, indices, activeOnly, query }, 4000);
+      if (ext && ext.ok) {
+        const remainingTabs = Array.isArray(ext.remainingTabs) ? ext.remainingTabs.map(mapExtensionTab) : [];
+        recordAndPushMetric({
+          lane: "L2",
+          action: activeOnly ? "close active tab" : keepFirst !== undefined ? `keep first ${keepFirst} tabs` : query ? `close "${query}" tabs` : "close tabs",
+          ok: true,
+          elapsedMs: Date.now() - t0,
+          detail: `Closed ${ext.closedCount || 0} tab(s), ${remainingTabs.length} left`,
+        });
+        return {
+          ok: true,
+          closedCount: ext.closedCount || 0,
+          closedTitles: Array.isArray(ext.closedTitles) ? ext.closedTitles : [],
+          remainingTabs,
+          elapsedMs: ext.elapsedMs || Date.now() - t0,
+          via: "extension",
+        };
+      }
+    } catch {}
   }
   if (!uia) {
     return { ok: false, error: "uia_unavailable", closedCount: 0, closedTitles: [], remainingTabs: [], elapsedMs: 0 };
@@ -2853,6 +2910,16 @@ async function handleBridgeSelectTab({ index, query, browser = "", hwnd = 0 } = 
       reply: "Skyfall is paused by Privacy Shield. Resume Privacy Shield to switch tabs.",
       elapsedMs: Date.now() - t0,
     };
+  }
+  if (canUseExtensionForTabs(browser, hwnd)) {
+    try {
+      const ext = await extensionBridge.request("tabs.select", { index, query }, 2500);
+      if (ext && ext.ok && ext.tab) {
+        const tab = mapExtensionTab(ext.tab);
+        recordAndPushMetric({ lane: "L2", action: index ? `switch to tab #${index}` : `switch to "${query}" tab`, ok: true, elapsedMs: Date.now() - t0, detail: `Tab #${tab.index}: ${tab.title}` });
+        return { ok: true, tab, elapsedMs: ext.elapsedMs || Date.now() - t0, via: "extension" };
+      }
+    } catch {}
   }
   if (!uia) return { ok: false, error: "uia_unavailable", elapsedMs: 0 };
   const res = await uia.selectBrowserTab({ index, query, browser, hwnd, selfPid: process.pid });

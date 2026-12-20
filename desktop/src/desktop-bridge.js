@@ -512,6 +512,9 @@ class DesktopBridge {
 
     await new Promise((resolve, reject) => {
       this.server.once("error", reject);
+      // Keep warm loopback sockets alive between Antigravity tool calls (no reconnect per command).
+      this.server.keepAliveTimeout = 30000;
+      this.server.headersTimeout = 35000;
       this.server.listen(0, "127.0.0.1", () => {
         const addr = this.server.address();
         this.port = addr && typeof addr === "object" ? addr.port : 0;
