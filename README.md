@@ -60,7 +60,7 @@ flowchart LR
   - RAM-only 8-step memory supports *"go back to that"*, *"is it done?"*, *"no, the other one"*, and *"do that again"* (never written to disk).
 - **Per-App Queued Multitasking & Crash-Proof Self-Healing:** Independent lanes (browser tabs, audio, clipboard, separate apps) execute concurrently while same-app tasks queue FIFO; includes process-level crash shielding, hung-task lock timeouts, automatic native UIA helper respawn, Brain exponential-backoff reconnect, and zero-overhead `/v1/health` checks.
 - **Fast Password-Masked Native Screenshots (~60 ms Cold):** Captures only the active monitor via native Win32 GDI directly inside `skyfall-uia.exe`, running a fast server-side UIA password scan (~25 ms) and blacking out password rects pre-JPEG (fail-closed fallback to full walk).
-- **Standalone Zero-Prereq Windows Installer & Multi-Client Connect:** Install via one PowerShell line (`scripts/install.ps1`, SHA-256 verified) or `Skyfall-Setup-3.0.0-x64.exe` from [Releases](https://github.com/ESS2292/skyfall/releases/latest) — auto-wires **Google Antigravity** on first launch and connects **Claude Code**, **Cursor**, **OpenAI Codex CLI**, or **Claude Desktop** non-destructively via `Skyfall.exe --connect <client|all>`.
+- **Standalone Zero-Prereq Windows Installer & Multi-Client Connect:** Install via one PowerShell line (`scripts/install.ps1`, SHA-256 verified) or `Skyfall-Setup-3.1.0-x64.exe` from [Releases](https://github.com/ESS2292/skyfall/releases/latest) — auto-wires **Google Antigravity** on first launch and connects **Claude Code**, **Cursor**, **OpenAI Codex CLI**, or **Claude Desktop** non-destructively via `Skyfall.exe --connect <client|all>`.
 - **Native Antigravity Control Panel (`ui://skyfall/panel.html`):** Embedded side-pane and sidebar UI with a **Simple / Pro** layout toggle, an auto-collapsing **3-Step Setup & Health bar** (1-click Doctor & Auto-Bridge), **Quick-Try** zero-token command chips, live **8-step RAM-only memory** strip, live tab manager (`Close dupes`, `Close active`, `Keep first 3`), 3-monitor + tab workspaces, local playbook recorder/replay, WinRT OCR trigger, passive watchers, **Read-Only Scope** switch, and on-demand password-masked screen preview.
 - **100% Antigravity Voice (Zero Mic Contention):** Skyfall Desktop stays completely silent (local TTS disabled, zero microphone capture) so Antigravity Voice Calls remain uninterrupted.
 - **Built-In Doctor & Auto-Repair:** Automatically cleans orphaned bridge/control files from dead PIDs on startup and exposes `skyfall_os(action="doctor")` for an instant 0-token health scorecard (`100/100`).
@@ -78,7 +78,7 @@ Run the SHA-256-verified one-line installer in PowerShell:
 irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 | iex
 ```
 
-Or download **`Skyfall-Setup-3.0.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
+Or download **`Skyfall-Setup-3.1.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
 It bundles everything (Electron + embedded Python 3.12 + native x64 UIA/OCR, fast native capture & Native Messaging `.exe`s) and auto-wires the Antigravity plugin on first launch.
 
 ### Connect Other AI Clients *(Optional — Non-Destructive)*
@@ -108,10 +108,10 @@ irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/bootstrap.ps1
 ```
 
 ### Browser Companion Extension (Chrome / Edge / Brave)
-Every GitHub Release includes `skyfall-extension-v3.0.0.zip` (plus a full [Chrome Web Store Launch Kit](./docs/chrome-web-store.md)):
+Every GitHub Release includes `skyfall-extension-v3.1.0.zip` (plus a full [Chrome Web Store Launch Kit](./docs/chrome-web-store.md)):
 
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`) and enable **Developer mode**.
-2. Click **Load unpacked** and select `extension/` (or unzip `skyfall-extension-v3.0.0.zip` from [Releases](https://github.com/ESS2292/skyfall/releases/latest)).
+2. Click **Load unpacked** and select `extension/` (or unzip `skyfall-extension-v3.1.0.zip` from [Releases](https://github.com/ESS2292/skyfall/releases/latest)).
 3. Skyfall automatically registers the zero-dependency `skyfall-native-host.exe` (`HKCU`, no Node.js required) on launch so Chrome, Edge, and Brave auto-pair with zero manual codes.
 
 ## Antigravity Plugin Distribution
@@ -140,7 +140,7 @@ node --test test\*.test.js
 cd ..\brain
 .\.venv\Scripts\pytest.exe tests\test_mcp_fast_bridge.py tests\test_mcp_phase7.py tests\test_mcp_phase6.py tests\test_mcp_observe_fallback.py tests\test_mcp_tool_errors.py tests\test_mcp_decide_label.py tests\test_mcp_task_outcome.py tests\test_server.py -q
 
-# Build standalone Skyfall-Setup-3.0.0-x64.exe locally
+# Build standalone Skyfall-Setup-3.1.0-x64.exe locally
 cd ..
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```
