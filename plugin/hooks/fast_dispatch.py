@@ -462,7 +462,17 @@ def main() -> int:
         sys.stdout.write("{}\n")
         return 0
 
-    if not isinstance(payload, dict) or int(payload.get("invocationNum", 0) or 0) != 0:
+    if not isinstance(payload, dict):
+        sys.stdout.write("{}\n")
+        return 0
+
+    if payload.get("hookEventName") == "SessionStart":
+        if not read_bridge_meta():
+            try_prewarm_desktop()
+        sys.stdout.write("{}\n")
+        return 0
+
+    if int(payload.get("invocationNum", 0) or 0) != 0:
         sys.stdout.write("{}\n")
         return 0
 

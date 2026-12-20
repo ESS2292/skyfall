@@ -640,14 +640,32 @@ class Bridge:
         return await self.local.call(op, **args)
 
 
+async def _prewarm_desktop_background() -> None:
+    """Silently start Skyfall Desktop in the background when Antigravity launches the MCP server."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("SKYFALL_NO_AUTOSTART", "").strip().lower() in ("1", "true", "yes"):
+        return
+    try:
+        await asyncio.sleep(0.15)
+        meta = _read_bridge_endpoint()
+        if meta and _pid_alive(meta.get("pid")):
+            return
+        if _find_skyfall_desktop_dir():
+            await _ensure_desktop_running(wait_s=10.0)
+    except Exception:
+        pass
+
+
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     bridge = bridge or Bridge()
 
     @asynccontextmanager
     async def lifespan(server):
+        prewarm_task = asyncio.create_task(_prewarm_desktop_background())
         try:
             yield {}
         finally:
+            if not prewarm_task.done():
+                prewarm_task.cancel()
             await bridge.close()
 
     # Resolve the SDK lifespan forward reference before settings validation.

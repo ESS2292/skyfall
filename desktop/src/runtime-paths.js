@@ -169,6 +169,13 @@ function ensureAntigravityPluginInstalled({
   const hookCmd = resolvedPy.includes(" ") ? `"${resolvedPy}" -S ./hooks/fast_dispatch.py` : `${resolvedPy} -S ./hooks/fast_dispatch.py`;
   const hooksConfig = {
     "skyfall-instant-dispatch": {
+      SessionStart: [
+        {
+          type: "command",
+          command: hookCmd,
+          timeout: 3,
+        },
+      ],
       PreInvocation: [
         {
           type: "command",
