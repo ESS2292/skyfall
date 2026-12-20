@@ -432,24 +432,31 @@ function renderVisuals() {
     toggleReadOnly.checked = Boolean(state.status?.scope?.readOnly);
   }
   const modes = state.status?.runModes || {};
+  const turboCard = document.getElementById("turbo-card");
+  const yoloCard = document.getElementById("yolo-card");
   if (toggleTurbo) {
     const turbo = modes.turbo || {};
     toggleTurbo.checked = Boolean(turbo.on);
+    if (turboCard) {
+      turboCard.classList.add("turbo");
+      turboCard.classList.toggle("is-on", Boolean(turbo.active));
+      turboCard.classList.toggle("needs-key", Boolean(turbo.needsKey));
+    }
     if (turboDesc) {
-      turboDesc.textContent = turbo.active
-        ? "On · quick screen checks use Gemini Decision 2 (~150 ms, 0 output tokens)"
-        : turbo.needsKey
-          ? "Waiting for a Gemini API key · add one in Skyfall settings and it turns on by itself"
-          : "Quick screen checks in ~150 ms with Gemini Decision 2 (needs a Gemini key)";
+      turboDesc.textContent = turbo.active ? "On · ~150 ms checks" : turbo.needsKey ? "Needs a Gemini key" : "Faster screen checks";
     }
   }
   if (toggleYolo) {
     const yolo = modes.yolo || {};
     toggleYolo.checked = Boolean(yolo.on);
+    if (yoloCard) {
+      yoloCard.classList.add("yolo");
+      yoloCard.classList.toggle("is-on", Boolean(yolo.on));
+    }
     if (yoloDesc) {
       yoloDesc.textContent = yolo.on
-        ? `On${yolo.minutesLeft ? ` · ${yolo.minutesLeft} min left` : ""} · no popups except PowerShell, passwords, payments & permanent deletes`
-        : "No approval popups. PowerShell, passwords, payments & permanent deletes still ask. Esc×2 stops.";
+        ? `On${yolo.minutesLeft ? ` · ${yolo.minutesLeft} min left` : ""} · risky stuff still asks`
+        : "No popups · risky stuff still asks";
     }
   }
   const sp = v.cursorSpeed === "deliberate" ? "deliberate" : "fast";

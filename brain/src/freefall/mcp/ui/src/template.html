@@ -147,6 +147,30 @@
         </div>
       </form>
 
+      <!-- Speed & Safety switches (always visible, Simple and Pro) -->
+      <div class="power-switches" aria-label="Speed and safety">
+        <label class="power-switch" id="turbo-card" for="toggle-turbo" title="Turbo: quick screen checks in ~150 ms with Gemini Decision 2 (needs a Gemini API key)">
+          <span class="power-copy">
+            <span class="power-title">&#9889; Turbo</span>
+            <span class="power-desc" id="turbo-desc">Faster screen checks</span>
+          </span>
+          <span class="switch">
+            <input id="toggle-turbo" type="checkbox" />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+        <label class="power-switch" id="yolo-card" for="toggle-yolo" title="YOLO: no approval popups. PowerShell, passwords, payments and permanent deletes still ask. Esc twice stops everything. Resets to Safety Mode when Skyfall restarts.">
+          <span class="power-copy">
+            <span class="power-title">YOLO Mode</span>
+            <span class="power-desc" id="yolo-desc">No popups &middot; risky stuff still asks</span>
+          </span>
+          <span class="switch">
+            <input id="toggle-yolo" type="checkbox" />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+      </div>
+
       <!-- Quick-Try Example Chips (1-click instant actions, zero tokens) -->
       <div class="quick-try" id="quick-try" aria-label="Quick commands">
         <button type="button" class="try-chip" data-cmd="switch to the window on the left">Left window</button>
@@ -154,6 +178,8 @@
         <button type="button" class="try-chip" data-cmd="go back to that">Go back</button>
         <button type="button" class="try-chip" data-cmd="close duplicate tabs">Clean dupes</button>
         <button type="button" class="try-chip" data-cmd="recent tasks">Memory</button>
+        <button type="button" class="try-chip" data-cmd="preview desktop cleanup">Tidy desktop</button>
+        <button type="button" class="try-chip" data-cmd="reader mode">Read page</button>
       </div>
 
       <!-- Transient 1-line status toast -->
@@ -292,28 +318,6 @@
           </div>
           <span class="switch">
             <input id="toggle-readonly" type="checkbox" />
-            <span class="switch-track"></span>
-          </span>
-        </label>
-
-        <label class="setting-row" for="toggle-turbo">
-          <div class="setting-copy">
-            <span class="setting-title">Turbo Decision</span>
-            <span class="setting-desc" id="turbo-desc">Quick screen checks in ~150 ms with Gemini Decision 2 (needs a Gemini key)</span>
-          </div>
-          <span class="switch">
-            <input id="toggle-turbo" type="checkbox" />
-            <span class="switch-track"></span>
-          </span>
-        </label>
-
-        <label class="setting-row" for="toggle-yolo">
-          <div class="setting-copy">
-            <span class="setting-title">YOLO Mode</span>
-            <span class="setting-desc" id="yolo-desc">No approval popups. PowerShell, passwords, payments &amp; permanent deletes still ask. Esc&times;2 stops.</span>
-          </div>
-          <span class="switch">
-            <input id="toggle-yolo" type="checkbox" />
             <span class="switch-track"></span>
           </span>
         </label>
