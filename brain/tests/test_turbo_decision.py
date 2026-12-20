@@ -206,3 +206,34 @@ def test_intent_is_time_limited_and_stop_is_honored(monkeypatch):
             await job
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("text,options", [
+    ("could you take this a page down for me", ("scroll up", "scroll down", "page up", "page down")),
+    ("can you kinda go back for me", ("go back", "go forward")),
+    ("please move forward again", ("go back", "go forward")),
+    # Two different groups are ambiguous, so the planner keeps them.
+    ("scroll back up", ()),
+    ("go back and send it", ()),
+])
+def test_intent_options_cover_safe_local_procedures(text, options):
+    assert turbo.navigation_options(text) == options
+
+
+@pytest.mark.parametrize("target,expect_turbo", [("Google Chrome", True), ("FixtureApp", False)])
+def test_back_navigation_uses_turbo_only_in_a_browser(tmp_path, monkeypatch, target, expect_turbo):
+    async def run():
+        async with app(tmp_path, monkeypatch) as client:
+            client.session.target_app = target
+            planner = FakeProvider(script='say "Back where?"\n')
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+            monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: checker())
+            with server(intent_reply("go back")):
+                result = await client.ask("can you kinda go back for me")
+            if expect_turbo:
+                assert result["state"] == "done" and result["turboIntent"] is True
+                assert not planner.calls and len(client.lines) == 1 and client.lines[0].startswith("press ")
+            else:
+                assert len(planner.calls) == 1 and "turboIntent" not in result
+
+    asyncio.run(run())

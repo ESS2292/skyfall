@@ -34,6 +34,11 @@ test("Private titles are protected by default, independently of credential prote
     assert.equal(evaluatePrivacyShield({ windowTitle, incognitoShield: false }).shielded, false);
   }
   assert.equal(evaluatePrivacyShield({ windowTitle: "Private account" }).shielded, false);
+  for (const windowTitle of ["New Tab - Browser (Private)", "Docs - Browser [Private]"]) {
+    assert.equal(evaluatePrivacyShield({ windowTitle }).shielded, true);
+    assert.equal(evaluatePrivacyShield({ windowTitle, incognitoShield: false }).shielded, false);
+  }
+  assert.equal(evaluatePrivacyShield({ windowTitle: "Private (draft) notes" }).shielded, false);
   for (const settings of [
     { windowTitle: "Password Manager" }, { windowTitle: "Enter your password" },
     { appName: "credentialuibroker.exe" }, { appName: "vault", customBlockedApps: ["vault"] },
