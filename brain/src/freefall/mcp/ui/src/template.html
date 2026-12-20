@@ -21,6 +21,11 @@
       </div>
 
       <div class="header-actions">
+        <div class="view-mode-seg" role="radiogroup" aria-label="Panel layout">
+          <button type="button" class="vm-opt active" data-layout="essentials" role="radio" aria-checked="true" title="Clean everyday controls">Simple</button>
+          <button type="button" class="vm-opt" data-layout="pro" role="radio" aria-checked="false" title="All workspaces, playbooks, OCR & visuals">Pro</button>
+        </div>
+
         <button id="btn-refresh" type="button" class="icon-btn" title="Refresh live desktop state" aria-label="Refresh">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62" />
@@ -53,6 +58,47 @@
       </svg>
       <span id="shield-notice-text">Privacy Shield active</span>
     </div>
+
+    <!-- Smart Setup & Health Bar (compact green pill when all ready; expands if a step needs attention) -->
+    <section id="setup-card" class="setup-card ready" aria-label="Setup and health status">
+      <div class="setup-summary" id="setup-summary" role="button" tabindex="0" aria-expanded="false">
+        <div class="setup-summary-left">
+          <span id="setup-dot" class="setup-dot"></span>
+          <span id="setup-title" class="setup-title">Checking Skyfall…</span>
+          <span id="setup-sub" class="setup-sub"></span>
+        </div>
+        <div class="setup-summary-right">
+          <button id="btn-doctor" type="button" class="chip-action-btn" title="Run Skyfall health check">Doctor</button>
+          <span id="setup-chevron" class="setup-chevron" aria-hidden="true">▾</span>
+        </div>
+      </div>
+      <div id="setup-steps" class="setup-steps hidden">
+        <div class="setup-row" id="step-desktop">
+          <span class="step-badge" id="step-desktop-dot"></span>
+          <div class="step-copy">
+            <span class="step-name">1. Skyfall Desktop</span>
+            <span class="step-desc" id="step-desktop-desc">Checking local bridge…</span>
+          </div>
+          <button id="step-desktop-btn" type="button" class="row-btn hidden">Reconnect</button>
+        </div>
+        <div class="setup-row" id="step-browser">
+          <span class="step-badge" id="step-browser-dot"></span>
+          <div class="step-copy">
+            <span class="step-name">2. Browser Companion</span>
+            <span class="step-desc" id="step-browser-desc">1 ms Chrome, Edge &amp; Brave tabs &amp; clicks</span>
+          </div>
+          <button id="step-browser-btn" type="button" class="row-btn hidden">Auto-Bridge</button>
+        </div>
+        <div class="setup-row" id="step-health">
+          <span class="step-badge" id="step-health-dot"></span>
+          <div class="step-copy">
+            <span class="step-name">3. Speed &amp; Privacy Guard</span>
+            <span class="step-desc" id="step-health-desc">0% idle GPU · Password masking active</span>
+          </div>
+          <button id="step-health-btn" type="button" class="row-btn">Check</button>
+        </div>
+      </div>
+    </section>
 
     <!-- Centerpiece Hero Composer -->
     <section class="composer-wrap" aria-label="Desktop command">
@@ -87,6 +133,15 @@
         </div>
       </form>
 
+      <!-- Quick-Try Example Chips (1-click instant actions, zero tokens) -->
+      <div class="quick-try" id="quick-try" aria-label="Quick commands">
+        <button type="button" class="try-chip" data-cmd="switch to the window on the left">Left window</button>
+        <button type="button" class="try-chip" data-cmd="read this">Read cursor</button>
+        <button type="button" class="try-chip" data-cmd="go back to that">Go back</button>
+        <button type="button" class="try-chip" data-cmd="close duplicate tabs">Clean dupes</button>
+        <button type="button" class="try-chip" data-cmd="recent tasks">Memory</button>
+      </div>
+
       <!-- Transient 1-line status toast -->
       <div id="toast" class="toast" role="status" aria-live="polite">
         <span id="toast-dot" class="toast-dot" aria-hidden="true"></span>
@@ -103,10 +158,10 @@
       <button type="button" class="nav-tab" data-tab="windows" role="tab" aria-selected="false">
         Windows <span id="windows-count" class="nav-count">0</span>
       </button>
-      <button type="button" class="nav-tab" data-tab="visuals" role="tab" aria-selected="false">
+      <button type="button" class="nav-tab pro-only" data-tab="visuals" role="tab" aria-selected="false">
         Visuals
       </button>
-      <button type="button" class="nav-tab" data-tab="screen" role="tab" aria-selected="false">
+      <button type="button" class="nav-tab pro-only" data-tab="screen" role="tab" aria-selected="false">
         Screen
       </button>
       <button type="button" class="nav-tab" data-tab="activity" role="tab" aria-selected="false">
@@ -131,28 +186,30 @@
 
     <!-- View 2: Open Windows & Overlays -->
     <section id="view-windows" class="view" role="tabpanel">
-      <div class="view-bar">
-        <span class="view-label">3-Monitor + Tab Workspaces</span>
-        <div class="view-actions">
-          <button id="btn-ws-save" type="button" class="text-btn accent">Save current</button>
+      <div class="pro-only">
+        <div class="view-bar">
+          <span class="view-label">3-Monitor + Tab Workspaces</span>
+          <div class="view-actions">
+            <button id="btn-ws-save" type="button" class="text-btn accent">Save current</button>
+          </div>
         </div>
-      </div>
-      <div id="workspaces-strip" class="controls-strip" style="margin-bottom: 12px;"></div>
+        <div id="workspaces-strip" class="controls-strip" style="margin-bottom: 12px;"></div>
 
-      <div class="view-bar">
-        <span class="view-label">Local Playbooks</span>
-        <div class="view-actions">
-          <button id="btn-rec-toggle" type="button" class="text-btn">Record</button>
+        <div class="view-bar">
+          <span class="view-label">Local Playbooks</span>
+          <div class="view-actions">
+            <button id="btn-rec-toggle" type="button" class="text-btn">Record</button>
+          </div>
         </div>
-      </div>
-      <div id="playbooks-strip" class="controls-strip" style="margin-bottom: 12px;"></div>
+        <div id="playbooks-strip" class="controls-strip" style="margin-bottom: 12px;"></div>
 
-      <div class="view-bar">
-        <span class="view-label">Desktop overlays</span>
-        <div class="view-actions">
-          <button id="btn-numbers" type="button" class="text-btn">Numbers</button>
-          <button id="btn-clear" type="button" class="text-btn">Clear</button>
-          <button id="btn-tour" type="button" class="text-btn">Preview</button>
+        <div class="view-bar">
+          <span class="view-label">Desktop overlays</span>
+          <div class="view-actions">
+            <button id="btn-numbers" type="button" class="text-btn">Numbers</button>
+            <button id="btn-clear" type="button" class="text-btn">Clear</button>
+            <button id="btn-tour" type="button" class="text-btn">Preview</button>
+          </div>
         </div>
       </div>
       <div id="windows-list" class="row-list">
@@ -283,8 +340,19 @@
       </div>
     </section>
 
-    <!-- View 5: Activity Timeline -->
+    <!-- View 5: Activity Timeline & 8-Step Memory -->
     <section id="view-activity" class="view" role="tabpanel">
+      <div id="memory-section" class="memory-section hidden">
+        <div class="view-bar">
+          <span class="view-label">Recent memory (RAM-only)</span>
+          <div class="view-actions">
+            <button id="btn-mem-back" type="button" class="text-btn accent">Go back</button>
+            <button id="btn-mem-repeat" type="button" class="text-btn">Repeat</button>
+          </div>
+        </div>
+        <div id="memory-strip" class="controls-strip" style="margin-bottom: 12px;"></div>
+      </div>
+
       <div class="view-bar">
         <span class="view-label">Recent actions</span>
         <span id="activity-stats" class="muted-meta"></span>

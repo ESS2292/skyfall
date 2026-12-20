@@ -402,7 +402,7 @@ async def _collect_panel_snapshot(*, auto_launch: bool = False) -> dict:
         except ValueError:
             pass
 
-    status_res, windows_res, tabs_res, activity_res, ws_res, wf_res, watch_res = await asyncio.gather(
+    status_res, windows_res, tabs_res, activity_res, ws_res, wf_res, watch_res, mem_res, health_res = await asyncio.gather(
         _call_desktop_bridge("/v1/status", method="GET", timeout=2.5),
         _call_desktop_bridge("/v1/windows", method="GET", timeout=5.0),
         _call_desktop_bridge("/v1/tabs", method="GET", timeout=3.0),
@@ -410,6 +410,8 @@ async def _collect_panel_snapshot(*, auto_launch: bool = False) -> dict:
         _call_desktop_bridge("/v1/workspaces", method="GET", timeout=2.5),
         _call_desktop_bridge("/v1/workflows", method="GET", timeout=2.5),
         _call_desktop_bridge("/v1/watcher", method="GET", timeout=2.0),
+        _call_desktop_bridge("/v1/memory", method="GET", timeout=2.0),
+        _call_desktop_bridge("/v1/health", method="GET", timeout=2.0),
         return_exceptions=True,
     )
 
@@ -420,6 +422,8 @@ async def _collect_panel_snapshot(*, auto_launch: bool = False) -> dict:
     workspaces_payload = ws_res if isinstance(ws_res, dict) and ws_res.get("ok") is not False else None
     workflows_payload = wf_res if isinstance(wf_res, dict) and wf_res.get("ok") is not False else None
     watcher_payload = watch_res if isinstance(watch_res, dict) and watch_res.get("ok") is not False else None
+    memory_payload = mem_res if isinstance(mem_res, dict) and mem_res.get("ok") is not False else None
+    health_payload = health_res if isinstance(health_res, dict) and health_res.get("ok") is not False else None
 
     if not status:
         status = _offline_status()
@@ -472,6 +476,8 @@ async def _collect_panel_snapshot(*, auto_launch: bool = False) -> dict:
         "recording": (workflows_payload or {}).get("recording"),
         "watchers": (watcher_payload or {}).get("watches", []),
         "watcherEvents": (watcher_payload or {}).get("events", []),
+        "memory": (memory_payload or {}).get("entries", []),
+        "health": health_payload,
         "voiceSilenced": bool(status.get("voiceSilenced", True)),
         "micCaptureEnabled": bool(status.get("micCaptureEnabled", False)),
         "fetchedAt": int(time.time() * 1000),

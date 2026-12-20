@@ -17,6 +17,8 @@ let state = {
   recording: null,
   watchers: [],
   activity: null,
+  memory: [],
+  health: null,
   visuals: { edgeGlow: true, statusPill: true, cursorSpeed: "fast" },
 };
 
@@ -26,6 +28,13 @@ let toastTimer = null;
 let canSendMessage = false;
 let busyActions = 0;
 let activeTab = "tabs";
+let layoutMode = "essentials";
+let setupUserExpanded = null;
+
+try {
+  const savedLayout = window.localStorage.getItem("skyfall.panel.layout");
+  if (savedLayout === "pro" || savedLayout === "essentials") layoutMode = savedLayout;
+} catch {}
 
 const $ = (id) => document.getElementById(id);
 
@@ -93,6 +102,30 @@ const previewEmpty = $("preview-empty");
 const previewImg = $("preview-img");
 const previewMeta = $("preview-meta");
 const previewTime = $("preview-time");
+
+const appRoot = document.querySelector("main.app");
+const layoutButtons = Array.from(document.querySelectorAll(".vm-opt[data-layout]"));
+const setupCard = $("setup-card");
+const setupSummary = $("setup-summary");
+const setupDot = $("setup-dot");
+const setupTitle = $("setup-title");
+const setupSub = $("setup-sub");
+const setupSteps = $("setup-steps");
+const btnDoctor = $("btn-doctor");
+const stepDesktopDot = $("step-desktop-dot");
+const stepDesktopDesc = $("step-desktop-desc");
+const stepDesktopBtn = $("step-desktop-btn");
+const stepBrowserDot = $("step-browser-dot");
+const stepBrowserDesc = $("step-browser-desc");
+const stepBrowserBtn = $("step-browser-btn");
+const stepHealthDot = $("step-health-dot");
+const stepHealthDesc = $("step-health-desc");
+const stepHealthBtn = $("step-health-btn");
+const quickTryButtons = Array.from(document.querySelectorAll(".try-chip[data-cmd]"));
+const memorySection = $("memory-section");
+const memoryStrip = $("memory-strip");
+const btnMemBack = $("btn-mem-back");
+const btnMemRepeat = $("btn-mem-repeat");
 
 const activityStats = $("activity-stats");
 const activityList = $("activity-list");
@@ -209,6 +242,124 @@ function normalizeSnapshot(data) {
     state.activity = data.activity;
   } else if (Array.isArray(data.timeline)) {
     state.activity = data;
+  }
+  if (Array.isArray(data.memory)) {
+    state.memory = data.memory;
+  }
+  if (data.health && typeof data.health === "object") {
+    state.health = data.health;
+  }
+}
+
+function applyLayoutMode(nextMode, { persist = true } = {}) {
+  layoutMode = nextMode === "pro" ? "pro" : "essentials";
+  if (appRoot) {
+    appRoot.classList.toggle("layout-essentials", layoutMode === "essentials");
+  }
+  for (const btn of layoutButtons) {
+    const active = btn.dataset.layout === layoutMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  }
+  if (layoutMode === "essentials" && (activeTab === "visuals" || activeTab === "screen")) {
+    setActiveTab("tabs");
+  }
+  if (persist) {
+    try {
+      window.localStorage.setItem("skyfall.panel.layout", layoutMode);
+    } catch {}
+  }
+}
+
+function renderSetupCard() {
+  if (!setupCard) return;
+  const st = state.status || {};
+  const running = Boolean(st.running);
+  const extConnected = Boolean(st.extension && st.extension.connected);
+  const h = state.health || {};
+  const healthy = running && h.healthy !== false;
+  const allReady = running && extConnected && healthy;
+
+  setupCard.classList.toggle("ready", allReady);
+  setupCard.classList.toggle("needs-attention", !allReady);
+  if (setupDot) {
+    setupDot.classList.toggle("ok", allReady);
+    setupDot.classList.toggle("warn", !allReady);
+  }
+
+  const lagText = typeof h.eventLoopLagMs === "number" ? `${h.eventLoopLagMs < 1 ? "<1" : Math.round(h.eventLoopLagMs)} ms` : "0% GPU";
+  const qCount = (st.queue && (st.queue.activeCount + st.queue.queuedCount)) || 0;
+
+  if (setupTitle) {
+    setupTitle.textContent = allReady ? "All systems ready" : running ? "1 quick setup step" : "Skyfall Desktop offline";
+  }
+  if (setupSub) {
+    setupSub.textContent = allReady
+      ? `Desktop · Chrome · ${lagText}${qCount > 0 ? ` · ${qCount} queued` : " · 0% idle GPU"}`
+      : !running
+        ? "Click Reconnect to start"
+        : "Connect Chrome extension for 1 ms tabs";
+  }
+
+  if (stepDesktopDot) {
+    stepDesktopDot.classList.toggle("ok", running);
+    stepDesktopDot.classList.toggle("warn", !running);
+  }
+  if (stepDesktopDesc) {
+    stepDesktopDesc.textContent = running
+      ? `Connected (${st.planLabel || "Local fast lanes"})`
+      : "Desktop bridge not running yet";
+  }
+  if (stepDesktopBtn) stepDesktopBtn.classList.toggle("hidden", running);
+
+  if (stepBrowserDot) {
+    stepBrowserDot.classList.toggle("ok", extConnected);
+    stepBrowserDot.classList.toggle("warn", !extConnected);
+  }
+  if (stepBrowserDesc) {
+    stepBrowserDesc.textContent = extConnected
+      ? `Connected (${formatBrowserName(st.extension.browser)}, ${state.tabs.length} tab${state.tabs.length === 1 ? "" : "s"})`
+      : "Click Auto-Bridge or load extension in Chrome";
+  }
+  if (stepBrowserBtn) stepBrowserBtn.classList.toggle("hidden", extConnected);
+
+  if (stepHealthDot) {
+    stepHealthDot.classList.toggle("ok", healthy);
+    stepHealthDot.classList.toggle("warn", !healthy);
+  }
+  if (stepHealthDesc) {
+    stepHealthDesc.textContent = healthy
+      ? `0% idle GPU · ${lagText} response · Password masking on`
+      : "Run Doctor check to inspect health";
+  }
+
+  const shouldExpand = setupUserExpanded !== null ? setupUserExpanded : !allReady;
+  setupCard.classList.toggle("expanded", shouldExpand);
+  if (setupSteps) setupSteps.classList.toggle("hidden", !shouldExpand);
+  if (setupSummary) setupSummary.setAttribute("aria-expanded", shouldExpand ? "true" : "false");
+}
+
+function renderMemory() {
+  if (!memorySection || !memoryStrip) return;
+  const entries = Array.isArray(state.memory) ? state.memory : [];
+  if (!entries.length) {
+    memorySection.classList.add("hidden");
+    return;
+  }
+  memorySection.classList.remove("hidden");
+  memoryStrip.textContent = "";
+  for (const item of entries.slice(0, 8)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ctrl-chip";
+    const label = String(item.command || item.appName || "Task").slice(0, 28);
+    btn.textContent = item.appName ? `${item.appName}: ${label}` : label;
+    btn.title = `Jump back or replay: ${item.command || ""}`;
+    btn.addEventListener("click", () => {
+      const cmd = item.appName ? `go back to ${item.appName}` : "go back to that";
+      runToolAction("skyfall_do", { command: cmd }, `Returned to ${item.appName || "last window"}.`);
+    });
+    memoryStrip.appendChild(btn);
   }
 }
 
@@ -593,11 +744,13 @@ function renderActivity() {
 
 function renderAll() {
   renderStatus();
+  renderSetupCard();
   renderVisuals();
   renderWorkspaces();
   renderPlaybooks();
   renderTabs();
   renderWindows();
+  renderMemory();
   renderActivity();
 }
 
@@ -700,6 +853,68 @@ async function capturePreview() {
 // Navigation
 for (const btn of navTabs) {
   btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
+}
+
+// Simple / Pro layout switcher
+for (const btn of layoutButtons) {
+  btn.addEventListener("click", () => applyLayoutMode(btn.dataset.layout));
+}
+
+// Smart Setup & Health bar
+if (setupSummary) {
+  const toggleSetup = (e) => {
+    if (e.target && e.target.closest && e.target.closest("button")) return;
+    const currentlyExpanded = setupCard && setupCard.classList.contains("expanded");
+    setupUserExpanded = !currentlyExpanded;
+    renderSetupCard();
+  };
+  setupSummary.addEventListener("click", toggleSetup);
+  setupSummary.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleSetup(e);
+    }
+  });
+}
+
+async function runDoctorCheck() {
+  busyActions += 1;
+  try {
+    const res = await app.callServerTool({ name: "skyfall_os", arguments: { action: "doctor" } });
+    const data = parseToolResult(res) || {};
+    const score = typeof data.score === "number" ? `${data.score}/100` : "Checked";
+    const passed = typeof data.passed === "number" && typeof data.total === "number" ? `${data.passed}/${data.total} checks` : "";
+    showToast(`Skyfall Doctor: ${score}`, { ok: data.ok !== false, meta: passed });
+    await refreshState({ silent: true });
+  } catch (err) {
+    showToast(`Doctor check failed: ${err?.message || err}`, { ok: false });
+  } finally {
+    busyActions = Math.max(0, busyActions - 1);
+  }
+}
+
+if (btnDoctor) btnDoctor.addEventListener("click", runDoctorCheck);
+if (stepHealthBtn) stepHealthBtn.addEventListener("click", runDoctorCheck);
+if (stepDesktopBtn) stepDesktopBtn.addEventListener("click", () => refreshState({ silent: false }));
+if (stepBrowserBtn) {
+  stepBrowserBtn.addEventListener("click", () => {
+    runToolAction("skyfall_os", { action: "native_host_install" }, "Registered zero-config Browser Companion bridge.");
+  });
+}
+
+// Quick-Try command chips
+for (const chip of quickTryButtons) {
+  chip.addEventListener("click", () => {
+    const cmd = chip.dataset.cmd;
+    if (cmd) runToolAction("skyfall_do", { command: cmd }, cmd);
+  });
+}
+
+if (btnMemBack) {
+  btnMemBack.addEventListener("click", () => runToolAction("skyfall_do", { command: "go back to that" }, "Returned to previous window."));
+}
+if (btnMemRepeat) {
+  btnMemRepeat.addEventListener("click", () => runToolAction("skyfall_do", { command: "do that again" }, "Repeated last action."));
 }
 
 // Header controls
@@ -907,6 +1122,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init() {
+  applyLayoutMode(layoutMode, { persist: false });
   try {
     await app.connect();
     applyContext(app.getHostContext());
