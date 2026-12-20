@@ -15,6 +15,7 @@ $refs = @(
     "/reference:$wpf\UIAutomationTypes.dll",
     "/reference:$wpf\UIAutomationClient.dll",
     "/reference:System.Web.Extensions.dll",
+    "/reference:System.Drawing.dll",
     "/reference:$fx\System.Runtime.dll",
     "/reference:$fx\System.Runtime.WindowsRuntime.dll",
     "/reference:$fx\System.Runtime.InteropServices.WindowsRuntime.dll",

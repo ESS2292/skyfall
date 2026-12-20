@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using Drawing = System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -80,6 +82,36 @@ namespace SkyfallUia
         [DllImport("user32.dll")]
         internal static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        internal static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        internal static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        internal static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        internal static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
+
+        [DllImport("gdi32.dll")]
+        internal static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll")]
+        internal static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll")]
+        internal static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+
+        [DllImport("gdi32.dll")]
+        internal static extern bool StretchBlt(IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidthDest, int nHeightDest, IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, int nWidthSrc, int nHeightSrc, uint dwRop);
+
+        [DllImport("gdi32.dll")]
+        internal static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
+
         [StructLayout(LayoutKind.Sequential)]
         internal struct POINT
         {
@@ -110,6 +142,24 @@ namespace SkyfallUia
         private static List<Dictionary<string, object>> _allElementRows = new List<Dictionary<string, object>>();
         private static OcrEngine _ocrEngine = null;
         private static bool _ocrInitTried = false;
+        private static ImageCodecInfo _jpegCodec = null;
+
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            if (_jpegCodec == null)
+            {
+                var encoders = ImageCodecInfo.GetImageEncoders();
+                for (int i = 0; i < encoders.Length; i++)
+                {
+                    if (encoders[i].FormatID == ImageFormat.Jpeg.Guid)
+                    {
+                        _jpegCodec = encoders[i];
+                        break;
+                    }
+                }
+            }
+            return _jpegCodec;
+        }
 
         private static OcrEngine GetOcrEngine()
         {
@@ -187,8 +237,12 @@ namespace SkyfallUia
                                     { "pid", Process.GetCurrentProcess().Id },
                                     { "dpiAware", dpiOk },
                                     { "ocrAvailable", GetOcrEngine() != null },
-                                    { "cursorPointAvailable", true }
+                                    { "cursorPointAvailable", true },
+                                    { "nativeCaptureAvailable", GetJpegCodec() != null }
                                 };
+                                break;
+                            case "capture":
+                                resp = HandleCapture(req);
                                 break;
                             case "ocr":
                                 resp = HandleOcr(req);
@@ -2271,6 +2325,177 @@ namespace SkyfallUia
             };
             if (!string.IsNullOrEmpty(actError)) outDict["actError"] = actError;
             return outDict;
+        }
+
+        private static Dictionary<string, object> HandleCapture(Dictionary<string, object> req)
+        {
+            var swTotal = Stopwatch.StartNew();
+            int x = GetInt(req, "x", 0);
+            int y = GetInt(req, "y", 0);
+            int w = GetInt(req, "w", 0);
+            int h = GetInt(req, "h", 0);
+            int outW = GetInt(req, "outW", 0);
+            int outH = GetInt(req, "outH", 0);
+            int quality = Math.Max(30, Math.Min(95, GetInt(req, "quality", 75)));
+
+            if (w < 16 || h < 16)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "invalid_capture_bounds" } };
+            }
+            if (outW < 16 || outH < 16)
+            {
+                double scale = Math.Min(1.0, 1280.0 / Math.Max(1, Math.Max(w, h)));
+                outW = Math.Max(16, (int)Math.Round(w * scale));
+                outH = Math.Max(16, (int)Math.Round(h * scale));
+            }
+
+            IntPtr screenDc = IntPtr.Zero;
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr hBitmap = IntPtr.Zero;
+            IntPtr oldObj = IntPtr.Zero;
+            try
+            {
+                var swCap = Stopwatch.StartNew();
+                screenDc = NativeWin32.GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "get_dc_failed" } };
+                }
+                memDc = NativeWin32.CreateCompatibleDC(screenDc);
+                hBitmap = NativeWin32.CreateCompatibleBitmap(screenDc, outW, outH);
+                if (memDc == IntPtr.Zero || hBitmap == IntPtr.Zero)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "create_bitmap_failed" } };
+                }
+                oldObj = NativeWin32.SelectObject(memDc, hBitmap);
+                const uint SRCCOPY = 0x00CC0020;
+                bool bltOk;
+                if (outW == w && outH == h)
+                {
+                    bltOk = NativeWin32.BitBlt(memDc, 0, 0, outW, outH, screenDc, x, y, SRCCOPY);
+                }
+                else
+                {
+                    // COLORONCOLOR (3) is fast & crisp for desktop UI downscaling.
+                    NativeWin32.SetStretchBltMode(memDc, 3);
+                    bltOk = NativeWin32.StretchBlt(memDc, 0, 0, outW, outH, screenDc, x, y, w, h, SRCCOPY);
+                }
+                if (!bltOk)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "blt_failed" } };
+                }
+                long captureMs = swCap.ElapsedMilliseconds;
+
+                var swEnc = Stopwatch.StartNew();
+                int maskedCount = 0;
+                using (var bmp = Drawing.Image.FromHbitmap(hBitmap))
+                {
+                    double sx = (double)outW / Math.Max(1, w);
+                    double sy = (double)outH / Math.Max(1, h);
+
+                    // Optional app-only blackout (privateFrame) + fail-closed password blackout directly on bitmap.
+                    object pfObj;
+                    Dictionary<string, object> pf = req.TryGetValue("privateFrame", out pfObj) ? pfObj as Dictionary<string, object> : null;
+                    object pwdObj;
+                    var pwdList = req.TryGetValue("passwordRects", out pwdObj) ? pwdObj as System.Collections.IList : null;
+
+                    if (pf != null || (pwdList != null && pwdList.Count > 0))
+                    {
+                        using (var g = Drawing.Graphics.FromImage(bmp))
+                        {
+                            if (pf != null)
+                            {
+                                int fx = Math.Max(0, (int)Math.Floor((GetInt(pf, "x", x) - x) * sx));
+                                int fy = Math.Max(0, (int)Math.Floor((GetInt(pf, "y", y) - y) * sy));
+                                int fw = Math.Max(0, (int)Math.Ceiling(GetInt(pf, "w", 0) * sx));
+                                int fh = Math.Max(0, (int)Math.Ceiling(GetInt(pf, "h", 0) * sy));
+                                int fx2 = Math.Min(outW, fx + fw);
+                                int fy2 = Math.Min(outH, fy + fh);
+                                using (var maskBrush = new Drawing.SolidBrush(Drawing.Color.Black))
+                                {
+                                    if (fy > 0) g.FillRectangle(maskBrush, 0, 0, outW, fy);
+                                    if (fy2 < outH) g.FillRectangle(maskBrush, 0, fy2, outW, outH - fy2);
+                                    if (fx > 0 && fy2 > fy) g.FillRectangle(maskBrush, 0, fy, fx, fy2 - fy);
+                                    if (fx2 < outW && fy2 > fy) g.FillRectangle(maskBrush, fx2, fy, outW - fx2, fy2 - fy);
+                                }
+                            }
+
+                            if (pwdList != null)
+                            {
+                                using (var pwdBrush = new Drawing.SolidBrush(Drawing.Color.Black))
+                                {
+                                    foreach (var item in pwdList)
+                                    {
+                                        var rDict = item as Dictionary<string, object>;
+                                        if (rDict == null) continue;
+                                        int rx = (int)Math.Floor((GetInt(rDict, "x", 0) - x) * sx) - 4;
+                                        int ry = (int)Math.Floor((GetInt(rDict, "y", 0) - y) * sy) - 4;
+                                        int rw = (int)Math.Ceiling(GetInt(rDict, "w", 0) * sx) + 8;
+                                        int rh = (int)Math.Ceiling(GetInt(rDict, "h", 0) * sy) + 8;
+                                        if (rw <= 0 || rh <= 0) continue;
+                                        int cx1 = Math.Max(0, rx);
+                                        int cy1 = Math.Max(0, ry);
+                                        int cx2 = Math.Min(outW, rx + rw);
+                                        int cy2 = Math.Min(outH, ry + rh);
+                                        if (cx2 > cx1 && cy2 > cy1)
+                                        {
+                                            g.FillRectangle(pwdBrush, cx1, cy1, cx2 - cx1, cy2 - cy1);
+                                            maskedCount++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    using (var ms = new MemoryStream(65536))
+                    {
+                        var codec = GetJpegCodec();
+                        if (codec != null)
+                        {
+                            using (var ep = new EncoderParameters(1))
+                            {
+                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                                bmp.Save(ms, codec, ep);
+                            }
+                        }
+                        else
+                        {
+                            bmp.Save(ms, ImageFormat.Jpeg);
+                        }
+                        string b64 = Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+                        long encodeMs = swEnc.ElapsedMilliseconds;
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "jpegBase64", b64 },
+                            { "width", outW },
+                            { "height", outH },
+                            { "passwordRectsMasked", maskedCount },
+                            { "captureMs", captureMs },
+                            { "encodeMs", encodeMs },
+                            { "elapsedMs", swTotal.ElapsedMilliseconds },
+                            { "via", "native-gdi" }
+                        };
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "capture_failed: " + Truncate(ex.Message, 140) },
+                    { "elapsedMs", swTotal.ElapsedMilliseconds }
+                };
+            }
+            finally
+            {
+                if (memDc != IntPtr.Zero && oldObj != IntPtr.Zero) NativeWin32.SelectObject(memDc, oldObj);
+                if (hBitmap != IntPtr.Zero) NativeWin32.DeleteObject(hBitmap);
+                if (memDc != IntPtr.Zero) NativeWin32.DeleteDC(memDc);
+                if (screenDc != IntPtr.Zero) NativeWin32.ReleaseDC(IntPtr.Zero, screenDc);
+            }
         }
 
         private static Dictionary<string, object> HandleMoveWindow(Dictionary<string, object> req)

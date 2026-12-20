@@ -219,3 +219,36 @@ test("Phase 10 #5: DesktopBridge withstands 50 concurrent HTTP requests, redacts
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Phase 10 #6: Native skyfall-uia.exe captures screen via Win32 GDI with password blackout in fast low-latency path", async () => {
+  const uia = new UiaClient();
+  try {
+    const ping = await uia.ping();
+    assert.equal(ping.ok, true);
+    assert.equal(ping.nativeCaptureAvailable, true);
+
+    const shot = await uia.capture({
+      x: 0,
+      y: 0,
+      w: 1280,
+      h: 720,
+      outW: 640,
+      outH: 360,
+      quality: 75,
+      passwordRects: [{ x: 100, y: 100, w: 240, h: 40 }],
+    });
+    assert.equal(shot.ok, true);
+    assert.equal(shot.via, "native-gdi");
+    assert.equal(shot.width, 640);
+    assert.equal(shot.height, 360);
+    assert.equal(shot.passwordRectsMasked, 1);
+    assert.ok(typeof shot.jpegBase64 === "string" && shot.jpegBase64.length > 500);
+    // Valid JPEG SOI header (0xFF 0xD8)
+    const buf = Buffer.from(shot.jpegBase64, "base64");
+    assert.equal(buf[0], 0xff);
+    assert.equal(buf[1], 0xd8);
+    assert.ok(shot.elapsedMs < 500, `Expected fast native capture, got ${shot.elapsedMs}ms`);
+  } finally {
+    uia.close();
+  }
+});

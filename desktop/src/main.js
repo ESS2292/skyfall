@@ -2869,6 +2869,52 @@ async function handleBridgeScreenshot() {
     const scale = Math.min(1, 1280 / Math.max(1, d.screenWidth, d.screenHeight));
     const thumbW = Math.max(2, Math.round(d.screenWidth * scale));
     const thumbH = Math.max(2, Math.round(d.screenHeight * scale));
+
+    // Fast path: native Win32 GDI screen capture inside skyfall-uia.exe (~5-15ms, single display, native password masking).
+    if (uia && typeof uia.capture === "function") {
+      try {
+        const nativeRes = await uia.capture({
+          x: d.originX,
+          y: d.originY,
+          w: d.screenWidth,
+          h: d.screenHeight,
+          outW: thumbW,
+          outH: thumbH,
+          quality: 75,
+          passwordRects,
+          privateFrame,
+        });
+        if (nativeRes && nativeRes.ok && nativeRes.jpegBase64) {
+          lastCapturedFrame = {
+            jpegBase64: nativeRes.jpegBase64,
+            width: nativeRes.width,
+            height: nativeRes.height,
+            activeApp,
+            windowTitle,
+            passwordRectsMasked: Number(nativeRes.passwordRectsMasked) || 0,
+            capturedAt,
+          };
+          return {
+            ok: true,
+            shielded: false,
+            reason: null,
+            jpegBase64: nativeRes.jpegBase64,
+            dataUrl: `data:image/jpeg;base64,${nativeRes.jpegBase64}`,
+            width: nativeRes.width,
+            height: nativeRes.height,
+            activeApp,
+            windowTitle,
+            passwordRectsMasked: Number(nativeRes.passwordRectsMasked) || 0,
+            captureMs: nativeRes.captureMs,
+            encodeMs: nativeRes.encodeMs,
+            elapsedMs: nativeRes.elapsedMs,
+            via: "native-gdi",
+            capturedAt,
+          };
+        }
+      } catch {}
+    }
+
     const sources = await desktopCapturer.getSources({
       types: ["screen"],
       thumbnailSize: { width: thumbW, height: thumbH },

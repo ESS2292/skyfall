@@ -234,6 +234,25 @@ class UiaClient {
     );
   }
 
+  capture({ x = 0, y = 0, w = 0, h = 0, outW = 0, outH = 0, quality = 75, passwordRects = [], privateFrame = null } = {}) {
+    const payload = {
+      x: Math.round(Number(x) || 0),
+      y: Math.round(Number(y) || 0),
+      w: Math.round(Number(w) || 0),
+      h: Math.round(Number(h) || 0),
+      outW: Math.round(Number(outW) || 0),
+      outH: Math.round(Number(outH) || 0),
+      quality: Math.max(30, Math.min(95, Math.round(Number(quality) || 75))),
+    };
+    if (Array.isArray(passwordRects) && passwordRects.length) {
+      payload.passwordRects = passwordRects;
+    }
+    if (privateFrame && typeof privateFrame === "object") {
+      payload.privateFrame = privateFrame;
+    }
+    return this.request("capture", payload, 1500);
+  }
+
   focused({ selfPid = process.pid } = {}) {
     return this.request("focused", { selfPid }, 800);
   }
