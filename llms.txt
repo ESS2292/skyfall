@@ -41,5 +41,5 @@ irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 |
 - `skyfall_workspace` — 3-monitor window + browser tab workspace snapshots
 - `skyfall_workflows` — Record, compile, and replay zero-token parameterized local playbooks
 - `skyfall_os` — Windows audio, secret-safe clipboard, routines, WinRT OCR, passive 0%-idle-GPU watchers, health check, Doctor, recent memory, and queue status
-- `skyfall_panel` — Native Antigravity Control Panel side pane
+- `skyfall_panel` — Native Antigravity Control Panel side pane with Simple/Pro view toggle, 3-step Setup & Health bar, Quick-Try chips, and live 8-step memory strip
 - `freefall_observe` / `freefall_stop` / `skyfall_shield` — Fast native Windows screenshot observation (with password blackout), instant stop, and Privacy Shield toggle
