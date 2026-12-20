@@ -65,8 +65,33 @@ flowchart LR
 ## Quick Start (Windows 10/11)
 
 ### Option A — Standalone Windows Installer *(Zero Prerequisites — Recommended)*
-Download and run **`Skyfall-Setup-3.0.0-x64.exe`** from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
-It bundles everything (Electron + embedded Python 3.12 + native x64 UIA/OCR & Native Messaging `.exe`s) and auto-wires the Antigravity plugin on first launch.
+Run the SHA-256-verified one-line installer in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 | iex
+```
+
+Or download **`Skyfall-Setup-3.0.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
+It bundles everything (Electron + embedded Python 3.12 + native x64 UIA/OCR, fast native capture & Native Messaging `.exe`s) and auto-wires the Antigravity plugin on first launch.
+
+### Connect Other AI Clients *(Optional — Non-Destructive)*
+Skyfall auto-connects to **Google Antigravity** (flagship experience with native side-pane Control Panel and live Voice Calls). You can also wire Skyfall's `skyfall-desktop` MCP server + rules into other AI tools with one command without changing existing providers or keys:
+
+```powershell
+# Standalone installer:
+Skyfall.exe --connect <claude-code|cursor|codex|claude-desktop|all|list>
+
+# Or from source:
+node scripts/connect.js <claude-code|cursor|codex|claude-desktop|all|list>
+```
+
+| Client | MCP Config Updated | Rules Installed |
+| --- | --- | --- |
+| **Google Antigravity** | `~/.gemini/config/plugins/skyfall/` (auto-wired) | Native Control Panel + `AGENTS.md` + `SKILL.md` |
+| **Claude Code** | `~/.claude.json` (`mcpServers.skyfall-desktop`) | Managed block in `~/.claude/CLAUDE.md` |
+| **Cursor** | `~/.cursor/mcp.json` (`mcpServers.skyfall-desktop`) | `~/.cursor/rules/skyfall.mdc` |
+| **OpenAI Codex CLI** | Managed section in `~/.codex/config.toml` | Managed block in `~/.codex/AGENTS.md` |
+| **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | — |
 
 ### Option B — One-Line Developer Setup (From Source)
 Requires Windows 10/11 x64, Python 3.11+, Node.js 20+, and Git:

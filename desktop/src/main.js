@@ -37,6 +37,7 @@ app.commandLine.appendSwitch("disable-speech-api");
 
 const { AtlasMemoryClient } = require("./atlas-memory");
 const { BrainClient } = require("./brain-client");
+const { SUPPORTED_CLIENTS, connectAllDetected, connectClient, detectClients, disconnectClient } = require("./client-connect");
 const { actActiveTab, discoverTabs, inspectActiveTab, launchCdpBrowser } = require("./cdp-lane");
 const { DesktopBridge } = require("./desktop-bridge");
 const { checkLatestRelease, cleanStaleBridgeFiles, runDoctorDiagnostics } = require("./doctor");
@@ -3513,6 +3514,45 @@ async function runSmokeCheck() {
     if (uia) uia.close();
     app.exit(1);
   }
+}
+
+// Headless multi-client connect subcommand (`Skyfall.exe --connect <cursor|claude-code|codex|claude-desktop|antigravity|all|list>`)
+const connectArgIdx = process.argv.indexOf("--connect");
+if (connectArgIdx !== -1) {
+  const target = String(process.argv[connectArgIdx + 1] || "list").trim().toLowerCase();
+  const remove = process.argv.includes("--remove") || process.argv.includes("--disconnect");
+  const asJson = process.argv.includes("--json");
+  const installRules = !process.argv.includes("--no-rules");
+  const connectOpts = {
+    installRules,
+    pythonExe: resolvePythonExe(),
+    pluginSrcDir: resolvePluginSrcDir(),
+    brainSrcDir: app.isPackaged
+      ? path.join(process.resourcesPath, "brain", "src")
+      : path.resolve(__dirname, "..", "..", "brain", "src"),
+  };
+  let out;
+  if (target === "list" || target === "status") {
+    out = { ok: true, clients: detectClients(connectOpts) };
+  } else if (target === "all") {
+    out = connectAllDetected(connectOpts);
+  } else if (SUPPORTED_CLIENTS.includes(target)) {
+    out = remove ? disconnectClient(target, connectOpts) : connectClient(target, connectOpts);
+  } else {
+    out = { ok: false, error: `Unknown client "${target}". Supported: list, all, ${SUPPORTED_CLIENTS.join(", ")}` };
+  }
+  if (asJson) {
+    console.log(JSON.stringify(out, null, 2));
+  } else if (target === "list" || target === "status") {
+    for (const c of out.clients) {
+      console.log(`${c.label} [${c.id}]: ${c.connected ? "connected" : c.detected ? "installed" : "not installed"}`);
+    }
+  } else if (out.ok) {
+    console.log(remove ? `Disconnected Skyfall from ${target}.` : `Connected Skyfall to ${out.label || target}.`);
+  } else {
+    console.error(`Skyfall connect failed: ${out.error}`);
+  }
+  app.exit(out && out.ok ? 0 : 1);
 }
 
 if (!SMOKE_MODE) {

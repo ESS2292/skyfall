@@ -1,0 +1,45 @@
+# Skyfall
+
+> Native Windows desktop control, sub-20ms background Chrome/Edge/Brave DOM & tab automation, built-in Windows OCR, spatial window targeting, cursor pointing, 8-step follow-up memory, per-app multitasking locks, and crash-proof MCP server for Antigravity, Claude Code, Cursor, Codex, and Claude Desktop.
+
+## Quick Links
+- Repository: https://github.com/ESS2292/skyfall
+- Releases (Windows zero-prereq installer + plugin + Chrome extension): https://github.com/ESS2292/skyfall/releases/latest
+- README: https://raw.githubusercontent.com/ESS2292/skyfall/main/README.md
+- Privacy Policy: https://raw.githubusercontent.com/ESS2292/skyfall/main/PRIVACY.md
+- Security Policy: https://raw.githubusercontent.com/ESS2292/skyfall/main/SECURITY.md
+- Antigravity Plugin Skill: https://raw.githubusercontent.com/ESS2292/skyfall/main/plugin/skills/skyfall/SKILL.md
+- Antigravity Plugin Rules: https://raw.githubusercontent.com/ESS2292/skyfall/main/plugin/rules/AGENTS.md
+
+## One-Line Windows Install (SHA-256 Verified)
+```powershell
+irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 | iex
+```
+
+## Connect Any AI Client (Non-Destructive)
+- Google Antigravity (auto-wired on first launch, includes native side-pane Control Panel & voice integration):
+  `Skyfall.exe --connect antigravity`
+- Claude Code (`~/.claude.json` + `~/.claude/CLAUDE.md`):
+  `Skyfall.exe --connect claude-code`
+- Cursor (`~/.cursor/mcp.json` + `~/.cursor/rules/skyfall.mdc`):
+  `Skyfall.exe --connect cursor`
+- OpenAI Codex CLI (`~/.codex/config.toml` + `~/.codex/AGENTS.md`):
+  `Skyfall.exe --connect codex`
+- Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`):
+  `Skyfall.exe --connect claude-desktop`
+- Connect every detected client at once:
+  `Skyfall.exe --connect all`
+- From source checkout:
+  `node scripts/connect.js <antigravity|claude-code|cursor|codex|claude-desktop|all|list>`
+
+## Core MCP Tools (`skyfall-desktop`)
+- `skyfall_do` — Plain-English 5-lane desktop command engine (L0 instant, L1 Deep UIA + cursor pointing, L1.5 Windows WinRT OCR, L2 Chrome/Edge Companion DOM, L3 confirmed shell, L4 Vision Brain)
+- `skyfall_tabs` — Instant background Chrome/Edge/Brave tab listing, switching, and closing without stealing focus
+- `skyfall_browser` — Sub-20ms everyday browser DOM inspection, reading, clicking, filling, tab grouping, duplicate cleanup, and Zero-Knowledge secret relay
+- `skyfall_batch` — Parallel multi-lane execution with per-app FIFO locking
+- `skyfall_windows` — Instant open-window, browser-tab, and `#1..#40` UIA element inspection (0 tokens)
+- `skyfall_workspace` — 3-monitor window + browser tab workspace snapshots
+- `skyfall_workflows` — Record, compile, and replay zero-token parameterized local playbooks
+- `skyfall_os` — Windows audio, secret-safe clipboard, routines, WinRT OCR, passive 0%-idle-GPU watchers, health check, Doctor, recent memory, and queue status
+- `skyfall_panel` — Native Antigravity Control Panel side pane
+- `freefall_observe` / `freefall_stop` / `skyfall_shield` — Fast native Windows screenshot observation (with password blackout), instant stop, and Privacy Shield toggle
