@@ -234,6 +234,10 @@ class UiaClient {
     );
   }
 
+  privacyScan({ selfPid = process.pid, targetPid = 0 } = {}) {
+    return this.request("privacy_scan", { selfPid, targetPid: Number(targetPid) || 0 }, 1500);
+  }
+
   capture({ x = 0, y = 0, w = 0, h = 0, outW = 0, outH = 0, quality = 75, passwordRects = [], privateFrame = null } = {}) {
     const payload = {
       x: Math.round(Number(x) || 0),

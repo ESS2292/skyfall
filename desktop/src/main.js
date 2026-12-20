@@ -2895,9 +2895,58 @@ function handleBridgeSetShield({ paused } = {}) {
   return { ok: true, ...privacyShieldState };
 }
 
-async function handleBridgeScreenshot() {
-  const warmSnap = await getUiaSnapshotFast(250).catch(() => null);
-  const snap = (warmSnap && warmSnap.snapshot) || lastUiaSnapshot;
+/**
+ * Cold-start privacy pre-scan (~20-40 ms): foreground identity for Privacy Shield + every password
+ * field rect via one server-side UIA search. Returns null on any failure so callers fall back to
+ * the full window walk (fail-closed: never capture without a successful scan or walk).
+ */
+async function fastPrivacyScan() {
+  if (!uia || typeof uia.privacyScan !== "function") return null;
+  try {
+    const cfg = store.getAll();
+    const targetPid = cfg.captureMode === "app" && cfg.targetApp && cfg.targetApp.pid ? Number(cfg.targetApp.pid) : 0;
+    const scan = await uia.privacyScan({ selfPid: process.pid, targetPid });
+    if (!scan || !scan.ok) return null;
+    autoPrivacyShieldState = evaluatePrivacyShield({
+      appName: scan.appName,
+      windowTitle: scan.windowTitle,
+      shieldEnabled: cfg.privacyShield !== false,
+      customBlockedApps: cfg.customBlockedApps || [],
+    });
+    privacyShieldState = getEffectiveShieldState();
+    const all = getNormalizedDisplays();
+    const target = cfg.displayTarget;
+    const fixed = target && target !== "auto" ? all.find((dd) => String(dd.id) === String(target)) : null;
+    activeDisplay = fixed || (scan.frame ? pickDisplayForRect(all, scan.frame) : resolveCurrentDisplay());
+    return {
+      appName: scan.appName || "",
+      windowTitle: scan.windowTitle || "",
+      hwnd: scan.hwnd || 0,
+      frame: scan.frame || null,
+      passwordRects: Array.isArray(scan.passwordRects) ? scan.passwordRects : [],
+      scanMs: scan.scanMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function handleBridgeScreenshot(opts = {}) {
+  const needElements = Boolean(opts && opts.needElements === true);
+  let snap = null;
+  let privacyVia = "walk";
+  if (snapshotCache && snapshotCache.isFresh(250)) {
+    snap = lastUiaSnapshot;
+    privacyVia = "warm";
+  } else if (!needElements) {
+    snap = await fastPrivacyScan();
+    if (snap) privacyVia = "scan";
+  }
+  if (!snap) {
+    const warmSnap = await getUiaSnapshotFast(250).catch(() => null);
+    snap = (warmSnap && warmSnap.snapshot) || lastUiaSnapshot;
+    privacyVia = warmSnap && warmSnap.cached ? "warm" : "walk";
+  }
   const shield = getEffectiveShieldState();
   const capturedAt = new Date().toISOString();
   const activeApp = (snap && snap.appName) || "";
@@ -2968,6 +3017,7 @@ async function handleBridgeScreenshot() {
             captureMs: nativeRes.captureMs,
             encodeMs: nativeRes.encodeMs,
             elapsedMs: nativeRes.elapsedMs,
+            privacyVia,
             via: "native-gdi",
             capturedAt,
           };
@@ -3721,7 +3771,7 @@ app.whenReady().then(async () => {
   routineScheduler.start();
   frameDiffGate = new FrameDiffGate({ threshold: 0.012, maxSkipMs: 4500 });
   l4CapturePump = new OnDemandCapturePump({
-    captureFrame: () => handleBridgeScreenshot(),
+    captureFrame: () => handleBridgeScreenshot({ needElements: true }),
     isActive: () => Boolean(brainTaskActive && brain && brain.verified),
     isShielded: () => Boolean(privacyShieldState && privacyShieldState.shielded),
     hasRecentRendererFrame: () => Date.now() - lastRendererFrameAt < 1200,

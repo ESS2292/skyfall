@@ -222,3 +222,36 @@ test("Phase 12 #5: Native UIA helper round-trip and cached window list stay fast
     uia.close();
   }
 });
+
+test("Phase 12 #6: Cold screenshot path (privacy scan + masked native capture) stays under 200 ms", async () => {
+  const uia = new UiaClient();
+  try {
+    await uia.ping();
+    const totals = [];
+    for (let i = 0; i < 5; i++) {
+      const t0 = nowMs();
+      const scan = await uia.privacyScan({ selfPid: process.pid });
+      assert.equal(scan.ok, true);
+      assert.ok(Array.isArray(scan.passwordRects));
+      assert.equal(typeof scan.appName, "string");
+      assert.equal(typeof scan.windowTitle, "string");
+      const shot = await uia.capture({
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+        outW: 1280,
+        outH: 720,
+        quality: 75,
+        passwordRects: scan.passwordRects,
+        privateFrame: null,
+      });
+      assert.equal(shot.ok, true);
+      totals.push(nowMs() - t0);
+    }
+    const med = median(totals);
+    assert.ok(med < 200, `cold screenshot path median ${med.toFixed(1)} ms > 200 ms budget`);
+  } finally {
+    uia.close();
+  }
+});

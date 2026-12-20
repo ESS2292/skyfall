@@ -244,6 +244,9 @@ namespace SkyfallUia
                             case "capture":
                                 resp = HandleCapture(req);
                                 break;
+                            case "privacy_scan":
+                                resp = HandlePrivacyScan(req);
+                                break;
                             case "ocr":
                                 resp = HandleOcr(req);
                                 break;
@@ -2345,6 +2348,113 @@ namespace SkyfallUia
             };
             if (!string.IsNullOrEmpty(actError)) outDict["actError"] = actError;
             return outDict;
+        }
+
+        /// <summary>
+        /// Fast fail-closed privacy pre-scan for screenshots: foreground identity (for Privacy Shield)
+        /// plus EVERY password field rect in the window via one server-side UIA FindAll
+        /// (no client-side tree walk, no node budget, no names/values ever read).
+        /// </summary>
+        private static Dictionary<string, object> HandlePrivacyScan(Dictionary<string, object> req)
+        {
+            var sw = Stopwatch.StartNew();
+            int selfPid = GetInt(req, "selfPid", 0);
+            int targetPid = GetInt(req, "targetPid", 0);
+
+            IntPtr hwnd = ResolveTargetWindow(selfPid, targetPid);
+            if (hwnd == IntPtr.Zero)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "hwnd", 0 },
+                    { "pid", 0 },
+                    { "appName", "" },
+                    { "windowTitle", "" },
+                    { "windowId", "" },
+                    { "frame", null },
+                    { "passwordRects", new List<object>() },
+                    { "scanMs", sw.ElapsedMilliseconds }
+                };
+            }
+
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(hwnd, out pid);
+            string appName;
+            string winId = ProcessIdentity(pid, hwnd, out appName);
+            string winTitle = WindowTitle(hwnd);
+
+            Dictionary<string, object> frame = null;
+            NativeWin32.RECT wr;
+            if (NativeWin32.GetWindowRect(hwnd, out wr) && wr.Right > wr.Left && wr.Bottom > wr.Top)
+            {
+                frame = new Dictionary<string, object>
+                {
+                    { "x", wr.Left },
+                    { "y", wr.Top },
+                    { "w", wr.Right - wr.Left },
+                    { "h", wr.Bottom - wr.Top }
+                };
+            }
+
+            var passwordRects = new List<Dictionary<string, object>>();
+            try
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null)
+                {
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "no_root_element" }, { "scanMs", sw.ElapsedMilliseconds } };
+                }
+                var cache = new CacheRequest();
+                cache.TreeScope = TreeScope.Element;
+                cache.AutomationElementMode = AutomationElementMode.None;
+                cache.Add(AutomationElement.BoundingRectangleProperty);
+                cache.Add(AutomationElement.IsOffscreenProperty);
+                AutomationElementCollection found;
+                using (cache.Activate())
+                {
+                    found = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.IsPasswordProperty, true));
+                }
+                if (found != null)
+                {
+                    foreach (AutomationElement el in found)
+                    {
+                        try
+                        {
+                            var info = el.Cached;
+                            var rect = info.BoundingRectangle;
+                            if (!info.IsOffscreen && ValidRect(rect))
+                            {
+                                passwordRects.Add(RectDict(rect));
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // Fail closed: caller must not capture without a successful scan.
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "privacy_scan_failed: " + Truncate(ex.Message, 120) },
+                    { "scanMs", sw.ElapsedMilliseconds }
+                };
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "hwnd", hwnd.ToInt64() },
+                { "pid", pid },
+                { "appName", appName },
+                { "windowTitle", winTitle },
+                { "windowId", winId },
+                { "frame", frame },
+                { "passwordRects", passwordRects },
+                { "scanMs", sw.ElapsedMilliseconds }
+            };
         }
 
         private static Dictionary<string, object> HandleCapture(Dictionary<string, object> req)
