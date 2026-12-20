@@ -841,6 +841,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             "update_check",
             "recent_memory",
             "queue_status",
+            "health",
         ],
         query: str | None = None,
         flow: Literal["render", "capture"] | None = None,
@@ -913,6 +914,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             res = await _call_desktop_bridge("/v1/memory", method="GET", timeout=4.0)
         elif action == "queue_status":
             res = await _call_desktop_bridge("/v1/queue", method="GET", timeout=4.0)
+        elif action == "health":
+            res = await _call_desktop_bridge("/v1/health", method="GET", timeout=4.0)
         elif action.startswith("audio_"):
             sub = action.replace("audio_", "")
             payload = {"action": sub}

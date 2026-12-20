@@ -51,6 +51,7 @@ const { AudioController, ClipboardEngine, FrameDiffGate, OnDemandCapturePump, Ro
 const { runParallelBatch, splitCompoundCommand } = require("./parallel-runner");
 const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = require("./phase7-guard");
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
+const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
 const { classifyCommand, isRiskyControlName } = require("./router");
 const {
   ensureAntigravityPluginInstalled,
@@ -107,8 +108,25 @@ let readOnlyScope = false;
 let lastRendererFrameAt = 0;
 let bridgeReplyCollector = null;
 const replyCollectorStore = new AsyncLocalStorage();
+const crashShield = new CrashShield({
+  onError: (entry) => {
+    try {
+      if (auditLedger) {
+        auditLedger.append({ lane: "SYS", action: `shield:${entry.source}`, ok: false, detail: entry.message });
+      }
+    } catch {}
+  },
+});
+crashShield.install(process);
+const brainReconnectBackoff = new ReconnectBackoff({ baseMs: 1500, maxMs: 20000, maxAttempts: 6 });
+let isQuitting = false;
 let followUpMemory = new FollowUpMemory({ maxEntries: 8 });
-let appTaskQueue = new AppTaskQueue();
+let appTaskQueue = new AppTaskQueue({
+  taskTimeoutMs: 45000,
+  onTimeout: (info) => {
+    crashShield.noteRecovery("taskTimeouts", `Released lock ${info.lockKey} after ${info.timeoutMs}ms`);
+  },
+});
 
 let barWin = null;
 let approvalWin = null;
@@ -1655,6 +1673,20 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
     sessionTargetApp = null;
     sendBar({ type: "brain.disconnected", ...info });
     sendOverlay({ kind: "cursor", state: "idle" });
+    // Self-heal Brain disconnects automatically with exponential backoff (0 timers while connected).
+    if (!isQuitting && !SMOKE_MODE && !(info && info.intentional)) {
+      brainReconnectBackoff.schedule(async (attempt) => {
+        if (isQuitting) return true;
+        crashShield.noteRecovery("brainReconnects", `Auto-reconnecting Brain (attempt ${attempt})`);
+        try {
+          await connectBrainFromSettings();
+          return Boolean(brain && brain.verified);
+        } catch (err) {
+          crashShield.recordError("brain.reconnect", err);
+          return false;
+        }
+      });
+    }
   });
 
   // Skyfall Desktop is permanently silent (zero TTS / zero audio playback).
@@ -2094,6 +2126,7 @@ function handleBridgeStatus() {
     visionBudget: visionBudget ? visionBudget.stats() : null,
     recentMemoryCount: followUpMemory ? followUpMemory.size() : 0,
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
+    resilience: crashShield.stats(),
     tokens: metrics
       ? (() => {
           const snap = metrics.snapshot(1);
@@ -2324,6 +2357,26 @@ function handleBridgeMemory() {
 
 function handleBridgeQueue() {
   return { ok: true, ...(appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] }) };
+}
+
+async function handleBridgeHealth() {
+  const eventLoopLagMs = await measureEventLoopLagMs();
+  const q = appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0 };
+  const uiaStats = uia && typeof uia.stats === "function" ? uia.stats() : { running: false };
+  const shieldStats = crashShield.stats();
+  return {
+    ok: true,
+    healthy: eventLoopLagMs < 250 && Boolean(uia) && !isQuitting,
+    eventLoopLagMs,
+    idleGpuPct: l4CapturePump && l4CapturePump.stats().running ? null : 0,
+    voiceSilenced: true,
+    micCaptureEnabled: false,
+    uia: uiaStats,
+    brainConnected: Boolean(brain && brain.verified),
+    extensionConnected: Boolean(extensionBridge && extensionBridge.isConnected()),
+    queue: { activeCount: q.activeCount, queuedCount: q.queuedCount, timeoutCount: q.timeoutCount || 0 },
+    resilience: shieldStats,
+  };
 }
 
 async function handleBridgeBatch({ commands = [], mode = null } = {}) {
@@ -3471,6 +3524,32 @@ app.whenReady().then(async () => {
 
   win32 = createWin32Driver();
   uia = new UiaClient(resolveUiaExe());
+  uia.onRestart = (info) => {
+    crashShield.noteRecovery("uiaRestarts", `Native UIA helper auto-restarted (${info.reason})`);
+  };
+
+  // Auto-recover if a Chromium renderer or GPU child ever crashes without killing Skyfall Desktop.
+  app.on("render-process-gone", (_evt, webContents, details) => {
+    if (isQuitting) return;
+    crashShield.noteRecovery("rendererRecoveries", `Renderer gone (${(details && details.reason) || "unknown"})`);
+    setTimeout(() => {
+      if (isQuitting) return;
+      try {
+        if (barWin && !barWin.isDestroyed() && barWin.webContents === webContents) {
+          barWin.destroy();
+          createBarWindow();
+        } else {
+          createAllOverlays();
+        }
+      } catch (err) {
+        crashShield.recordError("renderer.recover", err);
+      }
+    }, 300);
+  });
+  app.on("child-process-gone", (_evt, details) => {
+    if (isQuitting) return;
+    crashShield.recordError("child-process-gone", `${(details && details.type) || "child"}: ${(details && details.reason) || "gone"}`);
+  });
   const userDataDir = app.getPath("userData");
   store = new SettingsStore(userDataDir, safeStorage);
   workflows = new WorkflowStore(userDataDir);
@@ -3695,6 +3774,7 @@ app.whenReady().then(async () => {
     onUpdateCheck: handleBridgeUpdateCheck,
     onMemory: handleBridgeMemory,
     onQueue: handleBridgeQueue,
+    onHealth: handleBridgeHealth,
   });
   try {
     await desktopBridge.start();
@@ -3727,6 +3807,9 @@ app.whenReady().then(async () => {
 });
 
 app.on("will-quit", async () => {
+  isQuitting = true;
+  brainReconnectBackoff.cancel();
+  if (appTaskQueue) appTaskQueue.cancelQueued();
   globalShortcut.unregisterAll();
   if (keyPollTimer) clearInterval(keyPollTimer);
   if (uiaPollTimer) clearInterval(uiaPollTimer);

@@ -24,6 +24,8 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 
+const { redactErrorText } = require("./resilience");
+
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_BRIDGE_FILE = path.join(os.homedir(), ".freefall", "skyfall-desktop-bridge.json");
 
@@ -101,6 +103,7 @@ class DesktopBridge {
     onUpdateCheck,
     onMemory,
     onQueue,
+    onHealth,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -142,6 +145,7 @@ class DesktopBridge {
       onUpdateCheck,
       onMemory,
       onQueue,
+      onHealth,
     };
   }
 
@@ -496,9 +500,13 @@ class DesktopBridge {
           const out = this.handlers.onQueue ? await this.handlers.onQueue(body) : { ok: true, activeCount: 0, queuedCount: 0, active: [], queued: [] };
           return send(200, out);
         }
+        if (pathname === "/v1/health") {
+          const out = this.handlers.onHealth ? await this.handlers.onHealth(body) : { ok: true, healthy: true };
+          return send(200, out);
+        }
         return send(404, { ok: false, error: "not_found" });
       } catch (err) {
-        return send(500, { ok: false, error: String((err && err.message) || err) });
+        return send(500, { ok: false, error: redactErrorText((err && err.message) || err) });
       }
     });
 

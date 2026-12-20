@@ -23,6 +23,26 @@ class UiaClient {
     this.nextId = 1;
     this.pending = new Map();
     this.closed = false;
+    this.consecutiveTimeouts = 0;
+    this.restartCount = 0;
+    this.onRestart = null;
+  }
+
+  _resetProc(reason = "skyfall-uia helper exited") {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    this.pending.clear();
+    if (this.rl) {
+      try { this.rl.close(); } catch {}
+      this.rl = null;
+    }
+    const oldProc = this.proc;
+    this.proc = null;
+    if (oldProc && !oldProc.killed && oldProc.exitCode === null) {
+      try { oldProc.kill(); } catch {}
+    }
   }
 
   _ensureStarted() {
@@ -36,21 +56,32 @@ class UiaClient {
     for (const [k, v] of Object.entries(process.env)) {
       if (!/_(API_KEY|TOKEN|SECRET)$/i.test(k)) cleanEnv[k] = v;
     }
-    this.proc = spawn(this.exePath, [], {
+    const child = spawn(this.exePath, [], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: cleanEnv,
     });
-    this.rl = readline.createInterface({ input: this.proc.stdout });
+    this.proc = child;
+    this.consecutiveTimeouts = 0;
+    // Drain stderr safely so pipe buffers never stall the native helper.
+    if (child.stderr) {
+      child.stderr.on("data", () => {});
+      child.stderr.on("error", () => {});
+    }
+    if (child.stdin) {
+      child.stdin.on("error", () => {
+        if (this.proc === child) this._resetProc("skyfall-uia stdin error");
+      });
+    }
+    child.on("error", (err) => {
+      if (this.proc === child) this._resetProc(`skyfall-uia spawn error: ${(err && err.message) || err}`);
+    });
+    this.rl = readline.createInterface({ input: child.stdout });
     this.rl.on("line", (line) => this._onLine(line));
-    this.proc.on("exit", () => {
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error("skyfall-uia helper exited"));
+    child.on("exit", () => {
+      if (this.proc === child) {
+        this._resetProc("skyfall-uia helper exited");
       }
-      this.pending.clear();
-      this.proc = null;
-      this.rl = null;
     });
   }
 
@@ -61,6 +92,7 @@ class UiaClient {
     } catch {
       return;
     }
+    this.consecutiveTimeouts = 0;
     const id = msg.id;
     const entry = this.pending.get(id);
     if (!entry) return;
@@ -75,6 +107,16 @@ class UiaClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.consecutiveTimeouts++;
+        // Self-heal automatically if a hung third-party window stalls the helper twice in a row.
+        if (this.consecutiveTimeouts >= 2 && !this.closed) {
+          this.restartCount++;
+          const count = this.restartCount;
+          this._resetProc(`skyfall-uia auto-restarted after ${this.consecutiveTimeouts} timeouts`);
+          if (typeof this.onRestart === "function") {
+            try { this.onRestart({ reason: "timeout_recovery", restartCount: count, op }); } catch {}
+          }
+        }
         reject(new Error(`skyfall-uia ${op} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
@@ -83,9 +125,19 @@ class UiaClient {
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
+        this._resetProc("skyfall-uia write failed");
         reject(err);
       }
     });
+  }
+
+  stats() {
+    return {
+      running: Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null),
+      pendingCount: this.pending.size,
+      consecutiveTimeouts: this.consecutiveTimeouts,
+      restartCount: this.restartCount,
+    };
   }
 
   ping() {

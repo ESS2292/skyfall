@@ -92,12 +92,15 @@ function resolveLockKey(route, { activeApp = "", command = "" } = {}) {
 }
 
 class AppTaskQueue {
-  constructor({ maxQueuePerLock = 12 } = {}) {
+  constructor({ maxQueuePerLock = 12, taskTimeoutMs = 45000, onTimeout = null } = {}) {
     this.maxQueuePerLock = Math.max(1, Math.min(64, Number(maxQueuePerLock) || 12));
+    this.taskTimeoutMs = Math.max(50, Number(taskTimeoutMs) || 45000);
+    this.onTimeout = typeof onTimeout === "function" ? onTimeout : null;
     this.nextTaskId = 1;
     this.locks = new Map(); // lockKey -> { active: task | null, pending: task[] }
     this.completedCount = 0;
     this.cancelledCount = 0;
+    this.timeoutCount = 0;
   }
 
   _getBucket(lockKey) {
@@ -113,7 +116,7 @@ class AppTaskQueue {
    * Enqueue an async task under `lockKey`. Runs immediately if `lockKey` is idle,
    * otherwise queues FIFO behind the active task on that lock.
    */
-  enqueue({ lockKey = "foreground", command = "", fn }) {
+  enqueue({ lockKey = "foreground", command = "", timeoutMs = null, fn }) {
     if (typeof fn !== "function") {
       return Promise.reject(new Error("task_fn_required"));
     }
@@ -132,6 +135,7 @@ class AppTaskQueue {
     const taskId = this.nextTaskId++;
     const enqueuedAt = Date.now();
     const wasQueued = Boolean(bucket.active || bucket.pending.length > 0);
+    const effectiveTimeoutMs = timeoutMs !== null && timeoutMs !== undefined ? Math.max(25, Number(timeoutMs)) : this.taskTimeoutMs;
 
     return new Promise((resolve, reject) => {
       const task = {
@@ -142,6 +146,7 @@ class AppTaskQueue {
         startedAt: null,
         wasQueued,
         cancelled: false,
+        timeoutMs: effectiveTimeoutMs,
         fn,
         resolve,
         reject,
@@ -170,30 +175,78 @@ class AppTaskQueue {
     next.startedAt = Date.now();
     const waitedMs = Math.max(0, next.startedAt - next.enqueuedAt);
 
+    let timer = null;
     try {
-      const result = await next.fn({
-        taskId: next.id,
-        lockKey: next.lockKey,
-        queued: next.wasQueued,
-        waitedMs,
+      const execPromise = Promise.resolve().then(() =>
+        next.fn({
+          taskId: next.id,
+          lockKey: next.lockKey,
+          queued: next.wasQueued,
+          waitedMs,
+        })
+      );
+      // Swallow late rejections if the watchdog releases the lock early.
+      execPromise.catch(() => {});
+
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          this.timeoutCount++;
+          if (this.onTimeout) {
+            try { this.onTimeout({ taskId: next.id, lockKey: next.lockKey, command: next.command, timeoutMs: next.timeoutMs }); } catch {}
+          }
+          resolve({
+            __skyfallTaskTimedOut: true,
+            ok: false,
+            error: "task_timeout",
+            lockKey: next.lockKey,
+            reply: `Command timed out after ${next.timeoutMs} ms and released ${next.lockKey} safely.`,
+          });
+        }, next.timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
       });
-      this.completedCount++;
-      if (result && typeof result === "object" && !Array.isArray(result)) {
+
+      const result = await Promise.race([execPromise, timeoutPromise]);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+
+      if (result && result.__skyfallTaskTimedOut) {
+        const { __skyfallTaskTimedOut, ...cleanTimeout } = result;
         next.resolve({
-          ...result,
+          ...cleanTimeout,
           queueMeta: {
             taskId: next.id,
             lockKey: next.lockKey,
             queued: next.wasQueued,
             waitedMs,
+            timedOut: true,
           },
         });
       } else {
-        next.resolve(result);
+        this.completedCount++;
+        if (result && typeof result === "object" && !Array.isArray(result)) {
+          next.resolve({
+            ...result,
+            queueMeta: {
+              taskId: next.id,
+              lockKey: next.lockKey,
+              queued: next.wasQueued,
+              waitedMs,
+            },
+          });
+        } else {
+          next.resolve(result);
+        }
       }
     } catch (err) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       next.reject(err);
     } finally {
+      if (timer) clearTimeout(timer);
       bucket.active = null;
       if (bucket.pending.length > 0) {
         this._pump(lockKey);
@@ -258,6 +311,7 @@ class AppTaskQueue {
       queuedCount: queued.length,
       completedCount: this.completedCount,
       cancelledCount: this.cancelledCount,
+      timeoutCount: this.timeoutCount,
       active,
       queued,
     };
