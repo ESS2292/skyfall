@@ -5,7 +5,7 @@
  *
  * Saving writes a temporary file, flushes it to disk and swaps it into place, so a crash or
  * power cut leaves either the old file or the new one, never half of one. A backup with the
- * same contents sits next to it. A damaged file is set aside and the backup is used instead.
+ * same contents sits next to it. A damaged file is copied aside and the backup is used instead.
  */
 
 const fs = require("node:fs");
@@ -86,7 +86,8 @@ function readJsonSafe(filePath, { isValid, fallback }) {
 
   if (damaged) {
     try {
-      retryLocked(() => fs.renameSync(filePath, `${filePath}.corrupt`));
+      // A copy, so the damaged file stays in place until the restored one replaces it.
+      retryLocked(() => fs.copyFileSync(filePath, `${filePath}.corrupt`));
     } catch {}
   }
   try {

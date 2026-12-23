@@ -9,6 +9,7 @@ const { EventEmitter } = require("node:events");
 
 const { SkyfallUpdater } = require("../src/updater");
 const { classifyCommand } = require("../src/router");
+const { selectPreInvokeCommand } = require("../src/preinvoke-fast");
 const { DEFAULT_SETTINGS } = require("../src/secrets");
 const { ensureAntigravityPluginInstalled } = require("../src/runtime-paths");
 
@@ -123,6 +124,20 @@ test("Turning updates off stops automatic checks but not a manual one", async (t
   assert.equal(feed.checks, 2);
 });
 
+test("Turning updates off also stops a downloaded update from installing on quit", async () => {
+  let on = true;
+  const { feed, updater } = make("3.2.0", { isEnabled: () => on });
+  await updater.check();
+  feed.emit("update-downloaded", { version: "3.2.0" });
+  assert.equal(feed.autoInstallOnAppQuit, true);
+  on = false;
+  updater.settingChanged();
+  assert.equal(feed.autoInstallOnAppQuit, false);
+  assert.doesNotMatch((await updater.check()).reply, /when you quit/i);
+  assert.equal(updater.install().ok, true, "asking for it still works");
+  updater.stop();
+});
+
 test("Update checks send no personal or install identifier", async () => {
   const { feed, updater } = make("current");
   await updater.check();
@@ -130,6 +145,10 @@ test("Update checks send no personal or install identifier", async () => {
   assert.equal(feed.autoDownload, true);
   assert.equal(feed.autoInstallOnAppQuit, true);
   assert.equal(feed.allowDowngrade, false);
+});
+
+test("“Update skyfall” typed in chat goes to the assistant, since it may mean the code", () => {
+  assert.equal(selectPreInvokeCommand("update skyfall"), null);
 });
 
 test("Update commands must name Skyfall, so other apps' updates are not caught", () => {
@@ -167,19 +186,29 @@ test("After an update the Gemini plugin is refreshed to match the app", (t) => {
   const { homeDir, pluginSrcDir, python, rules, release } = pluginFixture(t);
   const pythonExe = python("python.exe");
   release("3.1.0");
-  ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe });
-  assert.equal(ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe }).installed, false);
+  ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe, bundled: true });
+  assert.equal(ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe, bundled: true }).installed, false);
   release("3.2.0");
-  assert.equal(ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe }).installed, true);
+  assert.equal(ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe, bundled: true }).installed, true);
   assert.equal(fs.readFileSync(rules, "utf8"), "rules 3.2.0");
 });
 
-test("A plugin wired to a different Python, such as a source checkout, is left alone", (t) => {
+test("Running from source never replaces the plugin files", (t) => {
+  const { homeDir, pluginSrcDir, python, rules, release } = pluginFixture(t);
+  const pythonExe = python("python.exe");
+  release("3.1.0");
+  ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe });
+  release("3.2.0");
+  assert.equal(ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe }).installed, false);
+  assert.equal(fs.readFileSync(rules, "utf8"), "rules 3.1.0");
+});
+
+test("A plugin wired to a different Python is left alone", (t) => {
   const { homeDir, pluginSrcDir, python, rules, release } = pluginFixture(t);
   release("3.1.0");
   ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe: python("dev-python.exe") });
   release("3.2.0");
-  const res = ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe: python("app-python.exe") });
+  const res = ensureAntigravityPluginInstalled({ homeDir, pluginSrcDir, pythonExe: python("app-python.exe"), bundled: true });
   assert.equal(res.installed, false);
   assert.equal(fs.readFileSync(rules, "utf8"), "rules 3.1.0");
 });

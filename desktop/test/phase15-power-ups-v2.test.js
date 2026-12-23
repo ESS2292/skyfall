@@ -253,6 +253,7 @@ test("“Update skyfall” installs a ready update, but a preview never does", a
     status: () => ({ auto: true, version: "3.1.0", state: "ready", newVersion: "3.2.0" }),
     check: async () => ({ ok: true, reply: "ready" }),
     install: () => (installs++, { ok: true, reply: "Installing" }),
+    settingChanged() {},
   });
   assert.equal(desktop.status().appUpdate.newVersion, "3.2.0");
   await desktop.do({ command: "update skyfall", mode: "dry-run" });

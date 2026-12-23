@@ -109,6 +109,19 @@ test("A damaged file without a backup is kept for recovery instead of being over
   assert.equal(fs.readFileSync(`${file}.corrupt`, "utf8"), '["precious", "da');
 });
 
+test("Data survives when Skyfall is cut off again while it repairs a damaged file", (t) => {
+  const file = path.join(tempDir(t), "list.json");
+  const opts = { isValid: isList, fallback: () => [] };
+  writeJsonSafe(file, ["mine"]);
+  DAMAGE.empty(file);
+  t.mock.method(fs, "openSync", () => {
+    throw new Error("disk full");
+  });
+  assert.deepEqual(readJsonSafe(file, opts), ["mine"]);
+  t.mock.restoreAll();
+  assert.deepEqual(readJsonSafe(file, opts), ["mine"]);
+});
+
 test("Removing an API key also removes it from the backup", (t) => {
   const dir = tempDir(t);
   const store = new SettingsStore(dir, safeStorage);

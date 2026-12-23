@@ -96,6 +96,8 @@ irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 |
 Or download **`Skyfall-Setup-3.1.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
 It bundles everything (Electron + embedded Python 3.12 + native x64 UIA/OCR, fast native capture & Native Messaging `.exe`s) and auto-wires the Antigravity plugin on first launch.
 
+**Updates:** The installed app checks for a new version once a day and downloads it quietly. It installs when you ask or when you quit Skyfall, never during a task. Use the tray icon, or tell Skyfall *"check for skyfall updates"*, *"update skyfall"* or *"turn off skyfall updates"*. Version 3.1.0 and older can't update themselves, so install the next version once by hand.
+
 ### Connect Other AI Clients *(Optional — Non-Destructive)*
 Skyfall auto-connects to **Google Antigravity** (flagship experience with native side-pane Control Panel and live Voice Calls). You can also wire Skyfall's `skyfall-desktop` MCP server + rules into other AI tools with one command without changing existing providers or keys:
 

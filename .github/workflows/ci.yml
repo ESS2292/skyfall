@@ -102,8 +102,6 @@ jobs:
     name: Installer, signing and update
     runs-on: windows-latest
     timeout-minutes: 40
-    env:
-      CSC_FOR_PULL_REQUEST: "true" # The builder skips signing on pull requests by default.
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

@@ -199,7 +199,6 @@ function isSafeInstantRoute(rawCandidate, route, { shortcutDirs = null } = {}) {
     "coach_control",
     "notes_clear",
     "run_mode",
-    "app_update",
     "save_shortcut",
   ]);
   return ALLOWED_KINDS.has(kind);

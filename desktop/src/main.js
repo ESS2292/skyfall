@@ -566,7 +566,7 @@ function refreshTrayMenu() {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       ...(update?.state === "ready"
-        ? [{ label: `Update to Skyfall ${update.newVersion} and Restart`, click: () => updater.install() }, { type: "separator" }]
+        ? [{ label: `Update to Skyfall ${update.newVersion} and Restart`, click: () => sendBar({ type: "say", text: updater.install().reply }) }, { type: "separator" }]
         : []),
       {
         label: "Focus Antigravity",
@@ -3183,6 +3183,7 @@ async function handleBridgeModes(body = {}) {
 async function handleAppUpdate(action, { live = true } = {}) {
   if (action === "on" || action === "off") {
     store.update({ autoUpdate: action === "on" });
+    updater.settingChanged();
     return {
       ok: true,
       appUpdate: updater.status(),

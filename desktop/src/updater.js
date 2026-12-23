@@ -69,7 +69,7 @@ class SkyfallUpdater {
     const feed = this.loadFeed();
     feed.logger = null;
     feed.autoDownload = true;
-    feed.autoInstallOnAppQuit = true;
+    feed.autoInstallOnAppQuit = this.isEnabled();
     feed.allowDowngrade = false;
     // The library sends a random per-install ID by default. Skyfall sends no identifiers.
     feed.requestHeaders = { "x-user-staging-id": "none" };
@@ -81,6 +81,11 @@ class SkyfallUpdater {
     });
     this.feed = feed;
     return feed;
+  }
+
+  /** Call after the automatic-updates setting changes. */
+  settingChanged() {
+    if (this.feed) this.feed.autoInstallOnAppQuit = this.isEnabled();
   }
 
   async check() {
@@ -106,7 +111,8 @@ class SkyfallUpdater {
   }
 
   _readyReply() {
-    return { ok: true, reply: `Skyfall ${this.newVersion} is ready. Say “update skyfall” to install it now, or it installs when you quit Skyfall.` };
+    const onQuit = this.isEnabled() ? " now, or it installs when you quit Skyfall" : "";
+    return { ok: true, reply: `Skyfall ${this.newVersion} is ready. Say “update skyfall” to install it${onQuit}.` };
   }
 
   _downloadingReply() {
