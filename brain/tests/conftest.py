@@ -69,6 +69,7 @@ NEEDS_UPSTREAM_FILE: dict[str, str] = {
     "tests/test_lines_parity_fixture.py": "clients/brain/lines",
     "tests/test_linux_appimage_pipewire.py": "clients/linux/packaging",
     "tests/test_linux_appimage_signals.py": "clients/linux/packaging/AppRun",
+    "tests/test_msi_wix.py": "clients/windows/packaging/build-msi.ps1",
     "tests/test_ptt_overlay_fits.py::test_overlay_limit_matches_the_app": "app/Sources",
     "tests/test_site_facts.py": "docs/index.html",
     "tests/test_version.py::test_the_client_crates_and_their_lock_entries_carry_it": "clients/Cargo.toml",

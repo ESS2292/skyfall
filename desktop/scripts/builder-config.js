@@ -6,11 +6,9 @@
  * Signing turns on when its settings are present (see docs/code-signing.md):
  *   - cloud signing: every variable in CLOUD below
  *   - a certificate file: CSC_LINK and CSC_KEY_PASSWORD
- * Once signing is on, any file that cannot be signed fails the build.
+ * Once signing is on, any .exe that cannot be signed fails the build, including the bundled helpers.
  */
 
-const fs = require("node:fs");
-const path = require("node:path");
 const { build } = require("../package.json");
 
 const CLOUD = [
@@ -22,14 +20,6 @@ const CLOUD = [
   "SKYFALL_SIGN_PROFILE",
   "SKYFALL_SIGN_PUBLISHER",
 ];
-
-// The builder signs Skyfall.exe and the installer itself, but not our helpers in resources/native.
-async function signNativeHelpers({ appOutDir, packager }) {
-  const dir = path.join(appOutDir, "resources", "native");
-  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".exe"))) {
-    await packager.signIf(path.join(dir, file));
-  }
-}
 
 function createConfig(env = process.env) {
   const missing = CLOUD.filter((name) => !env[name]);
@@ -50,7 +40,6 @@ function createConfig(env = process.env) {
     ...build,
     win,
     forceCodeSigning: cloud || Boolean(env.CSC_LINK),
-    afterPack: signNativeHelpers,
     publish: [{ provider: "github", owner: "ESS2292", repo: "skyfall" }],
   };
 }

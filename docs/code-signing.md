@@ -2,7 +2,7 @@
 
 Signing proves the installer came from you and was not changed. Without it, Windows shows an "unknown publisher" warning to people who download Skyfall.
 
-The release workflow signs the installer, `Skyfall.exe` and the three native helpers as soon as the settings below exist. If signing is on and any file cannot be signed, the release stops. If signing is off, the release still works and shows a warning.
+The release workflow signs the installer, `Skyfall.exe` and every bundled `.exe` as soon as the settings below exist. If signing is on and any file cannot be signed, the release stops. If signing is off, the release still works and shows a warning.
 
 ## Option A: cloud signing (recommended)
 

@@ -96,7 +96,7 @@ jobs:
       - name: Run all Python tests
         shell: powershell
         working-directory: brain
-        run: python -m pytest tests -q -rs --tb=short
+        run: python -m pytest tests -rfEs --tb=short
 
   installer:
     name: Installer, signing and update

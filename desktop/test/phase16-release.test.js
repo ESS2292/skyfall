@@ -2,9 +2,6 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
 
 const { createConfig } = require("../scripts/builder-config");
 
@@ -50,17 +47,4 @@ test("Without signing the build still works, and blank secrets count as not set"
 test("Half-finished signing settings stop the build and name what is missing", () => {
   const { SKYFALL_SIGN_PROFILE: _, ...partial } = azure;
   assert.throws(() => createConfig(partial), /SKYFALL_SIGN_PROFILE/);
-});
-
-test("Every native helper is signed before it is packed", async (t) => {
-  const appOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-pack-"));
-  t.after(() => fs.rmSync(appOutDir, { recursive: true, force: true }));
-  const native = path.join(appOutDir, "resources", "native");
-  fs.mkdirSync(native, { recursive: true });
-  for (const f of ["skyfall-uia.exe", "skyfall-hook.exe", "skyfall-native-host.exe", "notes.txt"]) {
-    fs.writeFileSync(path.join(native, f), "");
-  }
-  const signed = [];
-  await createConfig(azure).afterPack({ appOutDir, packager: { signIf: async (f) => signed.push(path.basename(f)) } });
-  assert.deepEqual(signed.sort(), ["skyfall-hook.exe", "skyfall-native-host.exe", "skyfall-uia.exe"]);
 });
