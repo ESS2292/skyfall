@@ -16,6 +16,9 @@ permissions:
 jobs:
   build-and-attach:
     runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -30,17 +33,47 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build zero-prereq standalone Windows NSIS installer & native helpers
+      # Installed copies compare versions to find updates, so a wrong number here breaks updating.
+      - name: Check the tag matches the app and plugin versions
         shell: powershell
         run: |
+          foreach ($file in @(".\desktop\package.json", ".\plugin\plugin.json")) {
+            $version = (Get-Content $file -Raw | ConvertFrom-Json).version
+            if ("v$version" -ne $env:TAG) { throw "$file has version $version, but the tag is $env:TAG." }
+          }
+
+      # Signing settings are described in docs/code-signing.md. The build fails if they are only partly set.
+      - name: Build zero-prereq standalone Windows NSIS installer & native helpers
+        id: build
+        shell: powershell
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          SKYFALL_SIGN_ENDPOINT: ${{ vars.SKYFALL_SIGN_ENDPOINT }}
+          SKYFALL_SIGN_ACCOUNT: ${{ vars.SKYFALL_SIGN_ACCOUNT }}
+          SKYFALL_SIGN_PROFILE: ${{ vars.SKYFALL_SIGN_PROFILE }}
+          SKYFALL_SIGN_PUBLISHER: ${{ vars.SKYFALL_SIGN_PUBLISHER }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $signed = [bool]($env:AZURE_CLIENT_SECRET -or $env:CSC_LINK)
+          "signed=$($signed.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if (-not $signed) {
+            Write-Host "::warning title=Unsigned release::Code signing is not set up, so Windows will warn people who download $env:TAG. See docs/code-signing.md."
+          }
+
+      - name: Check signatures
+        if: steps.build.outputs.signed == 'true'
+        shell: powershell
+        run: .\scripts\verify-signatures.ps1
 
       - name: Package plugin, Chrome Web Store extension, native helpers & checksums
         shell: powershell
-        env:
-          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $tag = $env:TAG
           New-Item -ItemType Directory -Force -Path .\release-dist | Out-Null
 
           $pluginZip = ".\release-dist\skyfall-plugin-$tag.zip"
@@ -50,8 +83,10 @@ jobs:
 
           Compress-Archive -Path .\plugin\* -DestinationPath $pluginZip -Force
           Compress-Archive -Path .\extension\* -DestinationPath $extZip -Force
-          Copy-Item -Force .\native\skyfall-uia\skyfall-uia.exe $uiaBin
-          Copy-Item -Force .\native\skyfall-native-host\skyfall-native-host.exe $nmBin
+          # The copies inside the packaged app are the signed ones.
+          $signedNative = ".\desktop\dist\win-unpacked\resources\native"
+          Copy-Item -Force "$signedNative\skyfall-uia.exe" $uiaBin
+          Copy-Item -Force "$signedNative\skyfall-native-host.exe" $nmBin
 
           $setupExe = Get-ChildItem .\desktop\dist -Filter "Skyfall-Setup-*-x64.exe" | Select-Object -First 1
           if ($setupExe) {
@@ -59,6 +94,9 @@ jobs:
           } else {
             throw "Expected Skyfall-Setup-*-x64.exe in desktop/dist"
           }
+          # Installed copies read latest.yml to find updates. The blockmap lets them download only what changed.
+          Copy-Item -Force .\desktop\dist\latest.yml .\release-dist\
+          Copy-Item -Force "$($setupExe.FullName).blockmap" .\release-dist\
 
           $lines = @()
           foreach ($f in (Get-ChildItem .\release-dist\* | Sort-Object Name)) {
@@ -72,9 +110,8 @@ jobs:
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $tag = $env:TAG
           $exists = $true
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) { $exists = $false }

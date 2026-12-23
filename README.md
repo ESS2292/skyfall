@@ -147,13 +147,13 @@ agy plugin install .\plugin
 ## Running Tests & Building the Installer Locally
 
 ```powershell
-# Desktop unit, load, resilience & speed-budget tests (90 tests, including native UIA + WinRT OCR + GDI capture + Native Host .exe)
+# All desktop tests (including native UIA + WinRT OCR + GDI capture + Native Host .exe)
 cd desktop
 node --test test\*.test.js
 
-# Python MCP & Brain tests (including keep-alive fast bridge tests)
+# All Python MCP & Brain tests
 cd ..\brain
-.\.venv\Scripts\pytest.exe tests\test_mcp_fast_bridge.py tests\test_mcp_phase7.py tests\test_mcp_phase6.py tests\test_mcp_observe_fallback.py tests\test_mcp_tool_errors.py tests\test_mcp_decide_label.py tests\test_mcp_task_outcome.py tests\test_server.py -q
+.\.venv\Scripts\pytest.exe tests -q
 
 # Build standalone Skyfall-Setup-3.1.0-x64.exe locally
 cd ..
@@ -164,5 +164,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 - **Privacy Policy:** [PRIVACY.md](./PRIVACY.md) (100% local-first, zero cloud telemetry)
 - **Security Architecture & Reporting:** [SECURITY.md](./SECURITY.md)
+- **Code Signing:** [docs/code-signing.md](./docs/code-signing.md)
 - **Chrome Web Store Kit:** [docs/chrome-web-store.md](./docs/chrome-web-store.md)
 - **License & Third-Party Notices:** [MIT License](./LICENSE) · [NOTICE.md](./NOTICE.md)
