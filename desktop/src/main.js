@@ -80,7 +80,7 @@ const { classifyCommand, isRiskyControlName } = require("./router");
 const { YoloMode, resolveDecider, turboStatus, zeroCloudStatus } = require("./run-modes");
 const { shieldResult } = require("./injection-shield");
 const { applyCleanup, planCleanup, previewReply, undoLastCleanup } = require("./folder-organizer");
-const { CoachSession, buildNoteCommands, normalizeNotes } = require("./coach");
+const { CoachSession, buildCoachStepCommands, buildNoteCommands, getBuiltinWalkthrough, normalizeNotes } = require("./coach");
 const {
   executeVerifiedOpen,
   executeVerifiedWindowManage,
@@ -432,13 +432,13 @@ function sendOverlay(cmd) {
     if (cmd.kind === "human_override") aiCursorActiveUntil = 0;
     return;
   }
-  if (cmd.kind === "ambient") {
+  if (cmd.kind === "ambient" || cmd.kind === "progress" || cmd.kind === "receipt" || cmd.kind === "cancelled") {
     const targetDisp = activeDisplay || resolveCurrentDisplay();
     for (const [id, { win }] of overlayWindows) {
       if (win.isDestroyed()) continue;
-      if (!targetDisp || id === targetDisp.id || cmd.state === "idle" || cmd.state === "clear") {
+      if (!targetDisp || id === targetDisp.id || cmd.state === "idle" || cmd.state === "clear" || cmd.kind === "cancelled") {
         win.webContents.send("overlay:cmd", cmd);
-      } else {
+      } else if (cmd.kind === "ambient") {
         win.webContents.send("overlay:cmd", { kind: "ambient", state: "idle" });
       }
     }
@@ -726,6 +726,7 @@ function triggerHardStop(source = "escape") {
   if (perceptionEngine) perceptionEngine.stopSession();
   sendOverlay({ kind: "draw", op: "clear" });
   sendOverlay({ kind: "numbers", elements: [] });
+  sendOverlay({ kind: "cancelled", detail: source === "human_takeover" ? "You took over control" : "Stopped immediately" });
   sendOverlay({ kind: "cursor", state: "paused" });
   numbersVisible = false;
   if (brain && brain.verified) {
@@ -857,8 +858,16 @@ async function refreshUiaSnapshotRaw() {
 }
 
 function recordAndPushMetric(entry) {
-  metrics.record(entry);
+  const rec = metrics.record({ ...entry, isLocalModel: Boolean(sessionIsLocal) });
   sendBar({ type: "metrics.update", metrics: metrics.snapshot() });
+  if (rec && rec.receipt && !/^(?:clear|demo|showcase|skyfall preview)/i.test(String(entry.action || ""))) {
+    sendOverlay({
+      kind: "receipt",
+      text: rec.receipt,
+      ok: Boolean(entry.ok !== false),
+      warn: Boolean(entry.turboIntent),
+    });
+  }
 }
 
 async function runShowcaseDemo() {
@@ -1982,6 +1991,12 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
       }
       if (top && top.score >= 70) {
+        sendOverlay({
+          kind: "target_box",
+          rect: { x: top.x, y: top.y, w: top.w, h: top.h },
+          label: `#${top.n} · ${top.title}`,
+          ttlMs: 2200,
+        });
         if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
           sendOverlay({ kind: "cursor", state: "working", x: top.cx, y: top.cy, ripple: true, label: `Here: "${top.title}"` });
           sendOverlay({ kind: "spotlight", rect: { x: top.x, y: top.y, w: top.w, h: top.h }, label: `"${top.title}" (#${top.n})` });
@@ -3053,13 +3068,70 @@ function handleBridgeStatus() {
       ? (() => {
           const snap = metrics.snapshot(1);
           return {
+            telemetryBoundary: snap.telemetryBoundary,
+            hostBoundaryNote: snap.hostBoundaryNote,
             used: snap.tokensUsed,
             saved: snap.tokensSaved,
             savingsPct: snap.tokenSavingsPct,
             zeroTokenPct: snap.zeroTokenPct,
+            zeroModelRequestPct: snap.zeroModelRequestPct,
+            modelRequests: snap.modelRequests,
+            decisionRequests: snap.decisionRequests,
+            measuredTokens: snap.measuredTokens,
+            estimatedTokens: snap.estimatedTokens,
+            providerReportedCostUsd: snap.providerReportedCostUsd,
+            p50Ms: snap.p50Ms,
+            p95Ms: snap.p95Ms,
+            laneCounts: snap.laneCounts,
           };
         })()
-      : { used: 0, saved: 0, savingsPct: 100, zeroTokenPct: 100 },
+      : {
+          telemetryBoundary: "skyfall_side_only",
+          used: 0,
+          saved: 0,
+          savingsPct: 100,
+          zeroTokenPct: 100,
+          zeroModelRequestPct: 100,
+          modelRequests: 0,
+          decisionRequests: 0,
+          measuredTokens: { input: 0, output: 0, total: 0 },
+          estimatedTokens: { input: 0, output: 0, total: 0 },
+          providerReportedCostUsd: null,
+          p50Ms: 0,
+          p95Ms: 0,
+        },
+    interaction: {
+      activeTask: activeTask
+        ? { id: activeTask.id, state: activeTask.state, goal: sessionManager.state.goal || currentLabel }
+        : isBusy || brainTaskActive
+          ? { state: "running", goal: sessionManager.state.goal || currentLabel }
+          : null,
+      lastLane: metrics && metrics.timeline[0] ? metrics.timeline[0].lane : "L0",
+      processingMode: cfg.zeroCloudMode
+        ? "zero_cloud_local"
+        : brainTaskActive
+          ? sessionIsLocal
+            ? "local_model"
+            : "cloud_model"
+          : "local_native",
+      pendingApproval: pendingConfirm
+        ? {
+            confirmId: pendingConfirm.confirmId,
+            summary: String(pendingConfirm.summary || "").slice(0, 140),
+            openedAt: pendingConfirm.openedAt,
+          }
+        : null,
+      permissions: {
+        mode: activeMode,
+        driveConsent: Boolean(cfg.driveConsent),
+        readOnly: Boolean(readOnlyScope),
+        confirmations: cfg.confirmations !== false,
+        shellLaneEnabled: cfg.shellLaneEnabled !== false,
+        privacyShield: cfg.privacyShield !== false,
+        incognitoShield: cfg.incognitoShield !== false,
+        zeroCloudMode: Boolean(cfg.zeroCloudMode),
+      },
+    },
   };
 }
 
@@ -3834,27 +3906,23 @@ function ensureCoachSession() {
     },
     readOcrHas: async (needle) => Boolean(await ocrFirstMatch(needle)),
     render: async (view) => {
-      const waiting =
-        view.waitingFor === "manual"
-          ? "Say \"next step\" when you're done."
-          : view.waitingFor === "change"
-            ? "I'll move on when I see you do it."
-            : `I'll move on when "${view.waitingFor}" shows up.`;
-      sendOverlay({ kind: "draw", op: "erase", id: "coach_card" });
-      sendOverlay({ kind: "draw", op: "erase", id: "coach_target" });
-      sendOverlay({ kind: "draw", op: "card", id: "coach_card", keep: true, kicker: `Step ${view.number} of ${view.total} · ${view.title}`, text: `${view.step.text}\n${waiting}` });
+      const d = activeDisplay || resolveCurrentDisplay();
+      const cardX = (d && d.originX ? d.originX : 0) + 48;
+      const cardY = (d && d.originY ? d.originY : 0) + 84;
+      let rect = null;
       if (view.step.target) {
         const r = await getUiaSnapshotFast(250).catch(() => null);
-        const rect = findOnScreenTarget(r && r.snapshot, view.step.target) || (await ocrFirstMatch(view.step.target));
-        if (rect) {
-          sendOverlay({ kind: "draw", op: "highlight", id: "coach_target", keep: true, rect: { x: rect.x - 6, y: rect.y - 4, w: rect.w + 12, h: rect.h + 8 }, label: `Here: ${view.step.target}` });
-        }
+        rect = findOnScreenTarget(r && r.snapshot, view.step.target) || (await ocrFirstMatch(view.step.target));
       }
-      sendOverlay({ kind: "ambient", state: "guide", label: `Coach · Step ${view.number}/${view.total}`, detail: view.title, ttlMs: 2400 });
+      for (const cmd of buildCoachStepCommands(view, rect, { cardX, cardY })) {
+        sendOverlay(cmd);
+      }
     },
     clear: (info = {}) => {
-      sendOverlay({ kind: "draw", op: "erase", id: "coach_card" });
-      sendOverlay({ kind: "draw", op: "erase", id: "coach_target" });
+      for (const id of ["coach_card", "coach_target", "coach_arrow", "coach_badge", "coach_stroke"]) {
+        sendOverlay({ kind: "draw", op: "erase", id });
+      }
+      sendOverlay({ kind: "progress", done: true });
       if (info.finished) {
         sendOverlay({ kind: "draw", op: "card", id: "coach_done", ttlMs: 5000, kicker: "All done", text: `You finished "${info.title}" (${info.total} steps). Nice work!` });
       }
@@ -3897,7 +3965,19 @@ async function handleBridgeCoach(body = {}) {
   if (action === "status") return { ok: true, ...session.status() };
   if (action === "start") {
     if (manualShieldPaused) return { ok: false, error: "privacy_shield_paused", reply: "Resume Privacy Shield before starting a walkthrough." };
+    if ((!body.steps || !body.steps.length) && body.walkthrough) {
+      const builtin = getBuiltinWalkthrough(body.walkthrough);
+      if (builtin) {
+        return session.start({ title: body.title || builtin.title, steps: builtin.steps });
+      }
+    }
     return session.start({ title: body.title, steps: body.steps });
+  }
+  if (action === "notes_clear") {
+    for (let i = 0; i < 8; i++) {
+      for (const suffix of ["box", "card", "dot", "arrow", "stroke"]) sendOverlay({ kind: "draw", op: "erase", id: `note_${i}_${suffix}` });
+    }
+    return { ok: true, reply: "Cleared the screen notes." };
   }
   if (action === "next") return session.next();
   if (action === "back") return session.back();
@@ -3909,12 +3989,6 @@ async function handleBridgeCoach(body = {}) {
       keep: Boolean(body.keep),
       ttlMs: Math.max(3000, Math.min(120000, Number(body.ttlMs || body.ttl_ms) || 20000)),
     });
-  }
-  if (action === "notes_clear") {
-    for (let i = 0; i < 8; i++) {
-      for (const suffix of ["box", "card", "dot"]) sendOverlay({ kind: "draw", op: "erase", id: `note_${i}_${suffix}` });
-    }
-    return { ok: true, reply: "Cleared the screen notes." };
   }
   return { ok: false, error: `Unknown coach action: ${action}` };
 }

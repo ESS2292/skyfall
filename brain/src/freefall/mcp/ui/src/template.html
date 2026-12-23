@@ -147,9 +147,19 @@
         </div>
       </form>
 
-      <!-- Speed & Safety switches (always visible, Simple and Pro) -->
-      <div class="power-switches" aria-label="Speed and safety">
-        <label class="power-switch" id="turbo-card" for="toggle-turbo" title="Turbo: quick screen checks in ~150 ms with Gemini Decision 2 (needs a Gemini API key)">
+      <!-- Speed, Safety & Zero-Cloud switches (always visible, Simple and Pro) -->
+      <div class="power-switches" aria-label="Speed, safety, and local privacy">
+        <label class="power-switch" id="zerocloud-card" for="toggle-zerocloud" title="Zero-Cloud Mode: 100% offline local Windows UIA, OCR, playbooks &amp; Browser DOM — blocks all silent remote AI or remote decision requests.">
+          <span class="power-copy">
+            <span class="power-title">Zero-Cloud</span>
+            <span class="power-desc" id="zerocloud-desc">Local-first &middot; hybrid ready</span>
+          </span>
+          <span class="switch">
+            <input id="toggle-zerocloud" type="checkbox" />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+        <label class="power-switch" id="turbo-card" for="toggle-turbo" title="Turbo: quick screen checks in ~150 ms with Gemini Decision 2 (0 output tokens; remote input request counted honestly)">
           <span class="power-copy">
             <span class="power-title">&#9889; Turbo</span>
             <span class="power-desc" id="turbo-desc">Faster screen checks</span>
@@ -159,16 +169,49 @@
             <span class="switch-track"></span>
           </span>
         </label>
-        <label class="power-switch" id="yolo-card" for="toggle-yolo" title="YOLO: no approval popups. PowerShell, passwords, payments and permanent deletes still ask. Esc twice stops everything. Resets to Safety Mode when Skyfall restarts.">
+        <label class="power-switch" id="yolo-card" for="toggle-yolo" title="YOLO: no approval popups. PowerShell, passwords, payments, permanent deletes, external publish, and security settings still ask. Esc twice stops everything.">
           <span class="power-copy">
             <span class="power-title">YOLO Mode</span>
-            <span class="power-desc" id="yolo-desc">No popups &middot; risky stuff still asks</span>
+            <span class="power-desc" id="yolo-desc">No popups &middot; hard gates ask</span>
           </span>
           <span class="switch">
             <input id="toggle-yolo" type="checkbox" />
             <span class="switch-track"></span>
           </span>
         </label>
+      </div>
+
+      <!-- Phase 21 (Upgrade 28): Unified Interaction & Honest Telemetry Strip -->
+      <div id="telemetry-strip" class="telemetry-strip" aria-label="Live runtime and Skyfall-side token telemetry">
+        <div class="tele-cell">
+          <span class="tele-k">Task &amp; Lane</span>
+          <span id="tele-task-lane" class="tele-v">Idle &middot; L0 Local</span>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-k">Processing</span>
+          <span id="tele-proc" class="tele-v ok">Local Native</span>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-k">Latency</span>
+          <span id="tele-lat" class="tele-v">&mdash;</span>
+        </div>
+        <div class="tele-cell" title="Counts Skyfall-side inference only; host Antigravity conversation usage is separate.">
+          <span class="tele-k">Skyfall AI Reqs</span>
+          <span id="tele-reqs" class="tele-v">0 model &middot; 0 dec</span>
+        </div>
+        <div class="tele-cell" title="Measured provider tokens vs. estimated Skyfall vision tokens (Skyfall-side only).">
+          <span class="tele-k">Skyfall Tokens</span>
+          <span id="tele-toks" class="tele-v">0 measured &middot; 0 est</span>
+        </div>
+        <div class="tele-cell">
+          <span class="tele-k">Permissions</span>
+          <span id="tele-perms" class="tele-v">Hands-Free</span>
+        </div>
+      </div>
+
+      <!-- Live Approval Request Banner (shown automatically when an action awaits confirmation) -->
+      <div id="approval-banner" class="shield-notice hidden" role="alert">
+        <span id="approval-banner-text">Awaiting your confirmation on the Skyfall Approval Card…</span>
       </div>
 
       <!-- Quick-Try Example Chips (1-click instant actions, zero tokens) -->

@@ -5,7 +5,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Skyfall", version: "3.1.0" }, {});
+const app = new App({ name: "Skyfall", version: "3.2.0" }, {});
 
 let state = {
   status: null,
@@ -89,11 +89,21 @@ const controlsStrip = $("controls-strip");
 const toggleGlow = $("toggle-glow");
 const togglePill = $("toggle-pill");
 const toggleReadOnly = $("toggle-readonly");
+const toggleZeroCloud = $("toggle-zerocloud");
 const toggleTurbo = $("toggle-turbo");
 const toggleIncognito = $("toggle-incognito");
 const toggleYolo = $("toggle-yolo");
+const zerocloudDesc = $("zerocloud-desc");
 const turboDesc = $("turbo-desc");
 const yoloDesc = $("yolo-desc");
+const teleTaskLane = $("tele-task-lane");
+const teleProc = $("tele-proc");
+const teleLat = $("tele-lat");
+const teleReqs = $("tele-reqs");
+const teleToks = $("tele-toks");
+const telePerms = $("tele-perms");
+const approvalBanner = $("approval-banner");
+const approvalBannerText = $("approval-banner-text");
 const speedButtons = Array.from(document.querySelectorAll(".mini-opt[data-speed]"));
 const tokenModeButtons = Array.from(document.querySelectorAll(".mini-opt[data-token-mode]"));
 const extStatusDesc = $("ext-status-desc");
@@ -434,8 +444,20 @@ function renderVisuals() {
     toggleReadOnly.checked = Boolean(state.status?.scope?.readOnly);
   }
   const modes = state.status?.runModes || {};
+  const zerocloudCard = document.getElementById("zerocloud-card");
   const turboCard = document.getElementById("turbo-card");
   const yoloCard = document.getElementById("yolo-card");
+  const zc = modes.zeroCloud || {};
+  if (toggleZeroCloud) {
+    toggleZeroCloud.checked = Boolean(zc.on);
+    if (zerocloudCard) {
+      zerocloudCard.classList.add("zerocloud");
+      zerocloudCard.classList.toggle("is-on", Boolean(zc.on));
+    }
+    if (zerocloudDesc) {
+      zerocloudDesc.textContent = zc.on ? "Strict offline · 0 cloud calls" : "Local-first · hybrid ready";
+    }
+  }
   if (toggleTurbo) {
     const turbo = modes.turbo || {};
     toggleTurbo.checked = Boolean(turbo.on);
@@ -445,7 +467,13 @@ function renderVisuals() {
       turboCard.classList.toggle("needs-key", Boolean(turbo.needsKey));
     }
     if (turboDesc) {
-      turboDesc.textContent = turbo.active ? "On · ~150 ms checks" : turbo.needsKey ? "Needs a Gemini key" : "Faster screen checks";
+      turboDesc.textContent = turbo.pausedByZeroCloud
+        ? "Paused by Zero-Cloud Mode"
+        : turbo.active
+          ? "On · ~150 ms (remote req)"
+          : turbo.needsKey
+            ? "Needs a Gemini key"
+            : "Faster screen checks";
     }
   }
   if (toggleYolo) {
@@ -457,8 +485,8 @@ function renderVisuals() {
     }
     if (yoloDesc) {
       yoloDesc.textContent = yolo.on
-        ? `On${yolo.minutesLeft ? ` · ${yolo.minutesLeft} min left` : ""} · risky stuff still asks`
-        : "No popups · risky stuff still asks";
+        ? `On${yolo.minutesLeft ? ` · ${yolo.minutesLeft} min left` : ""} · hard gates ask`
+        : "No popups · hard gates ask";
     }
   }
   const sp = v.cursorSpeed === "deliberate" ? "deliberate" : "fast";
@@ -798,11 +826,94 @@ function renderUpdateBanner() {
   }
 }
 
+function renderTelemetry() {
+  const st = state.status || {};
+  const inter = st.interaction || {};
+  const tok = st.tokens || {};
+  const act = state.activity || {};
+  const lastEntry = Array.isArray(act.timeline) && act.timeline.length > 0 ? act.timeline[0] : null;
+
+  if (teleTaskLane) {
+    const lane = inter.lastLane || (lastEntry && lastEntry.lane) || "L0";
+    if (inter.activeTask) {
+      const goal = String(inter.activeTask.goal || inter.activeTask.state || "Active").slice(0, 22);
+      teleTaskLane.textContent = `${goal} · ${lane}`;
+    } else {
+      teleTaskLane.textContent = `Idle · ${lane}`;
+    }
+  }
+
+  if (teleProc) {
+    const pm = inter.processingMode || (st.runModes?.zeroCloud?.on ? "zero_cloud_local" : "local_native");
+    teleProc.classList.remove("ok", "cloud");
+    if (pm === "zero_cloud_local") {
+      teleProc.textContent = "Zero-Cloud Offline";
+      teleProc.classList.add("ok");
+    } else if (pm === "cloud_model") {
+      teleProc.textContent = "Cloud Vision (L4)";
+      teleProc.classList.add("cloud");
+    } else if (pm === "local_model") {
+      teleProc.textContent = "Local Vision";
+      teleProc.classList.add("ok");
+    } else {
+      teleProc.textContent = "Local Native";
+      teleProc.classList.add("ok");
+    }
+  }
+
+  if (teleLat) {
+    const lastMs = lastEntry && typeof lastEntry.elapsedMs === "number" ? lastEntry.elapsedMs : null;
+    const p50 = typeof tok.p50Ms === "number" && tok.p50Ms > 0 ? tok.p50Ms : typeof act.p50Ms === "number" ? act.p50Ms : null;
+    if (lastMs !== null) {
+      teleLat.textContent = p50 ? `${Math.round(lastMs)} ms (p50 ${Math.round(p50)})` : `${Math.round(lastMs)} ms`;
+    } else if (p50) {
+      teleLat.textContent = `p50 ${Math.round(p50)} ms`;
+    } else {
+      teleLat.textContent = "—";
+    }
+  }
+
+  if (teleReqs) {
+    const modReqs = Number(tok.modelRequests ?? act.modelRequests ?? 0) || 0;
+    const decReqs = Number(tok.decisionRequests ?? act.decisionRequests ?? 0) || 0;
+    teleReqs.textContent = `${modReqs} model · ${decReqs} dec`;
+    teleReqs.classList.toggle("ok", modReqs === 0 && decReqs === 0);
+    teleReqs.classList.toggle("cloud", modReqs > 0 || decReqs > 0);
+  }
+
+  if (teleToks) {
+    const measTot = Number(tok.measuredTokens?.total ?? act.measuredTokens?.total ?? 0) || 0;
+    const estTot = Number(tok.estimatedTokens?.total ?? act.estimatedTokens?.total ?? 0) || 0;
+    const cost = typeof tok.providerReportedCostUsd === "number" ? ` · $${tok.providerReportedCostUsd.toFixed(4)}` : "";
+    teleToks.textContent = `${measTot} measured · ${estTot} est${cost}`;
+  }
+
+  if (telePerms) {
+    const perms = inter.permissions || {};
+    const modeMap = { "dry-run": "Preview", background: "Hands-Free", drive: "Full Control", guide: "Guide" };
+    const modeName = modeMap[perms.mode || st.mode || "background"] || "Hands-Free";
+    const flags = [];
+    if (perms.readOnly || st.scope?.readOnly) flags.push("RO");
+    if (st.shield?.paused) flags.push("Shield Paused");
+    else flags.push("Shield On");
+    telePerms.textContent = `${modeName} · ${flags.join(" · ")}`;
+  }
+
+  if (approvalBanner) {
+    const pending = inter.pendingApproval;
+    approvalBanner.classList.toggle("hidden", !pending);
+    if (pending && approvalBannerText) {
+      approvalBannerText.textContent = `Approval needed: ${pending.summary || "Click Allow Once or Cancel on the Skyfall card"}`;
+    }
+  }
+}
+
 function renderAll() {
   renderStatus();
   renderUpdateBanner();
   renderSetupCard();
   renderVisuals();
+  renderTelemetry();
   renderWorkspaces();
   renderPlaybooks();
   renderTabs();
@@ -1169,6 +1280,16 @@ toggleIncognito.addEventListener("change", async () => {
     renderVisuals();
   }
 });
+
+if (toggleZeroCloud) {
+  toggleZeroCloud.addEventListener("change", () => {
+    runToolAction(
+      "skyfall_os",
+      { action: toggleZeroCloud.checked ? "zero_cloud_on" : "zero_cloud_off" },
+      toggleZeroCloud.checked ? "Zero-Cloud Mode on (0 remote requests)." : "Zero-Cloud Mode off (local-first hybrid).",
+    );
+  });
+}
 
 if (toggleTurbo) {
   toggleTurbo.addEventListener("change", () => {

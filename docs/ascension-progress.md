@@ -28,5 +28,8 @@
   - Added `desktop/src/safety-engine.js` (`CentralActionAuthorizer`, 7-attribute `ObservationBindingGuard`, monotonic `CancellationController`, 6-signal `LocalResultVerifier`, and active-task `HumanTakeoverDetector`), wired into `main.js`, `win32.js`, and `resilience.js`.
   - Fixed Windows `msvcrt` post-crash handle teardown race in `brain/src/freefall/safety/acting.py` (3× consecutive `[100%]` `test_acting_lock.py` runs).
   - Verified all 13 adversarial categories in `phase20-adversarial-safety.test.js` (21/21 passing) and authored `docs/ascension-security-report.md`.
-- [ ] **Phase 21 — Live Interactive Experience (Upgrades 26–28)**
+- [x] **Phase 21 — Live Interactive Experience (Upgrades 26–28)**
+  - Upgraded `desktop/ui/overlay.html` & `desktop/ui/overlay.js` with `#pill-progress` step progress track, `#target-track-box` live target bounding box, `#receipt-toast` transient action receipts, and `cancelled` indicators while keeping click-through (`pointer-events: none`) and `WDA_EXCLUDEFROMCAPTURE` intact.
+  - Upgraded `desktop/src/coach.js` with `buildCoachStepCommands` & `buildNoteCommands` supporting circles, curved arrows, highlights, freeform strokes, `#N` control badges, and 0-token `BUILTIN_WALKTHROUGHS` (`bluetooth`, `display_scale`, `notepad_save`) with 0 model calls during watch-and-wait ticks.
+  - Upgraded `desktop/src/metrics.js`, `desktop/src/main.js`, `brain/src/freefall/mcp/__init__.py`, and bundled `brain/src/freefall/mcp/ui/dist/panel.html` (437.9 KB) with the `Zero-Cloud` switch, 6-cell `#telemetry-strip` separating Skyfall model requests, remote decision requests (`0` output tokens != `0` API usage), measured vs. estimated input/output tokens, and live `#approval-banner`. Verified in `phase21-live-experience.test.js` (22/22 Desktop + 32/32 Python MCP tests passing).
 - [ ] **Phase 22 — Windows Productization and Performance (Upgrades 29–30)**

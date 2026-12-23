@@ -1087,6 +1087,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             "incognito_off",
             "yolo_on",
             "yolo_off",
+            "zero_cloud_on",
+            "zero_cloud_off",
         ],
         query: str | None = None,
         flow: Literal["render", "capture"] | None = None,
@@ -1131,7 +1133,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             if not res:
                 raise ValueError("Could not reach Skyfall Desktop bridge.")
             return res
-        if action in ("modes_status", "turbo_on", "turbo_off", "incognito_on", "incognito_off", "yolo_on", "yolo_off"):
+        if action in (
+            "modes_status",
+            "turbo_on",
+            "turbo_off",
+            "incognito_on",
+            "incognito_off",
+            "yolo_on",
+            "yolo_off",
+            "zero_cloud_on",
+            "zero_cloud_off",
+        ):
             payload = {"action": "status" if action == "modes_status" else action}
             if minutes is not None:
                 payload["minutes"] = max(0, min(24 * 60, int(minutes)))
@@ -1269,6 +1281,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def skyfall_coach(
         action: Literal["start", "next", "back", "repeat", "stop", "status", "notes", "notes_clear"] = "status",
         title: str | None = None,
+        walkthrough: str | None = None,
         steps: list[dict | str] | None = None,
         notes: list[dict | str] | None = None,
         keep: bool = False,
@@ -1289,6 +1302,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         payload: dict[str, object] = {"action": action}
         if title is not None:
             payload["title"] = str(title)[:80]
+        if walkthrough is not None:
+            payload["walkthrough"] = str(walkthrough)[:48]
         if steps is not None:
             payload["steps"] = list(steps)[:30]
         if notes is not None:

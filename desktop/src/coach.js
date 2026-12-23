@@ -26,6 +26,53 @@ function cleanStr(v, max) {
     .slice(0, max);
 }
 
+const VALID_STEP_SHAPES = new Set(["highlight", "circle", "arrow", "box", "stroke", "number"]);
+
+// Built-in 0-token application walkthroughs (Upgrade 27: zero model calls to generate or pace!)
+const BUILTIN_WALKTHROUGHS = Object.freeze({
+  bluetooth: Object.freeze({
+    title: "Connect a Bluetooth device",
+    steps: Object.freeze([
+      { text: "Open Windows Settings and click Bluetooth & devices", target: "Bluetooth", shape: "arrow", doneWhen: "Bluetooth" },
+      { text: "Click Add device at the top of Bluetooth settings", target: "Add device", shape: "circle", doneWhen: "Add a device" },
+      { text: "Choose Bluetooth and pick your headphones or controller", target: "Bluetooth", shape: "highlight", doneWhen: "change" },
+    ]),
+  }),
+  display_scale: Object.freeze({
+    title: "Adjust monitor scale & layout",
+    steps: Object.freeze([
+      { text: "Click System in Windows Settings", target: "System", shape: "arrow", doneWhen: "Display" },
+      { text: "Click Display to inspect your monitors", target: "Display", shape: "circle", doneWhen: "Scale" },
+      { text: "Choose your preferred Scale percentage", target: "Scale", shape: "highlight", doneWhen: "change" },
+    ]),
+  }),
+  notepad_save: Object.freeze({
+    title: "Save a file in Notepad",
+    steps: Object.freeze([
+      { text: "Click File in the top-left menu bar", target: "File", shape: "circle", doneWhen: "Save" },
+      { text: "Click Save as to pick a folder and filename", target: "Save", shape: "arrow", doneWhen: "Save as" },
+    ]),
+  }),
+});
+
+function getBuiltinWalkthrough(key) {
+  const norm = cleanStr(key, 48).toLowerCase().replace(/[\s-]+/g, "_");
+  return Object.prototype.hasOwnProperty.call(BUILTIN_WALKTHROUGHS, norm) ? BUILTIN_WALKTHROUGHS[norm] : null;
+}
+
+function normalizePoints(rawPoints) {
+  if (!Array.isArray(rawPoints)) return null;
+  const pts = [];
+  for (const p of rawPoints.slice(0, 64)) {
+    if (Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1]))) {
+      pts.push({ x: Math.round(Number(p[0])), y: Math.round(Number(p[1])) });
+    } else if (p && typeof p === "object" && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
+      pts.push({ x: Math.round(Number(p.x)), y: Math.round(Number(p.y)) });
+    }
+  }
+  return pts.length >= 2 ? pts : null;
+}
+
 function normalizeSteps(rawSteps) {
   const list = Array.isArray(rawSteps) ? rawSteps : [];
   const out = [];
@@ -40,7 +87,17 @@ function normalizeSteps(rawSteps) {
     const low = doneWhen.toLowerCase();
     if (low === "manual" || low === "next" || low === "user") doneWhen = "manual";
     else if (low === "change" || low === "screen_change" || low === "any") doneWhen = "change";
-    out.push({ text, target, doneWhen });
+    const shapeRaw = cleanStr(step.shape || step.annotation || "", 16).toLowerCase();
+    const shape = VALID_STEP_SHAPES.has(shapeRaw) ? shapeRaw : "";
+    const points = normalizePoints(step.points);
+    const controlNumber = Number.isInteger(Number(step.controlNumber)) && Number(step.controlNumber) > 0
+      ? Number(step.controlNumber)
+      : null;
+    const entry = { text, target, doneWhen };
+    if (shape) entry.shape = shape;
+    if (points) entry.points = points;
+    if (controlNumber !== null) entry.controlNumber = controlNumber;
+    out.push(entry);
   }
   return out;
 }
@@ -250,9 +307,126 @@ function normalizeNotes(rawNotes) {
     const near = cleanStr(n.near || n.anchor || n.near_text, 80);
     const x = Number.isFinite(Number(n.x)) ? Number(n.x) : null;
     const y = Number.isFinite(Number(n.y)) ? Number(n.y) : null;
-    out.push({ text, kind, near, x, y, kicker: cleanStr(n.kicker || n.title, 40) });
+    const shapeRaw = cleanStr(n.shape || "", 16).toLowerCase();
+    const shape = VALID_STEP_SHAPES.has(shapeRaw) ? shapeRaw : "";
+    const points = normalizePoints(n.points);
+    const arrow = Boolean(n.arrow);
+    const entry = { text, kind, near, x, y, kicker: cleanStr(n.kicker || n.title, 40) };
+    if (shape) entry.shape = shape;
+    if (arrow) entry.arrow = true;
+    if (points) entry.points = points;
+    out.push(entry);
   }
   return out;
+}
+
+/**
+ * Build rich visual coaching overlay commands (card, circle, curved arrow, highlight,
+ * numbered control badge, and freeform strokes) at 0 LLM tokens while waiting.
+ */
+function buildCoachStepCommands(view, targetRect = null, { cardX = 56, cardY = 84 } = {}) {
+  const cmds = [
+    { kind: "draw", op: "erase", id: "coach_card" },
+    { kind: "draw", op: "erase", id: "coach_target" },
+    { kind: "draw", op: "erase", id: "coach_arrow" },
+    { kind: "draw", op: "erase", id: "coach_badge" },
+    { kind: "draw", op: "erase", id: "coach_stroke" },
+    {
+      kind: "progress",
+      step: view.number,
+      total: view.total,
+      label: view.title,
+      detail: view.step.text,
+    },
+  ];
+
+  const waiting =
+    view.waitingFor === "manual"
+      ? 'Say "next step" when you\'re done.'
+      : view.waitingFor === "change"
+        ? "I'll move on when I see you do it."
+        : `I'll move on when "${view.waitingFor}" shows up.`;
+
+  cmds.push({
+    kind: "draw",
+    op: "card",
+    id: "coach_card",
+    keep: true,
+    x: cardX,
+    y: cardY,
+    kicker: `Step ${view.number} of ${view.total} · ${view.title}`,
+    text: `${view.step.text}\n${waiting}`,
+  });
+
+  if (view.step.points && view.step.points.length >= 2) {
+    cmds.push({
+      kind: "draw",
+      op: "stroke",
+      id: "coach_stroke",
+      keep: true,
+      points: view.step.points,
+      color: "#38BDF8",
+      width: 3,
+    });
+  }
+
+  if (targetRect && targetRect.w > 0 && targetRect.h > 0) {
+    const cx = Math.round(targetRect.x + targetRect.w / 2);
+    const cy = Math.round(targetRect.y + targetRect.h / 2);
+    const shape = view.step.shape || "highlight";
+
+    if (shape === "circle") {
+      const r = Math.max(22, Math.round(Math.max(targetRect.w, targetRect.h) / 2) + 10);
+      cmds.push({
+        kind: "draw",
+        op: "circle",
+        id: "coach_target",
+        keep: true,
+        x: cx,
+        y: cy,
+        r,
+        color: "#38BDF8",
+      });
+    } else {
+      cmds.push({
+        kind: "draw",
+        op: "highlight",
+        id: "coach_target",
+        keep: true,
+        rect: { x: targetRect.x - 6, y: targetRect.y - 4, w: targetRect.w + 12, h: targetRect.h + 8 },
+        label: view.step.target ? `Here: ${view.step.target}` : "",
+        color: "#38BDF8",
+      });
+    }
+
+    if (shape === "arrow" || Math.hypot(cx - (cardX + 180), cy - (cardY + 45)) > 110) {
+      cmds.push({
+        kind: "draw",
+        op: "arrow",
+        id: "coach_arrow",
+        keep: true,
+        x1: cardX + 220,
+        y1: cardY + 52,
+        x2: cx,
+        y2: cy,
+        color: "#38BDF8",
+      });
+    }
+
+    const badgeNum = view.step.controlNumber || view.number;
+    cmds.push({
+      kind: "draw",
+      op: "step",
+      id: "coach_badge",
+      keep: true,
+      stepNumber: badgeNum,
+      x: targetRect.x - 10,
+      y: targetRect.y - 10,
+      label: shape === "number" && view.step.target ? view.step.target : "",
+    });
+  }
+
+  return cmds;
 }
 
 /**
@@ -263,9 +437,26 @@ function buildNoteCommands(note, anchor, index, { fallbackX = 0, fallbackY = 0, 
   const id = `note_${index}`;
   const cmds = [];
   const kicker = note.kicker || style.kicker;
+  if (note.points && note.points.length >= 2) {
+    cmds.push({ kind: "draw", op: note.shape === "highlight" ? "marker" : "stroke", id: `${id}_stroke`, points: note.points, color: style.color, ttlMs, keep });
+  }
   if (anchor && anchor.w > 0 && anchor.h > 0) {
-    cmds.push({ kind: "draw", op: "box", id: `${id}_box`, rect: { x: anchor.x - 6, y: anchor.y - 4, w: anchor.w + 12, h: anchor.h + 8 }, color: style.color, width: 3, ttlMs, keep });
-    cmds.push({ kind: "draw", op: "card", id: `${id}_card`, x: anchor.x + anchor.w + 18, y: Math.max(0, anchor.y - 12), kicker, text: note.text, ttlMs, keep });
+    const cx = Math.round(anchor.x + anchor.w / 2);
+    const cy = Math.round(anchor.y + anchor.h / 2);
+    const cardX = anchor.x + anchor.w + 22;
+    const cardY = Math.max(0, anchor.y - 12);
+    if (note.shape === "circle") {
+      const r = Math.max(20, Math.round(Math.max(anchor.w, anchor.h) / 2) + 8);
+      cmds.push({ kind: "draw", op: "circle", id: `${id}_box`, x: cx, y: cy, r, color: style.color, ttlMs, keep });
+    } else if (note.shape === "highlight") {
+      cmds.push({ kind: "draw", op: "highlight", id: `${id}_box`, rect: { x: anchor.x - 6, y: anchor.y - 4, w: anchor.w + 12, h: anchor.h + 8 }, color: style.color, ttlMs, keep });
+    } else {
+      cmds.push({ kind: "draw", op: "box", id: `${id}_box`, rect: { x: anchor.x - 6, y: anchor.y - 4, w: anchor.w + 12, h: anchor.h + 8 }, color: style.color, width: 3, ttlMs, keep });
+    }
+    if (note.shape === "arrow" || note.arrow) {
+      cmds.push({ kind: "draw", op: "arrow", id: `${id}_arrow`, x1: cardX - 4, y1: cardY + 18, x2: anchor.x + anchor.w + 4, y2: cy, color: style.color, ttlMs, keep });
+    }
+    cmds.push({ kind: "draw", op: "card", id: `${id}_card`, x: cardX, y: cardY, kicker, text: note.text, ttlMs, keep });
   } else if (note.x !== null && note.y !== null) {
     cmds.push({ kind: "draw", op: "circle", id: `${id}_dot`, x: note.x, y: note.y, r: 18, color: style.color, ttlMs, keep });
     cmds.push({ kind: "draw", op: "card", id: `${id}_card`, x: note.x + 26, y: note.y - 12, kicker, text: note.text, ttlMs, keep });
@@ -276,11 +467,14 @@ function buildNoteCommands(note, anchor, index, { fallbackX = 0, fallbackY = 0, 
 }
 
 module.exports = {
+  BUILTIN_WALKTHROUGHS,
   CoachSession,
   MAX_NOTES,
   MAX_STEPS,
   NOTE_STYLES,
+  buildCoachStepCommands,
   buildNoteCommands,
+  getBuiltinWalkthrough,
   normalizeNotes,
   normalizeSteps,
   signalHasText,

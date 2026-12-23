@@ -6,6 +6,12 @@
   const pillTitle = document.getElementById("pill-title");
   const pillSep = document.getElementById("pill-sep");
   const pillDetail = document.getElementById("pill-detail");
+  const pillProgress = document.getElementById("pill-progress");
+  const pillProgressFill = document.getElementById("pill-progress-fill");
+  const targetTrackBox = document.getElementById("target-track-box");
+  const targetTrackLabel = document.getElementById("target-track-label");
+  const receiptToast = document.getElementById("receipt-toast");
+  const receiptText = document.getElementById("receipt-text");
 
   const spotlightSvg = document.getElementById("spotlight-svg");
   const trailSvg = document.getElementById("trail-svg");
@@ -57,6 +63,7 @@
     waiting: "Skyfall · Waiting",
     done: "Skyfall · Done",
     error: "Skyfall · Attention",
+    cancelled: "Skyfall · Cancelled",
     override: "You have control",
   };
 
@@ -448,11 +455,83 @@
 
   function clearDrawings() {
     clearSpotlight();
+    clearTargetBox();
+    clearProgress();
     for (const entry of drawings.values()) {
       clearTimeout(entry.timer);
       entry.nodes.forEach((n) => n.remove());
     }
     drawings.clear();
+  }
+
+  // ---------- Phase 21 (Upgrade 26): Live Target Bounding Box, Progress & Transient Receipts ----------
+  let targetBoxTimer = null;
+  function clearTargetBox() {
+    clearTimeout(targetBoxTimer);
+    if (targetTrackBox) targetTrackBox.classList.remove("visible");
+  }
+
+  function renderTargetBox({ rect, label = "", ttlMs = 2600, keep = false } = {}) {
+    clearTimeout(targetBoxTimer);
+    if (!targetTrackBox || !rect || !(rect.w > 0) || !(rect.h > 0)) {
+      clearTargetBox();
+      return;
+    }
+    const pad = 4;
+    const x = Math.round(rect.x - pad);
+    const y = Math.round(rect.y - pad);
+    const w = Math.max(14, Math.round(rect.w + pad * 2));
+    const h = Math.max(14, Math.round(rect.h + pad * 2));
+    targetTrackBox.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    targetTrackBox.style.width = `${w}px`;
+    targetTrackBox.style.height = `${h}px`;
+    if (targetTrackLabel) {
+      targetTrackLabel.textContent = String(label || "").slice(0, 48);
+      targetTrackLabel.style.display = label ? "inline-block" : "none";
+    }
+    targetTrackBox.classList.add("visible");
+    if (!keep && ttlMs > 0) {
+      targetBoxTimer = setTimeout(clearTargetBox, ttlMs);
+    }
+  }
+
+  function clearProgress() {
+    if (pillProgress) pillProgress.classList.remove("visible");
+    if (pillProgressFill) pillProgressFill.style.width = "0%";
+  }
+
+  function renderProgress({ step = 0, total = 0, label = "", detail = "", done = false } = {}) {
+    if (done || total <= 0) {
+      clearProgress();
+      return;
+    }
+    const pct = Math.max(4, Math.min(100, Math.round((Number(step) / Math.max(1, Number(total))) * 100)));
+    if (pillProgress && pillProgressFill) {
+      pillProgress.classList.add("visible");
+      pillProgressFill.style.width = `${pct}%`;
+    }
+    setAmbient({
+      state: "working",
+      label: label ? `${label} (${step}/${total})` : `Skyfall · Step ${step}/${total}`,
+      detail: detail || "",
+      ttlMs: 12000,
+    });
+  }
+
+  let receiptTimer = null;
+  function renderReceipt({ text = "", ok = true, warn = false, ttlMs = 2300 } = {}) {
+    if (!receiptToast || !receiptText || !text) return;
+    clearTimeout(receiptTimer);
+    receiptText.textContent = String(text).slice(0, 84);
+    receiptToast.classList.remove("warn", "err");
+    if (!ok) receiptToast.classList.add("err");
+    else if (warn) receiptToast.classList.add("warn");
+    if (visualConfig.statusPill) {
+      receiptToast.classList.add("visible");
+      receiptTimer = setTimeout(() => {
+        receiptToast.classList.remove("visible");
+      }, ttlMs);
+    }
   }
 
   function removeDrawing(id, { animate = false } = {}) {
@@ -661,6 +740,14 @@
     else if (cmd.kind === "cursor") setCursor(cmd);
     else if (cmd.kind === "spotlight") renderSpotlight(cmd);
     else if (cmd.kind === "draw") renderDraw(cmd);
+    else if (cmd.kind === "target_box") renderTargetBox(cmd);
+    else if (cmd.kind === "progress") renderProgress(cmd);
+    else if (cmd.kind === "receipt") renderReceipt(cmd);
+    else if (cmd.kind === "cancelled") {
+      clearTargetBox();
+      clearProgress();
+      setAmbient({ state: "error", label: "Skyfall · Cancelled", detail: cmd.detail || "Stopped immediately", ttlMs: 2200 });
+    }
     else if (cmd.kind === "numbers") renderNumbers(cmd.elements);
     else if (cmd.kind === "hide_cursor") {
       cursorVisible = false;

@@ -1233,10 +1233,10 @@ button:disabled {
   color: var(--ink-1);
 }
 
-/* Speed & Safety switches (always visible, Simple and Pro) */
+/* Speed, Safety & Zero-Cloud switches (always visible, Simple and Pro) */
 .power-switches {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-top: 10px;
 }
@@ -1279,6 +1279,11 @@ button:disabled {
   white-space: nowrap;
 }
 
+.power-switch.is-on.zerocloud {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+}
+
 .power-switch.is-on.turbo {
   border-color: var(--accent-line);
   background: var(--accent-bg);
@@ -1293,8 +1298,50 @@ button:disabled {
   color: var(--warn);
 }
 
-@media (max-width: 340px) {
+.telemetry-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--surface-1);
+  border: 1px solid var(--line-2);
+}
+
+.tele-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tele-k {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.tele-v {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.tele-v.ok {
+  color: var(--ok);
+}
+
+@media (max-width: 520px) {
   .power-switches {
     grid-template-columns: 1fr;
+  }
+  .telemetry-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
