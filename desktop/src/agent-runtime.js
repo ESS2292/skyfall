@@ -408,13 +408,36 @@ function validateActionEnvelope(
  * Buffers chunked tokens safely; never emits incomplete lines or malformed JSON fragments.
  */
 class StreamedProposalAccumulator {
-  constructor({ maxBufferChars = 65_536, validatorOpts = {} } = {}) {
+  constructor({ maxBufferChars = 65_536, maxSeenIds = 512, validatorOpts = {} } = {}) {
     this.maxBufferChars = maxBufferChars;
+    this.maxSeenIds = maxSeenIds;
     this.validatorOpts = validatorOpts;
     this.buffer = "";
+    this.seenActionIds = new Set();
     this.emittedCount = 0;
     this.rejectedCount = 0;
     this.rejectedReasons = [];
+  }
+
+  hasSeenActionId(actionId) {
+    const id = String(actionId || "").trim();
+    return Boolean(id && this.seenActionIds.has(id));
+  }
+
+  markActionId(actionId) {
+    const id = String(actionId || "").trim();
+    if (!id) return false;
+    if (this.seenActionIds.has(id)) return false;
+    if (this.seenActionIds.size >= this.maxSeenIds) {
+      const oldest = this.seenActionIds.values().next().value;
+      if (oldest !== undefined) this.seenActionIds.delete(oldest);
+    }
+    this.seenActionIds.add(id);
+    return true;
+  }
+
+  feed(chunkText, overrideOpts = {}) {
+    return this.pushChunk(chunkText, overrideOpts);
   }
 
   pushChunk(chunkText, overrideOpts = {}) {
@@ -449,6 +472,12 @@ class StreamedProposalAccumulator {
         this.rejectedCount++;
         this.rejectedReasons.push(check.reason);
         rejected.push({ reason: check.reason, errors: check.errors });
+        continue;
+      }
+      if (!this.markActionId(check.envelope.actionId)) {
+        this.rejectedCount++;
+        this.rejectedReasons.push("duplicate_proposal");
+        rejected.push({ reason: "duplicate_proposal", actionId: check.envelope.actionId });
         continue;
       }
       this.emittedCount++;
@@ -486,12 +515,18 @@ class StreamedProposalAccumulator {
       this.rejectedReasons.push(check.reason);
       return { validProposals: [], rejected: [{ reason: check.reason, errors: check.errors }] };
     }
+    if (!this.markActionId(check.envelope.actionId)) {
+      this.rejectedCount++;
+      this.rejectedReasons.push("duplicate_proposal");
+      return { validProposals: [], rejected: [{ reason: "duplicate_proposal", actionId: check.envelope.actionId }] };
+    }
     this.emittedCount++;
     return { validProposals: [check.envelope], rejected: [] };
   }
 
   reset() {
     this.buffer = "";
+    this.seenActionIds.clear();
   }
 }
 
@@ -992,6 +1027,39 @@ class LocalMultiStepPlanner {
         }
       } else if (res && typeof res.imagesSent === "number" && res.imagesSent > 0) {
         session.guard.consumeImageEgress(res.imagesSent, { isRemote: res.isLocalModel !== true });
+      } else if (res && typeof res.tokensUsed === "number" && res.tokensUsed > 0) {
+        session.guard.consumeModelRequest({
+          tokens: Number(res.tokensUsed || 0),
+          images: 0,
+          isRemote: res.isLocalModel !== true,
+        });
+      }
+
+      if (session.guard.stopped) {
+        session.completeAction({
+          actionId,
+          command: step.command,
+          lane: (res && res.lane) || (step.route && step.route.lane) || "L0",
+          ok: false,
+          elapsedMs,
+          verified: false,
+          verifyStatus: "failed",
+          verifySignal: "budget_guard",
+          verifyDetail: session.guard.stopReason || session.guard.stopCode || "budget_exceeded",
+        });
+        stepResults.push({
+          stepIndex: step.stepIndex,
+          command: redactActionSummary(step.command),
+          lane: (res && res.lane) || (step.route && step.route.lane) || "L0",
+          ok: false,
+          verified: false,
+          verifyStatus: "failed",
+          uncertain: false,
+          budgetStopped: true,
+          elapsedMs,
+          result: res,
+        });
+        break;
       }
 
       if (isInterrupted() || (res && res.cancelled)) {
@@ -1094,6 +1162,7 @@ class LocalMultiStepPlanner {
           if (isInterrupted()) return abortCancelled("cancelled_during_replan", stepResults);
           const nextPlan = typeof replacement === "string" ? this.createPlan(replacement) : replacement;
           if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
+            stepResults[stepResults.length - 1].supersededByReplan = true;
             pendingQueue = [...nextPlan.steps];
             needsReplan = false;
             replanReason = null;
@@ -1106,12 +1175,14 @@ class LocalMultiStepPlanner {
       }
     }
 
+    const activeStepResults = stepResults.filter((r) => !r.supersededByReplan);
     const allSucceeded =
       !needsReplan &&
       !session.guard.stopped &&
       pendingQueue.length === 0 &&
-      stepResults.length >= plan.steps.length &&
-      stepResults.every((r) => r.ok && !r.uncertain);
+      activeStepResults.length > 0 &&
+      (replansUsed > 0 || activeStepResults.length >= plan.steps.length) &&
+      activeStepResults.every((r) => r.ok && !r.uncertain);
 
     if (allSucceeded && plan.steps.length >= 2 && this.workflows && typeof this.workflows.noteCompletedCommand === "function") {
       this.workflows.noteCompletedCommand(

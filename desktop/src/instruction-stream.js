@@ -74,13 +74,13 @@ const NEGATION_CLAUSE_RX =
   /^(?:don'?t|do\s+not|never|not\s+now|avoid|stop\s+opening|please\s+don'?t|please\s+do\s+not)\b|\b(?:don'?t|do\s+not)\s+(?:open|launch|click|press|tap|close|quit|type|run|execute|delete|remove|send|submit|pay|buy|move|switch)\b/i;
 
 const HYPOTHETICAL_CLAUSE_RX =
-  /^(?:if\b|unless\b|suppose\b|assuming\b|what\s+if\b|in\s+case\b|would\s+it\b|could\s+it\b|whenever\s+i\b|when\s+i\s+(?:ask|say|click|open)\b|(?:i|we)\s+(?:might|may|could|should\s+probably|was\s+thinking\s+(?:of|about)|am\s+thinking\s+(?:of|about)|'m\s+thinking\s+(?:of|about)|wonder\s+(?:if|whether))\b|(?:maybe|perhaps|possibly|probably)\b)|\b(?:not\s+sure\s+(?:if|whether)|might\s+(?:want\s+to|try\s+to)?\s*(?:open|launch|switch|close|click|press|type|run|delete))\b/i;
+  /^(?:if\b|unless\b|suppose\b|assuming\b|what\s+if\b|what\s+about\b|should\s+i\b|thinking\s+(?:of|about)\b|let'?s\s+maybe\b|in\s+case\b|would\s+it\b|could\s+it\b|whenever\s+i\b|when\s+i\s+(?:ask|say|click|open)\b|(?:i|we)\s+(?:might|may|could|should\s+probably|was\s+thinking\s+(?:of|about)|am\s+thinking\s+(?:of|about)|'m\s+thinking\s+(?:of|about)|were\s+thinking\s+(?:of|about)|wonder\s+(?:if|whether))\b|(?:maybe|perhaps|possibly|probably)\b)|\b(?:not\s+sure\s+(?:if|whether)|could\s+potentially|might\s+possibly|may\s+or\s+may\s+not|(?:might|may|could)\s+(?:want\s+to|try\s+to)?\s*(?:open|launch|switch|close|click|press|type|run|delete))\b/i;
 
 const CONDITIONAL_CLAUSE_RX =
-  /\b(?:if\s+(?:the|a|an|my|our|your|this|that|it|there|someone|anyone|you|we|i)\b|unless\b|in\s+case\b|provided\s+that\b|assuming(?:\s+that)?\b|only\s+(?:if|when)\b|when(?:ever)?\s+(?:the|a|an|my|our|it|there)\s+\S+\s+(?:starts?|begins?|ends?|finishes?|opens?|closes?|fails?|loads?|arrives?|happens?))\b/i;
+  /\b(?:if\s+(?:the|a|an|my|our|your|this|that|it|there|someone|anyone|you|we|i)\b|if\s+[a-z0-9_.-]+\s+(?:is|are|was|were|has|have|starts?|begins?|ends?|finishes?|opens?|closes?|fails?|loads?|arrives?|happens?|exists?|runs?|crashes?)\b|unless\b|in\s+case\b|provided\s+that\b|assuming(?:\s+that)?\b|depending\s+on\b|as\s+long\s+as\b|only\s+(?:if|when)\b|when(?:ever)?\s+(?:the|a|an|my|our|it|there|[a-z0-9_.-]+)\s+(?:\S+\s+)?(?:starts?|begins?|ends?|finishes?|opens?|closes?|fails?|loads?|arrives?|happens?))\b/i;
 
 const ALTERNATIVE_CLAUSE_RX =
-  /^(?:either\b)|(?:\b(?:or|versus|vs\.?)\s+(?:open|launch|switch|focus|close|click|press|type|firefox|chrome|edge|brave|safari|notepad|calculator|explorer|code|vs\s*code|spotify|slack|discord|teams|zoom|window|tab|button|option)\b)|^(?:open|launch|start|switch\s+to|focus|close|quit|minimize|maximize|click|press|select|use)\s+\S+(?:\s+\S+){0,2}\s+or\s+\S+/i;
+  /^(?:either\b|whether\s+to\b)|(?:\b(?:or\s+else|or\s+maybe|or\s+instead|or\s+should\s+(?:i|we))\b)|(?:\b(?:or|versus|vs\.?)\s+(?:open|launch|start|switch|focus|close|click|press|type|firefox|mozilla\s+firefox|chrome|google\s+chrome|edge|microsoft\s+edge|brave|safari|notepad|calculator|explorer|file\s+explorer|code|vs\s*code|visual\s+studio\s+code|spotify|slack|discord|teams|zoom|monitor\s+\d+|display\s+\d+|tab\s+#?\d+|the\s+(?:left|right|other|next|first|second)\b|window|tab|button|option)\b)|^(?:open|launch|start|switch\s+to|focus|close|quit|minimize|maximize|click|press|select|use)\s+\S+(?:\s+\S+){0,3}\s+or\s+\S+/i;
 
 function stripQuotedSpans(text) {
   return String(text || "")

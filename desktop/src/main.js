@@ -2722,12 +2722,22 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
     // Upgrade 12: Validate streamed/structured action proposal envelopes if supplied on the Brain wire
     if (data && typeof data.proposalChunk === "string") {
       const curObs = sessionManager.state.currentObservation;
-      const fed = proposalAccumulator.feed(data.proposalChunk, {
+      const fed = proposalAccumulator.pushChunk(data.proposalChunk, {
         now: Date.now(),
         minInstructionRevision: sessionManager.currentRevision(),
-        currentObservationVersion: curObs ? curObs.version : null,
+        currentObservationVersion: curObs && curObs.version > 0 ? curObs.version : null,
       });
-      if (!fed.validProposals.length) {
+      if (fed.rejected.length > 0 || !fed.validProposals.length) {
+        if (Array.isArray(data.cmds) && data.cmds.length > 0) {
+          const reason = (fed.rejected[0] && fed.rejected[0].reason) || "incomplete_stream_fragment";
+          brain.sendCommandResults(
+            data.cmds.map((c) => ({
+              cmd_id: c.cmd_id,
+              ok: false,
+              error: `invalid_proposal:${reason}`,
+            }))
+          );
+        }
         return;
       }
     }
@@ -2737,14 +2747,15 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
         const check = validateActionEnvelope(env, {
           now: Date.now(),
           minInstructionRevision: sessionManager.currentRevision(),
-          currentObservationVersion: curObs ? curObs.version : null,
+          currentObservationVersion: curObs && curObs.version > 0 ? curObs.version : null,
         });
-        if (!check.valid) {
+        if (!check.valid || !proposalAccumulator.markActionId(check.envelope.actionId)) {
+          const reason = !check.valid ? check.reason : "duplicate_proposal";
           brain.sendCommandResults(
             (Array.isArray(data.cmds) ? data.cmds : []).map((c) => ({
               cmd_id: c.cmd_id,
               ok: false,
-              error: `invalid_proposal:${check.reason}`,
+              error: `invalid_proposal:${reason}`,
             }))
           );
           return;
@@ -3064,6 +3075,8 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
     const replies = [];
     return replyCollectorStore.run(replies, async () => {
       let cancelWait;
+      let actionCompletedInSession = false;
+      sessionManager.guard.consumeAction(1);
       try {
         let waitForBrainTask = null;
         const onBrainStart = (activeBrain) => {
@@ -3169,6 +3182,24 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
             });
           }
           const elapsedMs = Date.now() - t0;
+          sessionManager.guard.consumeModelRequest({
+            tokens: (outcome && outcome.task && Number(outcome.task.tokensUsed)) || 0,
+            images: 1,
+            isRemote: !sessionIsLocal,
+          });
+          if (lastUiaSnapshot) sessionManager.updateObservation(lastUiaSnapshot);
+          sessionManager.completeAction({
+            actionId: sessionActionId,
+            command,
+            lane: "L4",
+            ok,
+            elapsedMs,
+            verified: false,
+            verifyStatus: ok ? "acknowledged" : "failed",
+            verifySignal: "brain_l4",
+            verifyDetail: l4Reply,
+          });
+          actionCompletedInSession = true;
           return {
             ok,
             error: ok ? undefined : (outcome && outcome.error) || "vision_task_failed",
@@ -3213,7 +3244,18 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           }
         }
         const afterSnap = lastUiaSnapshot || null;
-        if (afterSnap) sessionManager.updateObservation(afterSnap);
+        const activeTabObj = (res && (res.tab || (res.data && res.data.tab))) || null;
+        if (afterSnap || activeTabObj) {
+          sessionManager.updateObservation({
+            ...(afterSnap || {}),
+            ...(activeTabObj
+              ? {
+                  tabId: activeTabObj.tabId ?? activeTabObj.id ?? activeTabObj.index ?? null,
+                  tabTitle: activeTabObj.title || "",
+                }
+              : {}),
+          });
+        }
         const wasCancelled = Boolean(
           (res && res.cancelled) || !cancellationController.isEpochCurrent(startEpoch)
         );
@@ -3238,6 +3280,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           verifySignal: verification.signal,
           verifyDetail: verification.detail || replyText,
         });
+        actionCompletedInSession = true;
         return {
           ...res,
           verified: verification.verified,
@@ -3249,6 +3292,19 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           appName: (res && res.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
         };
       } finally {
+        if (!actionCompletedInSession) {
+          sessionManager.completeAction({
+            actionId: sessionActionId,
+            command,
+            lane: (route && route.lane) || "L0",
+            ok: false,
+            elapsedMs: Date.now() - t0,
+            verified: false,
+            verifyStatus: "failed",
+            verifySignal: "exception",
+            verifyDetail: "Aborted before completion",
+          });
+        }
         cancelWait?.();
         if (!switchedBrainMode) activeMode = prevMode;
       }
