@@ -1,5 +1,7 @@
 # Virtualenvs & Python
 brain/.venv/
+brain/build/
+brain/dist/
 **/*.egg-info/
 **/__pycache__/
 *.pyc

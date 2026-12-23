@@ -171,13 +171,15 @@ test("Upgrade 28: MetricsTracker separates model requests, decision requests, me
   // 1. Deterministic local action: 0 model requests, 0 decision requests, 0 tokens
   tracker.record({ lane: "L0", action: "open notepad", ok: true, elapsedMs: 3 });
 
-  // 2. Remote Turbo Decision check: 0 output tokens, MUST count 1 decision request and estimated input tokens!
+  // 2. Remote Turbo Decision check: 0 output tokens, MUST count 1 decision request and estimated input tokens (never claim 0 tokens)!
   const turboEntry = tracker.record({ lane: "L1", action: "click submit", ok: true, elapsedMs: 145, turboIntent: true });
   assert.equal(turboEntry.decisionRequests, 1);
   assert.equal(turboEntry.modelRequests, 0);
   assert.equal(turboEntry.outputTokens, 0);
   assert.ok(turboEntry.inputTokens > 0, "Zero output tokens must NOT be reported as zero input tokens");
-  assert.match(formatReceipt({ lane: "L1", elapsedMs: 145, turboIntent: true }), /1 decision req \(0 out tok\)/);
+  const turboReceipt = formatReceipt({ lane: "L1", elapsedMs: 145, turboIntent: true });
+  assert.match(turboReceipt, /^Turbo · 145 ms/);
+  assert.ok(!/0 tokens/i.test(turboReceipt), "Turbo receipt must never claim 0 tokens");
 
   // 3. Provider-measured L4 vision call with explicit input/output tokens and provider cost
   tracker.record({

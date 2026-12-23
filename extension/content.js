@@ -6,7 +6,7 @@
 //     and auto-scrolls off-screen controls into view before acting.
 
 (() => {
-  const HELPER_VERSION = "2.4.0";
+  const HELPER_VERSION = "2.5.0";
   if (globalThis.__SKYFALL_DOM_HELPER__ && globalThis.__SKYFALL_DOM_HELPER__.version === HELPER_VERSION) {
     return;
   }
@@ -156,8 +156,10 @@
       const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
       if (!name && tag !== "input" && tag !== "textarea" && tag !== "select") continue;
       const r = el.getBoundingClientRect();
+      const domId = String(el.id || el.getAttribute("data-testid") || el.getAttribute("name") || "").trim().slice(0, 80);
       items.push({
         el,
+        domId,
         role,
         tag,
         name: name || tag,
@@ -585,8 +587,9 @@
         url: location.href,
         count: items.length,
         hiddenText: takeHiddenText(false),
-        elements: items.map(({ n, role, tag, name, disabled, inView, rect }) => ({
+        elements: items.map(({ n, domId, role, tag, name, disabled, inView, rect }) => ({
           n,
+          ...(domId ? { domId } : {}),
           role,
           tag,
           name,

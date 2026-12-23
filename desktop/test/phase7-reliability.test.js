@@ -175,7 +175,7 @@ test("Phase 7 #1 & #2: extension/content.js enforces expectedStateId and retries
   vm.runInNewContext(contentSrc, sandbox);
 
   const helper = sandbox.__SKYFALL_DOM_HELPER__;
-  assert.equal(helper.version, "2.4.0");
+  assert.equal(helper.version, "2.5.0");
   assert.equal(helper.version, require("../../extension/manifest.json").version);
 
   const snap = helper.inspect(20);

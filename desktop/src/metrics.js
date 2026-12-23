@@ -23,16 +23,16 @@ function formatReceipt({
 } = {}) {
   const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
   if (turboIntent) {
-    return `Turbo Decision · ${ms} ms · 1 decision req (0 out tok)`;
+    return `Turbo · ${ms} ms · main AI not needed`;
   }
   if (lane === "L4") {
-    const scope = isLocalModel ? "Local Vision" : "Cloud Vision";
+    const scope = isLocalModel ? "Local Vision" : "Vision";
     const tokNote =
       typeof measuredTokens === "number" && measuredTokens >= 0
         ? ` · ${measuredTokens} measured tok`
         : pending
           ? " · started"
-          : " · est. usage";
+          : "";
     return `${scope} · ${ms} ms${tokNote}`;
   }
   return `Local · ${ms} ms · 0 tokens`;

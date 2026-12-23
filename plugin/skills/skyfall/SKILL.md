@@ -34,9 +34,9 @@ Skyfall is a silent, local-first Windows desktop and browser automation engine i
 | *"Switch Skyfall to Guide Me / Hands-Free / Full Control / Preview mode"* | `freefall_set_mode(mode="guide" \| "background" \| "drive" \| "dry-run")` |
 | *"Is Skyfall running / which AI is connected?"* | `skyfall_status()` |
 | *"Clean up my desktop"* / *"Organize my downloads"* / *"Undo that cleanup"* | `skyfall_os(action="organize_desktop" \| "organize_downloads" \| "organize_preview" \| "organize_undo")` |
-| *"Walk me through …"* / *"Teach me step by step"* / *"Fact-check this video"* / *"Mark up this chart"* | `skyfall_coach(action="start", title=..., steps=[{text, target, doneWhen}])` / `skyfall_coach(action="notes", notes=[{text, near, kind}])` |
+| *"Walk me through …"* / *"Teach me step by step"* / *"Fact-check this video"* / *"Mark up this chart"* | `skyfall_coach(action="start", title=..., walkthrough=..., steps=[{text, target, shape, doneWhen}])` / `skyfall_coach(action="notes", notes=[{text, near, kind, shape}])` |
 | *"Read this page"* / *"Summarize this article"* / *"Research this tab"* | `skyfall_browser(action="read_clean")` |
-| *"Turn on turbo"* / *"Turn on YOLO mode"* / *"Back to safety mode"* | `skyfall_os(action="turbo_on" \| "turbo_off" \| "yolo_on" \| "yolo_off" \| "modes_status", minutes=...)` |
+| *"Turn on zero cloud"* / *"Turn on turbo"* / *"Turn on YOLO mode"* / *"Back to safety mode"* | `skyfall_os(action="zero_cloud_on" \| "zero_cloud_off" \| "turbo_on" \| "turbo_off" \| "yolo_on" \| "yolo_off" \| "modes_status", minutes=...)` |
 | *"Mirror my phone"* / *"Open the camera"* | `skyfall_do(command="mirror my phone" \| "open camera")` |
 
 ## Behavior Guidelines

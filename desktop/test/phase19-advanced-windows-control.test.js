@@ -501,9 +501,21 @@ test("Phase 19 Live Windows Acceptance: real native UIA interactions across Anti
     assert.ok(calcWin, "Calculator window must appear on Windows 11");
     if (!beforeHwnds.has(Number(calcWin.hwnd))) spawnedHwnds.push(calcWin.hwnd);
 
-    await new Promise((r) => setTimeout(r, 350));
-    const calcSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: calcWin.hwnd, maxElements: 120 });
-    assert.equal(calcSnap.ok, true);
+    // Wait for Windows 11 UWP XAML island inside ApplicationFrameHost to hydrate Calculator's keypad controls
+    let calcSnap = null;
+    const calcHydrateDeadline = Date.now() + 4000;
+    while (Date.now() < calcHydrateDeadline) {
+      calcSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: calcWin.hwnd, maxElements: 120 });
+      const hasKeypad =
+        calcSnap &&
+        calcSnap.ok &&
+        Array.isArray(calcSnap.elements) &&
+        calcSnap.elements.some((e) => /^seven$/i.test(String(e.title || "").trim())) &&
+        calcSnap.elements.some((e) => /^equals$/i.test(String(e.title || "").trim()));
+      if (hasKeypad) break;
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    assert.ok(calcSnap && calcSnap.ok, "Calculator UIA snapshot must succeed");
 
     // Resolve and invoke Clear, Seven, Plus, Five, Equals via UIA semantic targeting!
     for (const btnLabel of ["Clear", "Clear entry", "Seven", "Plus", "Five", "Equals"]) {
@@ -515,12 +527,19 @@ test("Phase 19 Live Windows Acceptance: real native UIA interactions across Anti
         await uia.act({ n: resolved.locator.n, action: "press", windowId: calcSnap.windowId || "" });
       }
     }
-    await new Promise((r) => setTimeout(r, 150));
-    const calcAfter = await uia.snapshot({ selfPid: process.pid, targetHwnd: calcWin.hwnd, maxElements: 120 });
-    const readouts = [...(calcAfter.textReadouts || []), ...(calcAfter.elements || [])];
-    const calcDisplay = readouts.find(
-      (e) => /display is/i.test(String(e.title || "")) || e.automationId === "CalculatorResults"
-    );
+
+    let calcAfter = null;
+    let calcDisplay = null;
+    const calcReadDeadline = Date.now() + 1500;
+    while (Date.now() < calcReadDeadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      calcAfter = await uia.snapshot({ selfPid: process.pid, targetHwnd: calcWin.hwnd, maxElements: 120 });
+      const readouts = [...(calcAfter.textReadouts || []), ...(calcAfter.elements || [])];
+      calcDisplay = readouts.find(
+        (e) => /display is/i.test(String(e.title || "")) || e.automationId === "CalculatorResults"
+      );
+      if (calcDisplay && /12/.test(calcDisplay.title)) break;
+    }
     resultsMatrix.calculator = {
       verified: Boolean(calcDisplay && /12/.test(calcDisplay.title)),
       displayTitle: calcDisplay ? calcDisplay.title : "not_found",

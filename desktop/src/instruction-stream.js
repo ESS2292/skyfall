@@ -212,9 +212,13 @@ function classifyCorrectionCommand(rawInput) {
     return { lane: "L0", kind: "correction_stop", scope: "all" };
   }
 
-  // 2) Alternate UI target ("No, click the other button", "Click the other button", "No, the other button", "Try the other button")
+  // 2) Alternate UI target ("No, click the other button", "Click the other button", "Try the next match")
+  // Never hijack bare "next tab" (Ctrl+Tab) or "select second tab" unless prefixed with "no/wait/actually".
   if (
-    /^(?:(?:no|wait|actually)[,\s]+)?(?:(?:try|pick|click|press|tap|use|select|focus)\s+)?(?:the\s+)?(?:other|next|second|alternate)\s+(?:one|button|link|tab|window|app|match|result|option|item)$/i.test(
+    /^(?:(?:no|wait|actually)[,\s]+)?(?:(?:try|pick|click|press|tap|use|select|focus)\s+)?(?:the\s+)?(?:(?:other|alternate)\s+(?:one|button|link|tab|window|app|match|result|option|item)|next\s+(?:one|match|result))$/i.test(
+      trimmed
+    ) ||
+    /^(?:no|wait|actually)[,\s]+(?:(?:try|pick|click|press|tap|use|select|focus)\s+)?(?:the\s+)?(?:other|next|second|alternate)\s+(?:one|button|link|tab|window|app|match|result|option|item)$/i.test(
       trimmed
     )
   ) {

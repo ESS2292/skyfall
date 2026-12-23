@@ -60,10 +60,33 @@ Set-Content -Path $pthFile.FullName -Value $pthContent -Encoding ASCII
 $sitePackages = Join-Path $stagePy "Lib\site-packages"
 New-Item -ItemType Directory -Force -Path $sitePackages | Out-Null
 
-$hostPy = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $hostPy) { throw "Host Python 3.12 is required at build time to populate embedded site-packages." }
-& $hostPy -m pip install --target $sitePackages --no-compile --upgrade $brainDir
-if ($LASTEXITCODE -ne 0) { throw "Failed installing freefall into embedded Python site-packages." }
+$venvPy = Join-Path $brainDir ".venv\Scripts\python.exe"
+$hostPy = if (Test-Path $venvPy) { $venvPy } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
+if (-not $hostPy) { throw "Host Python 3.11+ is required at build time to populate embedded site-packages." }
+
+$verParts = $PythonVersion.Split(".")
+$targetPyMinor = "$($verParts[0]).$($verParts[1])"
+$wheelTmp = Join-Path $env:TEMP "skyfall-build-wheels-$PID"
+if (Test-Path $wheelTmp) { Remove-Item -Recurse -Force $wheelTmp }
+New-Item -ItemType Directory -Force -Path $wheelTmp | Out-Null
+try {
+    # 1) Build pure-Python freefall wheel locally, then 2) resolve exact binary wheels matching embedded $PythonVersion ABI
+    # (prevents cp313/cp314 host Python from installing mismatched .pyd binaries into embedded Python 3.12!)
+    & $hostPy -m pip wheel --no-deps --wheel-dir $wheelTmp $brainDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed building freefall wheel." }
+    $freefallWheel = (Get-ChildItem -Path $wheelTmp -Filter "freefall-*.whl" | Select-Object -First 1).FullName
+    & $hostPy -m pip install `
+        --target $sitePackages `
+        --python-version $targetPyMinor `
+        --platform win_amd64 `
+        --only-binary=:all: `
+        --no-compile `
+        --upgrade `
+        $freefallWheel
+    if ($LASTEXITCODE -ne 0) { throw "Failed installing freefall into embedded Python site-packages." }
+} finally {
+    if (Test-Path $wheelTmp) { Remove-Item -Recurse -Force $wheelTmp -ErrorAction SilentlyContinue }
+}
 
 # Smoke-test the self-contained embedded Python imports freefall.mcp cleanly!
 $embedPyExe = Join-Path $stagePy "python.exe"

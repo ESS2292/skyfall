@@ -23,7 +23,7 @@
 
 Skyfall is an open-source, MIT-licensed, Windows-first real-time desktop and browser automation engine designed for **Google Antigravity** (chat + Voice Calls) with an embedded MCP App Control Panel (`ui://skyfall/panel.html`).
 
-Instead of streaming continuous cloud video and burning monthly quota while idle, Skyfall routes every command through a **6-lane local-first engine** — executing everyday desktop, browser, OCR, audio, clipboard, and workspace actions in milliseconds at **0 LLM tokens** and **0% idle GPU**, escalating to password-masked vision only when genuinely needed.
+Instead of streaming continuous cloud video and burning monthly quota while idle, Skyfall routes every command through a **6-lane local-first real-time engine** — executing everyday desktop, browser, OCR, audio, clipboard, multi-step planning, and multi-monitor workspace actions in milliseconds at **0 Skyfall model requests** (`96.67%` local coverage on the published 60-command everyday benchmark) and **0% idle GPU**, with an optional strict **Zero-Cloud Mode**.
 
 ## Architecture: 6-Lane Hybrid Engine
 
@@ -51,6 +51,17 @@ flowchart LR
 | **L3 — Confirmed PowerShell** | `<150 ms` | `0` | Hard-policy command guard + isolated anti-clickjacking approval card before executing any shell command |
 | **L4 — On-Demand Vision Brain** | `~60 ms` capture | Capped | Native Win32 GDI single-monitor capture with server-side UIA password scan + pixel blackout, diff-gating, and hard per-task step/frame/token caps (**0% idle GPU**) |
 
+## Project Ascension (`v3.2.0`) — Real-Time Local-First Architecture
+
+- **Continuous Local Perception & Masked Target ROI (`~16.7 ms` p50):** Adaptive event-driven cadence (`verifying` -> `settling` -> `interactive` -> `steady` -> `suspended` 0 Hz), native 16×16 pre-JPEG `LockBits` luma diffing (`skipJpeg`), mixed-DPI/negative-origin/portrait multi-monitor topology (`move window to monitor 2`), and target-focused masked ROI crops (>90% fewer pixels than full-monitor screenshots).
+- **Real-Time Compound Instructions & Live Corrections:** Compiled 8.5 KB `skyfall-hook.exe` (`~52 ms` p50 hook-to-action), quote-safe compound decomposition (*"Open Notepad, then type hello"*), negation/hesitation guards, Hook↔MCP cross-source deduplication, and live corrections (*"actually, open Edge instead"*, *"wait, stop typing"*, *"go back"*).
+- **Persistent RAM-Only Agent Runtime & Strict Zero-Cloud Mode:** Bounded RAM-only interactive sessions (wiped on session end), streamed `ActionEnvelope` validation, multi-resource lock scheduler (`pointer`, `keyboard`, `clipboard`, `uia`, `browser`), deterministic `LocalMultiStepPlanner`, 6-ceiling `ContinuationGuard`, and a 1-click **Zero-Cloud** switch guaranteeing `0` silent remote AI or decision API calls.
+- **Advanced Native Windows Control & 6-Tier Semantic Targeting:** Smooth speed-customizable pointer (`hover`, mid-drag abort + return-to-origin), full Unicode/emoji UTF-16 surrogate-pair typing, guaranteed `releaseAll()` key/button cleanup, `TextComposer`, `CrossAppWorkflowRunner` with clipboard restoration, and `DOM -> UIA -> WinRT OCR -> Prior -> Local Patch -> Budgeted L4` target resolution.
+- **Adversarial Safety, Race-Free Epoch Cancellation & Human Takeover:** Unified `CentralActionAuthorizer` (6 mandatory hard gates never overridden by YOLO), 7-attribute `ObservationBindingGuard`, `<0.02 ms` monotonic `CancellationController` (`Esc×2` drops late AI callbacks), cheapest-signal `LocalResultVerifier` (never trusts bare model assertions), and instant physical mouse/keyboard human takeover.
+- **Rich Visual Coaching & Honest Skyfall-Side Telemetry:** Live target-tracking boxes, step progress bars, transient action receipts, circles/curved arrows/freeform strokes/`#N` badges, 0-token built-in walkthroughs, and a 6-cell Control Panel telemetry strip separating Skyfall model requests, remote decision requests (`0` output tokens ≠ `0` API usage), and measured vs. estimated tokens.
+
+See [`docs/ascension-capability-matrix.md`](./docs/ascension-capability-matrix.md), [`docs/ascension-benchmarks.md`](./docs/ascension-benchmarks.md), and [`docs/ascension-security-report.md`](./docs/ascension-security-report.md) for full reproducible evidence.
+
 ## Phase 15
 
 - **Incognito Shield** starts on. Skyfall skips page reads, screen captures and text recognition when it detects a private window. The browser helper also checks private tabs before it reads them. Change the switch under **Pro → Visuals** or say “turn off incognito shield.” Password protection stays in place.
@@ -75,7 +86,7 @@ flowchart LR
   - RAM-only 8-step memory supports *"go back to that"*, *"is it done?"*, *"no, the other one"*, and *"do that again"* (never written to disk).
 - **Per-App Queued Multitasking & Crash-Proof Self-Healing:** Independent lanes (browser tabs, audio, clipboard, separate apps) execute concurrently while same-app tasks queue FIFO; includes process-level crash shielding, hung-task lock timeouts, automatic native UIA helper respawn, Brain exponential-backoff reconnect, and zero-overhead `/v1/health` checks.
 - **Fast Password-Masked Native Screenshots (~60 ms Cold):** Captures only the active monitor via native Win32 GDI directly inside `skyfall-uia.exe`, running a fast server-side UIA password scan (~25 ms) and blacking out password rects pre-JPEG (fail-closed fallback to full walk).
-- **Standalone Zero-Prereq Windows Installer & Multi-Client Connect:** Install via one PowerShell line (`scripts/install.ps1`, SHA-256 verified) or `Skyfall-Setup-3.1.0-x64.exe` from [Releases](https://github.com/ESS2292/skyfall/releases/latest) — auto-wires **Google Antigravity** on first launch and connects **Claude Code**, **Cursor**, **OpenAI Codex CLI**, or **Claude Desktop** non-destructively via `Skyfall.exe --connect <client|all>`.
+- **Standalone Zero-Prereq Windows Installer & Multi-Client Connect:** Install via one PowerShell line (`scripts/install.ps1`, SHA-256 verified) or `Skyfall-Setup-3.2.0-x64.exe` from [Releases](https://github.com/ESS2292/skyfall/releases/latest) — auto-wires **Google Antigravity** on first launch and connects **Claude Code**, **Cursor**, **OpenAI Codex CLI**, or **Claude Desktop** non-destructively via `Skyfall.exe --connect <client|all>`.
 - **Native Antigravity Control Panel (`ui://skyfall/panel.html`):** Embedded side-pane and sidebar UI with a **Simple / Pro** layout toggle, an auto-collapsing **3-Step Setup & Health bar** (1-click Doctor & Auto-Bridge), **Quick-Try** zero-token command chips, live **8-step RAM-only memory** strip, live tab manager (`Close dupes`, `Close active`, `Keep first 3`), 3-monitor + tab workspaces, local playbook recorder/replay, WinRT OCR trigger, passive watchers, **Read-Only Scope** switch, and on-demand password-masked screen preview.
 - **100% Antigravity Voice (Zero Mic Contention):** Skyfall Desktop stays completely silent (local TTS disabled, zero microphone capture) so Antigravity Voice Calls remain uninterrupted.
 - **Built-In Doctor & Auto-Repair:** Automatically cleans orphaned bridge/control files from dead PIDs on startup and exposes `skyfall_os(action="doctor")` for an instant 0-token health scorecard (`100/100`).
@@ -93,7 +104,7 @@ Run the SHA-256-verified one-line installer in PowerShell:
 irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 | iex
 ```
 
-Or download **`Skyfall-Setup-3.1.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
+Or download **`Skyfall-Setup-3.2.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
 It bundles everything (Electron + embedded Python 3.12 + native x64 UIA/OCR, fast native capture & Native Messaging `.exe`s) and auto-wires the Antigravity plugin on first launch.
 
 **Updates:** The installed app checks for a new version once a day and downloads it quietly. It installs when you ask or when you quit Skyfall, never during a task. Use the tray icon, or tell Skyfall *"check for skyfall updates"*, *"update skyfall"* or *"turn off skyfall updates"*. Version 3.1.0 and older can't update themselves, so install the next version once by hand.
@@ -125,10 +136,10 @@ irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/bootstrap.ps1
 ```
 
 ### Browser Companion Extension (Chrome / Edge / Brave)
-Every GitHub Release includes `skyfall-extension-v3.1.0.zip` (plus a full [Chrome Web Store Launch Kit](./docs/chrome-web-store.md)):
+Every GitHub Release includes `skyfall-extension-v2.5.0.zip` (plus a full [Chrome Web Store Launch Kit](./docs/chrome-web-store.md)):
 
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`) and enable **Developer mode**.
-2. Click **Load unpacked** and select `extension/` (or unzip `skyfall-extension-v3.1.0.zip` from [Releases](https://github.com/ESS2292/skyfall/releases/latest)).
+2. Click **Load unpacked** and select `extension/` (or unzip `skyfall-extension-v2.5.0.zip` from [Releases](https://github.com/ESS2292/skyfall/releases/latest)).
 3. Skyfall automatically registers the zero-dependency `skyfall-native-host.exe` (`HKCU`, no Node.js required) on launch so Chrome, Edge, and Brave auto-pair with zero manual codes.
 
 ## Antigravity Plugin Distribution
@@ -157,8 +168,11 @@ node --test test\*.test.js
 cd ..\brain
 .\.venv\Scripts\pytest.exe tests -q
 
-# Build standalone Skyfall-Setup-3.1.0-x64.exe locally
+# Run reproducible Windows performance & everyday-command benchmarks
 cd ..
+node .\scripts\run-ascension-benchmarks.js
+
+# Build standalone Skyfall-Setup-3.2.0-x64.exe locally
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```
 
