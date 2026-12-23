@@ -1,0 +1,5 @@
+# Enforce deterministic LF line endings on bundled single-file MCP UI HTML & shell scripts
+# so working-tree, bundler output, Git blob, and CI hashes match byte-for-byte on Windows & Linux.
+brain/src/freefall/mcp/ui/dist/panel.html text eol=lf
+brain/src/freefall/mcp/ui/src/template.html text eol=lf
+*.sh text eol=lf

@@ -5705,11 +5705,13 @@ app.whenReady().then(async () => {
   }
 
   // Clean orphaned bridge/control JSON files from any crashed prior PID before starting bridges
-  try {
-    cleanStaleBridgeFiles();
-  } catch {}
+  if (!SMOKE_MODE) {
+    try {
+      cleanStaleBridgeFiles();
+    } catch {}
+  }
 
-  if (app.isPackaged) {
+  if (app.isPackaged && !SMOKE_MODE) {
     try {
       ensureAntigravityPluginInstalled({
         pluginSrcDir: resolvePluginSrcDir(),

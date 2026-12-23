@@ -9,6 +9,11 @@ on:
       tag:
         description: "Release tag to build & attach artifacts for (e.g. v3.0.0)"
         required: true
+      allow_clobber:
+        description: "Allow replacing already-published release assets after smoke & checksum verification"
+        required: false
+        default: "false"
+        type: boolean
 
 permissions:
   contents: write
@@ -100,12 +105,82 @@ jobs:
           $lines | Set-Content -Path .\release-dist\SHA256SUMS.txt -Encoding ASCII
           Get-Content .\release-dist\SHA256SUMS.txt
 
+      - name: Verify final distributed installer bytes (checksums + unpacked isolated smoke & upgrade check)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setupExe = Get-ChildItem .\release-dist -Filter "Skyfall-Setup-*-x64.exe" | Select-Object -First 1
+          if (-not $setupExe) { throw "Missing final installer in release-dist" }
+
+          # 1. Re-verify SHA-256 against SHA256SUMS.txt and SHA-512 + byte size against latest.yml
+          $actualSha256 = (Get-FileHash $setupExe.FullName -Algorithm SHA256).Hash.ToLower()
+          $sumsRaw = Get-Content .\release-dist\SHA256SUMS.txt -Raw
+          if ($sumsRaw -notmatch "(?m)^$actualSha256\s+$([regex]::Escape($setupExe.Name))\s*$") {
+            throw "SHA256SUMS.txt mismatch for $($setupExe.Name) ($actualSha256)"
+          }
+          $sha512Bytes = [System.Security.Cryptography.SHA512]::Create().ComputeHash([System.IO.File]::ReadAllBytes($setupExe.FullName))
+          $actualSha512 = [Convert]::ToBase64String($sha512Bytes)
+          $latestRaw = Get-Content .\release-dist\latest.yml -Raw
+          if (-not $latestRaw.Contains($actualSha512)) {
+            throw "latest.yml SHA-512 mismatch for $($setupExe.Name)"
+          }
+          if ($latestRaw -notmatch "size:\s*$($setupExe.Length)\b") {
+            throw "latest.yml byte size mismatch for $($setupExe.Name) ($($setupExe.Length))"
+          }
+
+          # 2. Extract the exact distributed NSIS payload (app-64.7z) and run isolated packaged Skyfall.exe --smoke
+          $sevenZip = (Get-ChildItem "$env:LOCALAPPDATA\electron-builder\Cache" -Recurse -Filter "7za.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if (-not $sevenZip) {
+            $sevenZip = (Get-ChildItem .\desktop\node_modules -Recurse -Filter "7za.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $sevenZip) { throw "7za.exe not found to unpack final distributed NSIS payload" }
+
+          $verifyRoot = Join-Path $env:RUNNER_TEMP "skyfall-final-bytes-verify"
+          if (Test-Path $verifyRoot) { Remove-Item -Recurse -Force $verifyRoot }
+          $outerDir = Join-Path $verifyRoot "outer"
+          $appDir   = Join-Path $verifyRoot "app"
+          $homeDir  = Join-Path $verifyRoot "home"
+          $dataDir  = Join-Path $verifyRoot "userdata"
+          New-Item -ItemType Directory -Force -Path $outerDir, $appDir, $homeDir, $dataDir | Out-Null
+
+          & $sevenZip x $setupExe.FullName "-o$outerDir" -y | Out-Null
+          $directExe = Get-ChildItem -Path $outerDir -Recurse -Filter "Skyfall.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($directExe) {
+            $appDir = $directExe.DirectoryName
+          } else {
+            $app7z = Get-ChildItem -Path $outerDir -Recurse -Filter "app-64.7z" -Force | Select-Object -First 1
+            if (-not $app7z) { throw "Neither Skyfall.exe nor app-64.7z payload found inside $($setupExe.Name)" }
+            & $sevenZip x $app7z.FullName "-o$appDir" -y | Out-Null
+          }
+
+          $skyfallExe = Join-Path $appDir "Skyfall.exe"
+          if (-not (Test-Path $skyfallExe)) { throw "Skyfall.exe missing inside unpacked final installer" }
+          $bundledPanel = Join-Path $appDir "resources\python\Lib\site-packages\freefall\mcp\ui\dist\panel.html"
+          if (-not (Test-Path $bundledPanel)) { throw "Bundled MCP Control Panel panel.html missing inside unpacked final installer" }
+
+          $prevProfile = $env:USERPROFILE
+          $prevBridge  = $env:SKYFALL_BRIDGE_FILE
+          try {
+            $env:USERPROFILE = $homeDir
+            $env:SKYFALL_BRIDGE_FILE = Join-Path $verifyRoot "bridge.json"
+            $smokeOut = & $skyfallExe --smoke "--user-data-dir=$dataDir" 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $smokeOut -notmatch '"smoke"\s*:\s*"PASS"') {
+              throw "Final distributed bytes smoke verification failed (exit=$LASTEXITCODE): $smokeOut"
+            }
+            Write-Host "Verified final distributed installer bytes smoke PASS ($actualSha256)" -ForegroundColor Green
+          } finally {
+            $env:USERPROFILE = $prevProfile
+            $env:SKYFALL_BRIDGE_FILE = $prevBridge
+          }
+
       - name: Create or update GitHub Release with all assets
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber || 'false' }}
         run: |
           $tag = $env:TAG
+          $allowClobber = ($env:ALLOW_CLOBBER -eq "true")
           $exists = $true
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) { $exists = $false }
@@ -113,15 +188,29 @@ jobs:
           if ($exists) {
             $existing = (gh release view $tag --json assets --jq '.assets[].name') -split "`r?`n" | Where-Object { $_ }
             $toUpload = @()
+            $conflicts = @()
             foreach ($f in (Get-ChildItem .\release-dist\*)) {
               if ($f.Name -eq "skyfall-plugin-$tag.zip" -and ($existing -contains $f.Name)) {
                 Write-Host "Keeping SHA-256-pinned $($f.Name) already attached to $tag."
+              } elseif ($existing -contains $f.Name) {
+                if ($allowClobber) {
+                  $toUpload += $f.FullName
+                } else {
+                  $conflicts += $f.Name
+                }
               } else {
                 $toUpload += $f.FullName
               }
             }
+            if ($conflicts.Count -gt 0) {
+              throw "Refusing to silently replace already-published assets on $tag ($($conflicts -join ', ')). Re-run workflow_dispatch with allow_clobber=true only when replacement is explicitly intended."
+            }
             if ($toUpload.Count -gt 0) {
-              gh release upload $tag @toUpload --clobber
+              if ($allowClobber) {
+                gh release upload $tag @toUpload --clobber
+              } else {
+                gh release upload $tag @toUpload
+              }
             }
           } else {
             gh release create $tag .\release-dist\* --title "Skyfall for Antigravity $tag" --generate-notes

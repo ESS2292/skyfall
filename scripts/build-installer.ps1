@@ -91,8 +91,8 @@ try {
 $embedPyExe = Join-Path $stagePy "python.exe"
 & $embedPyExe -m compileall -q $sitePackages | Out-Null
 
-# Smoke-test the self-contained embedded Python imports freefall.mcp cleanly!
-$smokeOut = & $embedPyExe -c "import freefall, freefall.mcp; print('EMBED_OK', freefall.__file__)"
+# Smoke-test the self-contained embedded Python imports freefall.mcp AND loads bundled panel.html cleanly!
+$smokeOut = & $embedPyExe -c "import freefall, freefall.mcp as m; html = m._load_panel_html(); assert len(html) > 100000; print('EMBED_OK', freefall.__file__, 'panel_bytes=' + str(len(html)))"
 if ($LASTEXITCODE -ne 0 -or $smokeOut -notmatch 'EMBED_OK') {
     throw "Embedded Python smoke check failed: $smokeOut"
 }

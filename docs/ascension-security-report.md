@@ -1,8 +1,8 @@
 # Skyfall — Project Ascension Security, Privacy & Reliability Report
 
-**Branch:** `fix/ascension-reaudit`  
-**Scope:** Phases 16–22 Real-Time Computer Use Upgrades (01–30) & Independent Re-Audit Hardening  
-**Test Suite:** `desktop/test/phase16-22-reaudit-regressions.test.js` + `desktop/test/phase20-adversarial-safety.test.js` + `desktop/test/phase14-power-ups.test.js` + `brain/tests/test_acting_lock.py`
+**Branch:** `fix/v3.2.0-release-check`  
+**Scope:** Phases 16–22 Real-Time Computer Use Upgrades (01–30), Re-Audit Hardening, and v3.2.0 Post-Release Spot-Check Fixes (`Skyfall-Remaining-Fixes.md`)  
+**Test Suite:** `desktop/test/phase23-release-check-regressions.test.js` + `desktop/test/phase16-22-reaudit-regressions.test.js` + `desktop/test/phase20-adversarial-safety.test.js` + `desktop/test/phase14-power-ups.test.js` + `brain/tests/test_acting_lock.py`
 
 ---
 

@@ -23,7 +23,7 @@
 
 Skyfall is an open-source, MIT-licensed, Windows-first real-time desktop and browser automation engine designed for **Google Antigravity** (chat + Voice Calls) with an embedded MCP App Control Panel (`ui://skyfall/panel.html`).
 
-Instead of streaming continuous cloud video and burning monthly quota while idle, Skyfall routes every command through a **6-lane local-first real-time engine** — executing everyday desktop, browser, OCR, audio, clipboard, multi-step planning, and multi-monitor workspace actions in milliseconds at **0 Skyfall model requests** (`96.67%` local coverage on the published 60-command everyday benchmark) and **0% idle GPU**, with an optional strict **Zero-Cloud Mode**.
+Instead of streaming continuous cloud video and burning monthly quota while idle, Skyfall routes every command through a **6-lane local-first real-time engine** — executing everyday desktop, browser, OCR, audio, clipboard, multi-step planning, and multi-monitor workspace actions in milliseconds at **0 Skyfall model requests** (`58/60` = `96.67%` deterministic zero-model routing coverage on the published 60-command everyday benchmark, with `35/35` safely attempted disposable commands independently verified and `23` live-user-environment commands skipped during unattended runs) and **0% idle GPU**, with an optional strict **Zero-Cloud Mode**.
 
 ## Architecture: 6-Lane Hybrid Engine
 

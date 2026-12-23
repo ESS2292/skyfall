@@ -785,3 +785,28 @@ test("Area 5 (30): verifyIndependentCommandEffect rejects no-op executors return
   assert.equal(realEffect.verified, true);
   assert.equal(realEffect.outcome, "verified");
 });
+
+// ---------------------------------------------------------------------------
+// 6. Release Provenance & Packaging Integrity — Deterministic LF Panel + Wheel Data
+// ---------------------------------------------------------------------------
+
+test("Area 6: Bundled MCP Control Panel panel.html uses deterministic LF line endings and is included in Python wheel package-data", () => {
+  const fs = require("node:fs");
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const panelPath = path.join(repoRoot, "brain", "src", "freefall", "mcp", "ui", "dist", "panel.html");
+  const pyprojectPath = path.join(repoRoot, "brain", "pyproject.toml");
+  const gitattributesPath = path.join(repoRoot, ".gitattributes");
+
+  assert.ok(fs.existsSync(panelPath), "Bundled panel.html must exist");
+  const panelRaw = fs.readFileSync(panelPath, "utf8");
+  assert.equal((panelRaw.match(/\r\n/g) || []).length, 0, "panel.html must have 0 CRLF line endings so build, Git blob, and checkout hashes match");
+  assert.ok(panelRaw.includes("ui/initialize"), "panel.html must include MCP App handshake");
+
+  const pyprojectRaw = fs.readFileSync(pyprojectPath, "utf8");
+  assert.match(
+    pyprojectRaw,
+    /mcp\/ui\/dist\/panel\.html/,
+    "brain/pyproject.toml [tool.setuptools.package-data] must include mcp/ui/dist/panel.html for standalone wheel builds"
+  );
+  assert.ok(fs.existsSync(gitattributesPath), ".gitattributes must enforce LF on panel.html");
+});

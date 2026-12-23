@@ -29,7 +29,8 @@ const template = readFileSync(templatePath, "utf8");
 
 const html = template
   .replace("/*__INLINE_CSS__*/", () => minCss)
-  .replace("/*__INLINE_JS__*/", () => bundledJs);
+  .replace("/*__INLINE_JS__*/", () => bundledJs)
+  .replace(/\r\n/g, "\n");
 
 // Sanity checks for default MCP App CSP compliance
 if (/<script[^>]+src=/i.test(html) || /<link[^>]+href=["']https?:/i.test(html)) {
