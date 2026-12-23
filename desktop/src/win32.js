@@ -729,6 +729,7 @@ function createWin32Driver(koffiModule) {
     pressChord,
     typeText,
     releaseAll,
+    isKeyDown,
     isEscapeDown,
     isAnyUserKeyDown,
     isAnyUserModifierDown,
@@ -739,7 +740,10 @@ function createWin32Driver(koffiModule) {
     clearAgentCursor: () => {
       lastAgentCursor = null;
     },
-    heldNames: () => [...heldKeys].map((k) => `vk:${k}`),
+    heldNames: () => [
+      ...(heldMouseButton ? [`mouse:${heldMouseButton}`] : []),
+      ...[...heldKeys].map((k) => `vk:${k}`),
+    ],
   };
 }
 

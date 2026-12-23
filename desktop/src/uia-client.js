@@ -293,12 +293,14 @@ class UiaClient {
     return this.request("set_focused_value", payload, 1200);
   }
 
-  takeover({ mode = "probe", kbdFlags = 0, mouseFlags = 0, extraInfo = 0 } = {}) {
-    const payload = { mode: String(mode || "probe") };
+  takeover(modeOrOpts = {}) {
+    const opts = typeof modeOrOpts === "string" ? { mode: modeOrOpts } : modeOrOpts || {};
+    const mode = String(opts.mode || "probe");
+    const payload = { mode };
     if (mode === "classify_flags") {
-      payload.kbdFlags = Number(kbdFlags) || 0;
-      payload.mouseFlags = Number(mouseFlags) || 0;
-      payload.extraInfo = Number(extraInfo) || 0;
+      payload.kbdFlags = Number(opts.kbdFlags) || 0;
+      payload.mouseFlags = Number(opts.mouseFlags) || 0;
+      payload.extraInfo = Number(opts.extraInfo) || 0;
     }
     return this.request("takeover", payload, 800);
   }

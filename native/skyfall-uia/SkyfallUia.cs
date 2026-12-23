@@ -213,8 +213,15 @@ namespace SkyfallUia
         private static long _synthIgnoredSeq = 0;
         private static string _lastPhysKind = "";
         private static long _lastPhysAtMs = 0;
+        private static long _lastPhysUtcTicks = 0;
         private static int _lastPhysX = 0;
         private static int _lastPhysY = 0;
+
+        private static long UtcTicksToEpochUs(long utcTicks)
+        {
+            const long UnixEpochTicks = 621355968000000000L;
+            return utcTicks > UnixEpochTicks ? (utcTicks - UnixEpochTicks) / 10L : 0L;
+        }
         private static NativeWin32.LowLevelInputProc _kbdProcDelegate;
         private static NativeWin32.LowLevelInputProc _mouseProcDelegate;
 
@@ -255,6 +262,7 @@ namespace SkyfallUia
                                          (info.vkCode >= 0xA0 && info.vkCode <= 0xA5);
                             _lastPhysKind = isMod ? "physical_modifier" : "physical_keyboard";
                             _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Exchange(ref _lastPhysUtcTicks, DateTime.UtcNow.Ticks);
                             Interlocked.Increment(ref _physSeq);
                         }
                         else
@@ -285,6 +293,7 @@ namespace SkyfallUia
                             _lastPhysX = info.pt.X;
                             _lastPhysY = info.pt.Y;
                             _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Exchange(ref _lastPhysUtcTicks, DateTime.UtcNow.Ticks);
                             Interlocked.Increment(ref _physSeq);
                         }
                         else if (msg == 0x020A || msg == 0x020E)
@@ -293,6 +302,7 @@ namespace SkyfallUia
                             _lastPhysX = info.pt.X;
                             _lastPhysY = info.pt.Y;
                             _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Exchange(ref _lastPhysUtcTicks, DateTime.UtcNow.Ticks);
                             Interlocked.Increment(ref _physSeq);
                         }
                         else if (msg == 0x0200)
@@ -301,6 +311,7 @@ namespace SkyfallUia
                             _lastPhysY = info.pt.Y;
                             if (string.IsNullOrEmpty(_lastPhysKind)) _lastPhysKind = "physical_mouse_move";
                             _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Exchange(ref _lastPhysUtcTicks, DateTime.UtcNow.Ticks);
                             Interlocked.Increment(ref _physSeq);
                         }
                     }
@@ -400,6 +411,8 @@ namespace SkyfallUia
             }
             long seq = Interlocked.Read(ref _physSeq);
             long ageMs = _lastPhysAtMs > 0 ? Math.Max(0, _procClock.ElapsedMilliseconds - _lastPhysAtMs) : -1;
+            long lastUtcUs = UtcTicksToEpochUs(Interlocked.Read(ref _lastPhysUtcTicks));
+            long probeUtcUs = UtcTicksToEpochUs(DateTime.UtcNow.Ticks);
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -408,6 +421,9 @@ namespace SkyfallUia
                 { "syntheticIgnored", Interlocked.Read(ref _synthIgnoredSeq) },
                 { "lastKind", _lastPhysKind ?? "" },
                 { "lastAgeMs", ageMs },
+                { "lastPhysUtcUs", lastUtcUs },
+                { "probeUtcUs", probeUtcUs },
+                { "hookToProbeUs", lastUtcUs > 0 ? Math.Max(0L, probeUtcUs - lastUtcUs) : -1L },
                 { "x", _lastPhysX },
                 { "y", _lastPhysY }
             };

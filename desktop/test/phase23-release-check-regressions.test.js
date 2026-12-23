@@ -664,3 +664,124 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
     await liveClient.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 4. Upgrade 25 — Live Windows Hook Tagged Negative Control & Mid-Drag Release
+// ---------------------------------------------------------------------------
+
+test("Area 4 (25): Live low-level Windows hook ignores SKYF-tagged agent input and mid-drag takeover cancels queued tasks and releases all held buttons/keys with zero stuck inputs", async () => {
+  if (process.platform !== "win32") return;
+  const { runNegativeControlAndDragReleaseCheck } = require("../../scripts/measure-physical-takeover");
+  const res = await runNegativeControlAndDragReleaseCheck();
+  assert.equal(res.ok, true, `Takeover negative-control/drag-release check failed: ${JSON.stringify(res)}`);
+  assert.equal(res.taggedNegativeControl.falsePositiveTakeover, false);
+  assert.ok(res.taggedNegativeControl.syntheticEventsIgnoredDelta >= 4);
+  assert.equal(res.midDragRelease.dragInterrupted, true);
+  assert.equal(res.midDragRelease.queuedDependentCancelled, true);
+  assert.equal(res.midDragRelease.postTakeoverDispatches, 0);
+  assert.equal(res.midDragRelease.stuckInputs, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Upgrade 30 — Non-Circular Independent Benchmark Verification
+// ---------------------------------------------------------------------------
+
+test("Area 5 (30): verifyIndependentCommandEffect rejects no-op executors returning success, wrong targets, missing/duplicate callbacks, and missing hook receipts while preserving all 60 corpus commands", () => {
+  const {
+    EVERYDAY_COMMAND_CORPUS,
+    verifyIndependentCommandEffect,
+  } = require("../../scripts/run-ascension-benchmarks");
+
+  assert.equal(EVERYDAY_COMMAND_CORPUS.length, 60, "Original 60-command published corpus must remain intact");
+
+  const baseObs = {
+    leftHwnd: 101,
+    rightHwnd: 202,
+    foregroundHwnd: 101,
+    saveClicks: 2,
+    numbersVisible: false,
+    diskZeroCloudMode: false,
+  };
+
+  // 1) No-op executor claiming `{ ok: true, verified: true }` when real observed state did not change MUST fail!
+  for (const cmd of ["click Save", "turn on zero cloud mode", "show numbers"]) {
+    const noop = verifyIndependentCommandEffect({
+      command: cmd,
+      beforeObs: baseObs,
+      afterObs: { ...baseObs },
+      execRes: { ok: true, verified: true },
+      callbackCount: 1,
+    });
+    assert.equal(noop.verified, false, `No-op executor for '${cmd}' must fail independent verification`);
+    assert.equal(noop.outcome, "failed");
+  }
+
+  // 2) Wrong target focused (`focus the window on the right` left foreground on `101` instead of `202`) MUST fail!
+  const wrongTarget = verifyIndependentCommandEffect({
+    command: "focus the window on the right",
+    beforeObs: baseObs,
+    afterObs: { ...baseObs, foregroundHwnd: 101 },
+    execRes: { ok: true, verified: true },
+    callbackCount: 1,
+  });
+  assert.equal(wrongTarget.verified, false);
+  assert.equal(wrongTarget.outcome, "failed");
+
+  // 3) Missing callback (`callbackCount: 0`) or duplicate dispatch (`callbackCount: 2`) MUST fail!
+  const missingCb = verifyIndependentCommandEffect({
+    command: "click Save",
+    beforeObs: baseObs,
+    afterObs: { ...baseObs, saveClicks: 3 },
+    execRes: { ok: true },
+    callbackCount: 0,
+  });
+  assert.equal(missingCb.verified, false);
+  assert.equal(missingCb.reason, "missing_callback");
+
+  const dupCb = verifyIndependentCommandEffect({
+    command: "click Save",
+    beforeObs: baseObs,
+    afterObs: { ...baseObs, saveClicks: 3 },
+    execRes: { ok: true },
+    callbackCount: 2,
+  });
+  assert.equal(dupCb.verified, false);
+  assert.match(dupCb.reason, /duplicate_callbacks/);
+
+  // 4) Missing hook stdout receipt (`SKYFALL_FAST_DISPATCH_DONE`) MUST fail hook verification!
+  const missingReceipt = verifyIndependentCommandEffect({
+    command: "show numbers",
+    beforeObs: baseObs,
+    afterObs: { ...baseObs, numbersVisible: true },
+    execRes: { ok: true },
+    callbackCount: 1,
+    requireHookReceipt: true,
+    hasHookReceipt: false,
+  });
+  assert.equal(missingReceipt.verified, false);
+  assert.equal(missingReceipt.reason, "missing_hook_stdout_receipt");
+
+  // 5) Missing post-action observation returns `unknown` (never `verified`)
+  const missingObs = verifyIndependentCommandEffect({
+    command: "click Save",
+    beforeObs: baseObs,
+    afterObs: null,
+    execRes: { ok: true },
+    callbackCount: 1,
+  });
+  assert.equal(missingObs.verified, false);
+  assert.equal(missingObs.outcome, "unknown");
+
+  // 6) Positive control: real independent state change + single callback + hook receipt verifies cleanly
+  const realEffect = verifyIndependentCommandEffect({
+    command: "click Save",
+    beforeObs: baseObs,
+    afterObs: { ...baseObs, saveClicks: 3 },
+    execRes: { ok: true },
+    callbackCount: 1,
+    requireHookReceipt: true,
+    hasHookReceipt: true,
+  });
+  assert.equal(realEffect.verified, true);
+  assert.equal(realEffect.outcome, "verified");
+});
