@@ -1,0 +1,998 @@
+"use strict";
+
+/**
+ * Phase 18 — Persistent Real-Time Agent Runtime & Zero-Token Escalation Policy (Upgrades 11–15 & Section 4).
+ *
+ * Implements:
+ *  - Upgrade 11: Bounded RAM-only InteractiveSession (goal, app/window/tab, observation version,
+ *    completed/pending actions, instruction revisions, verification results, remaining budget, wipe-on-end).
+ *  - Upgrade 12: Typed ActionEnvelope validator + StreamedProposalAccumulator (rejects incomplete,
+ *    malformed, expired, or stale-revision streamed proposals).
+ *  - Upgrade 14: LocalMultiStepPlanner (deterministic multi-step decomposition, mechanical verified
+ *    execution without per-step LLM calls, mismatch-only halt/replan, playbook compilation hook).
+ *  - Upgrade 15: ContinuationGuard (maxActions, maxDurationMs, maxConsecutiveFailures,
+ *    maxModelRequests, maxImageEgress, maxAuthorizedTokens + immediate stop on uncertainty,
+ *    lost permissions, unexpected external effects, or user interruption).
+ *  - Section 4: 7-Tier Zero-Token Intelligence Escalation Policy & Strict Zero-Cloud-Inference Mode.
+ */
+
+const { decomposeCompoundInstruction } = require("./instruction-stream");
+const { computeStateId, verifyActionOutcome } = require("./phase7-guard");
+const { resolveResourceLocks } = require("./task-queue");
+
+const INTELLIGENCE_TIERS = Object.freeze({
+  TIER_0_DETERMINISTIC: Object.freeze({ tier: 0, id: "deterministic_local", cloud: false, label: "Exact deterministic local command" }),
+  TIER_1_SEMANTIC_NATIVE: Object.freeze({ tier: 1, id: "native_semantic", cloud: false, label: "Native UIA & Browser DOM discovery" }),
+  TIER_2_LOCAL_PLAYBOOK: Object.freeze({ tier: 2, id: "local_playbook", cloud: false, label: "Verified local playbook" }),
+  TIER_3_NATIVE_OCR: Object.freeze({ tier: 3, id: "native_ocr", cloud: false, label: "Native WinRT OCR & contextual resolution" }),
+  TIER_4_LOCAL_DECIDER: Object.freeze({ tier: 4, id: "local_decider", cloud: false, label: "Offline local decision check" }),
+  TIER_5_REMOTE_DECIDER: Object.freeze({ tier: 5, id: "remote_decider", cloud: true, label: "Budgeted remote decision model" }),
+  TIER_6_REMOTE_PLANNER: Object.freeze({ tier: 6, id: "remote_planner", cloud: true, label: "Budgeted visual AI planning" }),
+});
+
+const VALID_RISK_CLASSES = new Set([
+  "read_only",
+  "routine",
+  "elevated",
+  "consequential",
+  "hard_gate",
+]);
+
+const VALID_TARGET_KINDS = new Set([
+  "dom",
+  "uia",
+  "ocr",
+  "window",
+  "system",
+  "coords",
+]);
+
+const CONTINUATION_PRESETS = Object.freeze({
+  eco: Object.freeze({
+    maxActions: 24,
+    maxDurationMs: 45_000,
+    maxConsecutiveFailures: 3,
+    maxModelRequests: 6,
+    maxImageEgress: 12,
+    maxAuthorizedTokens: 22_000,
+  }),
+  balanced: Object.freeze({
+    maxActions: 40,
+    maxDurationMs: 90_000,
+    maxConsecutiveFailures: 3,
+    maxModelRequests: 12,
+    maxImageEgress: 30,
+    maxAuthorizedTokens: 45_000,
+  }),
+  max: Object.freeze({
+    maxActions: 60,
+    maxDurationMs: 150_000,
+    maxConsecutiveFailures: 4,
+    maxModelRequests: 20,
+    maxImageEgress: 60,
+    maxAuthorizedTokens: 70_000,
+  }),
+});
+
+/**
+ * Map a router classification to its Section 4 Intelligence Tier.
+ */
+function classifyIntelligenceTier(route, { matchedWorkflow = false, turboActive = false } = {}) {
+  if (matchedWorkflow) return INTELLIGENCE_TIERS.TIER_2_LOCAL_PLAYBOOK;
+  if (!route) {
+    return turboActive ? INTELLIGENCE_TIERS.TIER_5_REMOTE_DECIDER : INTELLIGENCE_TIERS.TIER_6_REMOTE_PLANNER;
+  }
+  if (route.lane === "L0" || route.lane === "L3") return INTELLIGENCE_TIERS.TIER_0_DETERMINISTIC;
+  if (route.lane === "L1" || route.lane === "L2") return INTELLIGENCE_TIERS.TIER_1_SEMANTIC_NATIVE;
+  if (route.lane === "L1.5") return INTELLIGENCE_TIERS.TIER_3_NATIVE_OCR;
+  return INTELLIGENCE_TIERS.TIER_6_REMOTE_PLANNER;
+}
+
+/**
+ * Upgrade 15: Bounded Automatic Continuation Guard.
+ */
+class ContinuationGuard {
+  constructor({ now = () => Date.now(), overrides = {} } = {}) {
+    this.now = now;
+    this.overrides = { ...overrides };
+    this.reset();
+  }
+
+  reset({ tokenMode = "eco", zeroCloudMode = false, overrides = {} } = {}) {
+    const base = CONTINUATION_PRESETS[tokenMode] || CONTINUATION_PRESETS.eco;
+    this.mode = CONTINUATION_PRESETS[tokenMode] ? tokenMode : "eco";
+    this.zeroCloudMode = Boolean(zeroCloudMode);
+    this.limits = {
+      ...base,
+      ...this.overrides,
+      ...overrides,
+      ...(this.zeroCloudMode
+        ? { maxModelRequests: 0, maxImageEgress: 0, maxAuthorizedTokens: 0 }
+        : {}),
+    };
+    this.startedAt = this.now();
+    this.active = true;
+    this.actionsUsed = 0;
+    this.consecutiveFailures = 0;
+    this.totalFailures = 0;
+    this.modelRequestsUsed = 0;
+    this.imageEgressUsed = 0;
+    this.tokensUsed = 0;
+    this.stopped = false;
+    this.stopReason = null;
+    this.stopCode = null;
+    return this.status();
+  }
+
+  _trip(code, reason) {
+    this.stopped = true;
+    this.active = false;
+    this.stopCode = code;
+    this.stopReason = reason;
+    return { allowed: false, code, reason };
+  }
+
+  checkCanContinue() {
+    if (this.stopped) {
+      return { allowed: false, code: this.stopCode, reason: this.stopReason };
+    }
+    const elapsed = Math.max(0, this.now() - this.startedAt);
+    if (elapsed > this.limits.maxDurationMs) {
+      return this._trip("max_duration_exceeded", `Task duration limit reached (${this.limits.maxDurationMs} ms).`);
+    }
+    if (this.consecutiveFailures >= this.limits.maxConsecutiveFailures) {
+      return this._trip(
+        "max_consecutive_failures",
+        `Stopped after ${this.consecutiveFailures} consecutive action failures.`
+      );
+    }
+    return { allowed: true, elapsedMs: elapsed };
+  }
+
+  consumeAction(count = 1) {
+    const pre = this.checkCanContinue();
+    if (!pre.allowed) return pre;
+    const inc = Math.max(1, Math.floor(Number(count) || 1));
+    if (this.actionsUsed + inc > this.limits.maxActions) {
+      return this._trip("max_actions_exceeded", `Action budget reached (${this.limits.maxActions} actions).`);
+    }
+    this.actionsUsed += inc;
+    return { allowed: true, actionsUsed: this.actionsUsed };
+  }
+
+  consumeModelRequest({ tokens = 0, images = 0, isRemote = true } = {}) {
+    const pre = this.checkCanContinue();
+    if (!pre.allowed) return pre;
+    if (this.zeroCloudMode && isRemote) {
+      return this._trip(
+        "zero_cloud_mode_blocked",
+        "Zero-Cloud Mode is active: remote model API requests are disabled."
+      );
+    }
+    if (this.modelRequestsUsed + 1 > this.limits.maxModelRequests) {
+      return this._trip(
+        "max_model_requests_exceeded",
+        `Model request ceiling reached (${this.limits.maxModelRequests} requests).`
+      );
+    }
+    const imgInc = Math.max(0, Math.floor(Number(images) || 0));
+    if (imgInc > 0 && this.imageEgressUsed + imgInc > this.limits.maxImageEgress) {
+      return this._trip(
+        "max_image_egress_exceeded",
+        `Image egress ceiling reached (${this.limits.maxImageEgress} image(s)).`
+      );
+    }
+    const tokInc = Math.max(0, Math.floor(Number(tokens) || 0));
+    if (tokInc > 0 && this.tokensUsed + tokInc > this.limits.maxAuthorizedTokens) {
+      return this._trip(
+        "max_authorized_tokens_exceeded",
+        `Authorized token budget reached (${this.limits.maxAuthorizedTokens} tokens).`
+      );
+    }
+    this.modelRequestsUsed += 1;
+    this.imageEgressUsed += imgInc;
+    this.tokensUsed += tokInc;
+    return {
+      allowed: true,
+      modelRequestsUsed: this.modelRequestsUsed,
+      imageEgressUsed: this.imageEgressUsed,
+      tokensUsed: this.tokensUsed,
+    };
+  }
+
+  consumeImageEgress(images = 1, { isRemote = true } = {}) {
+    const pre = this.checkCanContinue();
+    if (!pre.allowed) return pre;
+    if (this.zeroCloudMode && isRemote) {
+      return this._trip("zero_cloud_mode_blocked", "Zero-Cloud Mode is active: remote image egress is disabled.");
+    }
+    const inc = Math.max(1, Math.floor(Number(images) || 1));
+    if (this.imageEgressUsed + inc > this.limits.maxImageEgress) {
+      return this._trip(
+        "max_image_egress_exceeded",
+        `Image egress ceiling reached (${this.limits.maxImageEgress} image(s)).`
+      );
+    }
+    this.imageEgressUsed += inc;
+    return { allowed: true, imageEgressUsed: this.imageEgressUsed };
+  }
+
+  recordOutcome({
+    ok = true,
+    uncertain = false,
+    lostPermission = false,
+    unexpectedEffect = false,
+    interrupted = false,
+    detail = "",
+  } = {}) {
+    if (interrupted) {
+      return this._trip("user_interrupted", detail || "Stopped immediately on user interruption.");
+    }
+    if (lostPermission) {
+      return this._trip("lost_permissions", detail || "Stopped immediately because required permissions or Privacy Shield changed.");
+    }
+    if (unexpectedEffect) {
+      return this._trip("unexpected_external_effect", detail || "Stopped immediately due to an unexpected external window or UI change.");
+    }
+    if (uncertain) {
+      return this._trip("uncertain_outcome", detail || "Stopped safely because the action outcome was uncertain.");
+    }
+    if (ok) {
+      this.consecutiveFailures = 0;
+      return { allowed: !this.stopped };
+    }
+    this.consecutiveFailures += 1;
+    this.totalFailures += 1;
+    if (this.consecutiveFailures >= this.limits.maxConsecutiveFailures) {
+      return this._trip(
+        "max_consecutive_failures",
+        detail || `Stopped after ${this.consecutiveFailures} consecutive action failures.`
+      );
+    }
+    return { allowed: !this.stopped, consecutiveFailures: this.consecutiveFailures };
+  }
+
+  remaining() {
+    const elapsed = Math.max(0, this.now() - this.startedAt);
+    return {
+      actionsRemaining: Math.max(0, this.limits.maxActions - this.actionsUsed),
+      durationRemainingMs: Math.max(0, this.limits.maxDurationMs - elapsed),
+      failuresBeforeStop: Math.max(0, this.limits.maxConsecutiveFailures - this.consecutiveFailures),
+      modelRequestsRemaining: Math.max(0, this.limits.maxModelRequests - this.modelRequestsUsed),
+      imageEgressRemaining: Math.max(0, this.limits.maxImageEgress - this.imageEgressUsed),
+      tokensRemaining: Math.max(0, this.limits.maxAuthorizedTokens - this.tokensUsed),
+    };
+  }
+
+  status() {
+    return {
+      active: this.active && !this.stopped,
+      mode: this.mode,
+      zeroCloudMode: this.zeroCloudMode,
+      limits: { ...this.limits },
+      used: {
+        actions: this.actionsUsed,
+        durationMs: Math.max(0, this.now() - this.startedAt),
+        consecutiveFailures: this.consecutiveFailures,
+        totalFailures: this.totalFailures,
+        modelRequests: this.modelRequestsUsed,
+        imageEgress: this.imageEgressUsed,
+        tokens: this.tokensUsed,
+      },
+      remaining: this.remaining(),
+      stopped: this.stopped,
+      stopCode: this.stopCode,
+      stopReason: this.stopReason,
+    };
+  }
+}
+
+/**
+ * Upgrade 12: Validate a typed ActionEnvelope.
+ * Never permits incomplete, malformed, expired, or stale-revision proposals.
+ */
+function validateActionEnvelope(
+  envelope,
+  {
+    now = Date.now(),
+    minInstructionRevision = 1,
+    currentObservationVersion = null,
+    maxObservationLag = 5,
+    maxTtlMs = 120_000,
+  } = {}
+) {
+  const errors = [];
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    return { valid: false, reason: "malformed_envelope", errors: ["Envelope must be a JSON object"] };
+  }
+
+  const taskId = typeof envelope.taskId === "string" ? envelope.taskId.trim() : "";
+  const actionId = typeof envelope.actionId === "string" ? envelope.actionId.trim() : "";
+  if (!taskId) errors.push("taskId is required");
+  if (!actionId) errors.push("actionId is required");
+
+  const obsVer = Number(envelope.observationVersion);
+  if (!Number.isInteger(obsVer) || obsVer < 0) {
+    errors.push("observationVersion must be a non-negative integer");
+  } else if (
+    currentObservationVersion !== null &&
+    currentObservationVersion !== undefined &&
+    Number.isInteger(currentObservationVersion) &&
+    currentObservationVersion - obsVer > maxObservationLag
+  ) {
+    errors.push(`observationVersion ${obsVer} is stale (current ${currentObservationVersion})`);
+  }
+
+  const instrRev = Number(envelope.instructionRevision);
+  if (!Number.isInteger(instrRev) || instrRev < 1) {
+    errors.push("instructionRevision must be a positive integer");
+  } else if (instrRev < minInstructionRevision) {
+    errors.push(`instructionRevision ${instrRev} is obsolete (min ${minInstructionRevision})`);
+  }
+
+  const tgt = envelope.targetIdentity;
+  if (!tgt || typeof tgt !== "object" || Array.isArray(tgt)) {
+    errors.push("targetIdentity object is required");
+  } else {
+    if (!VALID_TARGET_KINDS.has(String(tgt.kind || ""))) {
+      errors.push(`targetIdentity.kind must be one of ${Array.from(VALID_TARGET_KINDS).join(", ")}`);
+    }
+    const hasLocator =
+      (typeof tgt.id === "string" && tgt.id.trim().length > 0) ||
+      (typeof tgt.id === "number" && Number.isFinite(tgt.id)) ||
+      (typeof tgt.label === "string" && tgt.label.trim().length > 0) ||
+      tgt.kind === "system" ||
+      (tgt.kind === "coords" && tgt.bounds && Number.isFinite(Number(tgt.bounds.x)) && Number.isFinite(Number(tgt.bounds.y)));
+    if (!hasLocator) {
+      errors.push("targetIdentity requires a non-empty id, label, or coordinates");
+    }
+  }
+
+  if (!envelope.params || typeof envelope.params !== "object" || Array.isArray(envelope.params)) {
+    errors.push("params object is required");
+  }
+
+  const riskClass = String(envelope.riskClass || "");
+  if (!VALID_RISK_CLASSES.has(riskClass)) {
+    errors.push(`riskClass must be one of ${Array.from(VALID_RISK_CLASSES).join(", ")}`);
+  }
+
+  const expiresAt = Number(envelope.expiresAt);
+  if (!Number.isFinite(expiresAt)) {
+    errors.push("expiresAt timestamp (ms) is required");
+  } else if (expiresAt <= now) {
+    errors.push("proposal has expired");
+  } else if (expiresAt > now + maxTtlMs) {
+    errors.push(`expiresAt exceeds maximum TTL (${maxTtlMs} ms)`);
+  }
+
+  const eff = envelope.expectedEffect;
+  const validEffect =
+    (typeof eff === "string" && eff.trim().length > 0) ||
+    (eff && typeof eff === "object" && !Array.isArray(eff) && typeof eff.kind === "string" && eff.kind.trim().length > 0);
+  if (!validEffect) {
+    errors.push("expectedEffect is required");
+  }
+
+  if (errors.length > 0) {
+    const isExpired = errors.includes("proposal has expired");
+    const isStale = errors.some((e) => e.includes("stale") || e.includes("obsolete"));
+    return {
+      valid: false,
+      reason: isExpired ? "expired_proposal" : isStale ? "stale_proposal" : "invalid_envelope",
+      errors,
+    };
+  }
+
+  return {
+    valid: true,
+    reason: null,
+    errors: [],
+    envelope: {
+      taskId,
+      actionId,
+      observationVersion: obsVer,
+      instructionRevision: instrRev,
+      targetIdentity: { ...tgt },
+      params: { ...envelope.params },
+      riskClass,
+      expiresAt,
+      expectedEffect: typeof eff === "string" ? eff.trim() : { ...eff },
+    },
+  };
+}
+
+/**
+ * Upgrade 12: Streamed NDJSON Action Proposal Accumulator.
+ * Buffers chunked tokens safely; never emits incomplete lines or malformed JSON fragments.
+ */
+class StreamedProposalAccumulator {
+  constructor({ maxBufferChars = 65_536, validatorOpts = {} } = {}) {
+    this.maxBufferChars = maxBufferChars;
+    this.validatorOpts = validatorOpts;
+    this.buffer = "";
+    this.emittedCount = 0;
+    this.rejectedCount = 0;
+    this.rejectedReasons = [];
+  }
+
+  pushChunk(chunkText, overrideOpts = {}) {
+    this.buffer += String(chunkText ?? "");
+    if (this.buffer.length > this.maxBufferChars) {
+      this.buffer = "";
+      this.rejectedCount++;
+      this.rejectedReasons.push("buffer_overflow");
+      return { validProposals: [], rejected: [{ reason: "buffer_overflow" }], hasPendingFragment: false };
+    }
+
+    const lines = this.buffer.split(/\r?\n/);
+    // Keep the trailing unterminated fragment in buffer until newline or flushFinal()
+    this.buffer = lines.pop() ?? "";
+
+    const validProposals = [];
+    const rejected = [];
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        this.rejectedCount++;
+        this.rejectedReasons.push("malformed_json");
+        rejected.push({ reason: "malformed_json", snippet: trimmed.slice(0, 80) });
+        continue;
+      }
+      const check = validateActionEnvelope(parsed, { ...this.validatorOpts, ...overrideOpts });
+      if (!check.valid) {
+        this.rejectedCount++;
+        this.rejectedReasons.push(check.reason);
+        rejected.push({ reason: check.reason, errors: check.errors });
+        continue;
+      }
+      this.emittedCount++;
+      validProposals.push(check.envelope);
+    }
+
+    return {
+      validProposals,
+      rejected,
+      hasPendingFragment: this.buffer.trim().length > 0,
+    };
+  }
+
+  /**
+   * Finalize stream: any remaining incomplete/unterminated JSON fragment in `buffer` is
+   * rejected rather than executed.
+   */
+  flushFinal(overrideOpts = {}) {
+    const rem = this.buffer.trim();
+    this.buffer = "";
+    if (!rem) {
+      return { validProposals: [], rejected: [] };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rem);
+    } catch {
+      this.rejectedCount++;
+      this.rejectedReasons.push("incomplete_stream_fragment");
+      return { validProposals: [], rejected: [{ reason: "incomplete_stream_fragment", snippet: rem.slice(0, 80) }] };
+    }
+    const check = validateActionEnvelope(parsed, { ...this.validatorOpts, ...overrideOpts });
+    if (!check.valid) {
+      this.rejectedCount++;
+      this.rejectedReasons.push(check.reason);
+      return { validProposals: [], rejected: [{ reason: check.reason, errors: check.errors }] };
+    }
+    this.emittedCount++;
+    return { validProposals: [check.envelope], rejected: [] };
+  }
+
+  reset() {
+    this.buffer = "";
+  }
+}
+
+/**
+ * Upgrade 11: Persistent Bounded RAM-Only Interactive Session Manager.
+ * Never persists sensitive session context to disk; discards all state on `endSession()`.
+ */
+class InteractiveSessionManager {
+  constructor({
+    maxCompletedActions = 32,
+    maxPendingActions = 24,
+    maxRevisions = 16,
+    maxVerifications = 24,
+    now = () => Date.now(),
+  } = {}) {
+    this.maxCompletedActions = maxCompletedActions;
+    this.maxPendingActions = maxPendingActions;
+    this.maxRevisions = maxRevisions;
+    this.maxVerifications = maxVerifications;
+    this.now = now;
+    this.generation = 1;
+    this.guard = new ContinuationGuard({ now });
+    this._initEmptyState("default");
+  }
+
+  _initEmptyState(sessionId = "default") {
+    this.state = {
+      sessionId: String(sessionId || "default"),
+      generation: this.generation,
+      active: false,
+      startedAt: null,
+      updatedAt: null,
+      goal: "",
+      currentContext: {
+        appName: "",
+        windowTitle: "",
+        hwnd: 0,
+        tabId: null,
+        tabTitle: "",
+        displayId: null,
+      },
+      currentObservation: {
+        version: 0,
+        stateId: "",
+        timestampMs: 0,
+      },
+      completedActions: [],
+      pendingActions: [],
+      instructionRevisions: [],
+      verificationResults: [],
+    };
+  }
+
+  startSession({
+    sessionId = `sess_${this.now().toString(36)}`,
+    goal = "",
+    tokenMode = "eco",
+    zeroCloudMode = false,
+    budgetOverrides = {},
+  } = {}) {
+    this.generation += 1;
+    this._initEmptyState(sessionId);
+    const ts = this.now();
+    this.state.active = true;
+    this.state.startedAt = ts;
+    this.state.updatedAt = ts;
+    this.state.goal = String(goal || "").slice(0, 300);
+    this.guard.reset({ tokenMode, zeroCloudMode, overrides: budgetOverrides });
+    return this.snapshot();
+  }
+
+  updateGoal(goal, { requestId = "", revision = 1, status = "final" } = {}) {
+    if (!this.state.active) {
+      this.startSession({ goal });
+    }
+    const cleanGoal = String(goal || "").slice(0, 300);
+    this.state.goal = cleanGoal;
+    this.state.updatedAt = this.now();
+    this.state.instructionRevisions.push({
+      requestId: String(requestId || `req_${this.state.instructionRevisions.length + 1}`),
+      revision: Math.max(1, Number(revision) || 1),
+      status: status === "partial" ? "partial" : "final",
+      summary: cleanGoal.slice(0, 120),
+      at: this.state.updatedAt,
+    });
+    while (this.state.instructionRevisions.length > this.maxRevisions) {
+      this.state.instructionRevisions.shift();
+    }
+    return this.snapshot();
+  }
+
+  updateObservation(obs = {}) {
+    const ts = this.now();
+    this.state.updatedAt = ts;
+    const version = Number.isInteger(obs.version)
+      ? obs.version
+      : this.state.currentObservation.version + 1;
+    const stateId = obs.stateId || computeStateId(obs);
+    this.state.currentObservation = {
+      version,
+      stateId: String(stateId || ""),
+      timestampMs: Number(obs.timestampMs) || ts,
+    };
+    if (obs.appName !== undefined || obs.foreground?.appName !== undefined) {
+      this.state.currentContext.appName = String(obs.appName ?? obs.foreground?.appName ?? "").slice(0, 80);
+    }
+    if (obs.windowTitle !== undefined || obs.foreground?.windowTitle !== undefined) {
+      this.state.currentContext.windowTitle = String(obs.windowTitle ?? obs.foreground?.windowTitle ?? "").slice(0, 140);
+    }
+    if (obs.hwnd !== undefined || obs.foreground?.hwnd !== undefined) {
+      this.state.currentContext.hwnd = Number(obs.hwnd ?? obs.foreground?.hwnd) || 0;
+    }
+    if (obs.tabId !== undefined || obs.dom?.tabId !== undefined) {
+      this.state.currentContext.tabId = obs.tabId ?? obs.dom?.tabId ?? null;
+    }
+    if (obs.tabTitle !== undefined || obs.dom?.title !== undefined) {
+      this.state.currentContext.tabTitle = String(obs.tabTitle ?? obs.dom?.title ?? "").slice(0, 140);
+    }
+    if (obs.displayId !== undefined) {
+      this.state.currentContext.displayId = obs.displayId;
+    }
+    return this.state.currentObservation;
+  }
+
+  enqueuePendingAction({ actionId, command, lockKeys = [] }) {
+    const id = String(actionId || `act_${this.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    if (this.state.pendingActions.length >= this.maxPendingActions) {
+      this.state.pendingActions.shift();
+    }
+    this.state.pendingActions.push({
+      actionId: id,
+      command: String(command || "").slice(0, 160),
+      lockKeys: Array.isArray(lockKeys) ? [...lockKeys] : [],
+      enqueuedAt: this.now(),
+    });
+    this.state.updatedAt = this.now();
+    return id;
+  }
+
+  completeAction({
+    actionId,
+    command = "",
+    lane = "L0",
+    ok = true,
+    elapsedMs = 0,
+    verified = null,
+    verifySignal = "local",
+    verifyDetail = "",
+  } = {}) {
+    const ts = this.now();
+    this.state.updatedAt = ts;
+    if (actionId) {
+      this.state.pendingActions = this.state.pendingActions.filter((p) => p.actionId !== actionId);
+    }
+    this.state.completedActions.push({
+      actionId: String(actionId || `act_${this.state.completedActions.length + 1}`),
+      command: String(command || "").slice(0, 160),
+      lane: String(lane || "L0"),
+      ok: Boolean(ok),
+      elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0)),
+      verified: verified === null ? Boolean(ok) : Boolean(verified),
+      completedAt: ts,
+    });
+    while (this.state.completedActions.length > this.maxCompletedActions) {
+      this.state.completedActions.shift();
+    }
+
+    if (verified !== null) {
+      this.state.verificationResults.push({
+        actionId: String(actionId || ""),
+        verified: Boolean(verified),
+        signal: String(verifySignal || "local"),
+        detail: String(verifyDetail || "").slice(0, 120),
+        at: ts,
+      });
+      while (this.state.verificationResults.length > this.maxVerifications) {
+        this.state.verificationResults.shift();
+      }
+    }
+  }
+
+  cancelPendingActions(reason = "cancelled") {
+    const dropped = this.state.pendingActions.length;
+    this.state.pendingActions = [];
+    this.state.updatedAt = this.now();
+    this.guard.recordOutcome({ interrupted: true, detail: `Cancelled (${reason})` });
+    return dropped;
+  }
+
+  /**
+   * Discard all sensitive RAM-only session context immediately when the session ends.
+   */
+  endSession(reason = "ended") {
+    this.generation += 1;
+    this._initEmptyState("default");
+    this.guard.active = false;
+    this.guard.stopped = true;
+    this.guard.stopCode = "session_ended";
+    this.guard.stopReason = reason;
+    return { ok: true, ended: true, generation: this.generation };
+  }
+
+  snapshot() {
+    return {
+      sessionId: this.state.sessionId,
+      generation: this.state.generation,
+      active: this.state.active,
+      startedAt: this.state.startedAt,
+      updatedAt: this.state.updatedAt,
+      goal: this.state.goal,
+      currentContext: { ...this.state.currentContext },
+      currentObservation: { ...this.state.currentObservation },
+      completedCount: this.state.completedActions.length,
+      pendingCount: this.state.pendingActions.length,
+      completedActions: this.state.completedActions.map((a) => ({ ...a })),
+      pendingActions: this.state.pendingActions.map((a) => ({ ...a })),
+      instructionRevisions: this.state.instructionRevisions.map((r) => ({ ...r })),
+      verificationResults: this.state.verificationResults.map((v) => ({ ...v })),
+      budget: this.guard.status(),
+    };
+  }
+}
+
+/**
+ * Upgrade 14: Local Multi-Step Planner & Mechanical Step Executor.
+ * Decomposes compound commands deterministically, executes & verifies mechanically
+ * with 0 model requests, and triggers replanning ONLY on an actual mismatch or unknown step.
+ */
+class LocalMultiStepPlanner {
+  constructor({ classify, workflows = null, sessionManager = null } = {}) {
+    this.classify = classify;
+    this.workflows = workflows;
+    this.sessionManager = sessionManager;
+  }
+
+  createPlan(rawGoal, { activeApp = "" } = {}) {
+    const cleanGoal = String(rawGoal || "").trim();
+    if (!cleanGoal) {
+      return { ok: false, error: "empty_goal", steps: [], requiresModelPlanner: false };
+    }
+
+    // 1) Tier 2: Check saved/compiled 0-token playbooks first
+    if (this.workflows && typeof this.workflows.match === "function") {
+      const wfMatch = this.workflows.match(cleanGoal);
+      if (wfMatch) {
+        const steps = wfMatch.resolvedSteps.map((cmd, idx) => {
+          const route = this.classify ? this.classify(cmd) : null;
+          return {
+            stepIndex: idx,
+            command: cmd,
+            route,
+            tier: INTELLIGENCE_TIERS.TIER_2_LOCAL_PLAYBOOK,
+            lockKeys: resolveResourceLocks(route, { activeApp, command: cmd }),
+            deterministic: Boolean(route && route.lane !== "L4"),
+          };
+        });
+        return {
+          ok: true,
+          origin: "playbook",
+          playbookName: wfMatch.workflow.name,
+          isMultiStep: steps.length > 1,
+          hasSequentialDependency: true,
+          requiresModelPlanner: false,
+          steps,
+        };
+      }
+    }
+
+    // 2) Tier 0/1/3: Deterministic multi-clause decomposition
+    const decomposed = decomposeCompoundInstruction(cleanGoal, {
+      classify: this.classify,
+      status: "final",
+    });
+
+    const steps = decomposed.clauses.map((c, idx) => {
+      const route = c.route;
+      const tier = classifyIntelligenceTier(route);
+      return {
+        stepIndex: idx,
+        command: c.text,
+        route,
+        tier,
+        safetyOk: Boolean(c.safety && c.safety.ok),
+        blockedReason: c.safety ? c.safety.blockedReason : null,
+        lockKeys: resolveResourceLocks(route, { activeApp, command: c.text }),
+        deterministic: Boolean(c.safety && c.safety.ok && route && route.lane !== "L4"),
+      };
+    });
+
+    const hasBlocked = steps.some((s) => !s.safetyOk);
+    const requiresModelPlanner = !hasBlocked && steps.some((s) => !s.route || s.route.lane === "L4");
+
+    return {
+      ok: !hasBlocked,
+      origin: "local_decomposition",
+      isMultiStep: steps.length > 1,
+      hasSequentialDependency: decomposed.hasSequentialDependency,
+      requiresModelPlanner,
+      blockedReason: hasBlocked ? steps.find((s) => !s.safetyOk)?.blockedReason : null,
+      steps,
+    };
+  }
+
+  /**
+   * Execute a local deterministic plan mechanically with per-step verification,
+   * ContinuationGuard enforcement, CancellationToken support, and auto-playbook recording.
+   */
+  async executePlan(
+    planOrGoal,
+    {
+      executeStep,
+      readState = null,
+      token = null,
+      zeroCloudMode = false,
+      tokenMode = "eco",
+      budgetOverrides = {},
+    } = {}
+  ) {
+    const plan =
+      typeof planOrGoal === "string" ? this.createPlan(planOrGoal) : planOrGoal;
+    if (!plan || !plan.ok) {
+      return {
+        ok: false,
+        error: (plan && (plan.blockedReason || plan.error)) || "invalid_plan",
+        stepsCompleted: 0,
+        modelRequests: 0,
+        results: [],
+      };
+    }
+
+    if (plan.requiresModelPlanner && zeroCloudMode) {
+      return {
+        ok: false,
+        error: "zero_cloud_mode_active",
+        zeroCloudBlocked: true,
+        needsReplan: false,
+        stepsCompleted: 0,
+        modelRequests: 0,
+        results: [],
+        reply:
+          "Zero-Cloud Mode is active: one or more steps cannot be resolved deterministically by local Windows/DOM lanes, and remote AI planning is disabled.",
+      };
+    }
+
+    const session = this.sessionManager || new InteractiveSessionManager();
+    if (!session.state.active) {
+      session.startSession({
+        goal: plan.steps.map((s) => s.command).join(" -> "),
+        tokenMode,
+        zeroCloudMode,
+        budgetOverrides,
+      });
+    }
+
+    const expectedGeneration = session.state.generation;
+    const stepResults = [];
+    let needsReplan = false;
+    let replanReason = null;
+
+    for (const step of plan.steps) {
+      if (token && token.cancelled) {
+        session.guard.recordOutcome({ interrupted: true, detail: token.reason || "cancelled" });
+        break;
+      }
+      if (session.state.generation !== expectedGeneration) {
+        return {
+          ok: false,
+          error: "session_generation_invalidated",
+          cancelled: true,
+          stepsCompleted: stepResults.filter((r) => r.ok).length,
+          modelRequests: session.guard.modelRequestsUsed,
+          results: stepResults,
+        };
+      }
+
+      if (!step.deterministic) {
+        needsReplan = true;
+        replanReason = `Step ${step.stepIndex + 1} ("${step.command}") requires visual planning`;
+        break;
+      }
+
+      const budgetCheck = session.guard.consumeAction(1);
+      if (!budgetCheck.allowed) {
+        return {
+          ok: false,
+          error: budgetCheck.code,
+          budgetStopped: true,
+          stopReason: budgetCheck.reason,
+          stepsCompleted: stepResults.filter((r) => r.ok).length,
+          modelRequests: session.guard.modelRequestsUsed,
+          results: stepResults,
+          reply: budgetCheck.reason,
+        };
+      }
+
+      const actionId = session.enqueuePendingAction({
+        command: step.command,
+        lockKeys: step.lockKeys,
+      });
+
+      const beforeState = typeof readState === "function" ? await readState().catch(() => null) : null;
+      if (beforeState) session.updateObservation(beforeState);
+
+      const t0 = Date.now();
+      const res = await executeStep(step, { actionId, token, beforeState });
+      const elapsedMs = Date.now() - t0;
+
+      // Re-check cancellation right after async execution so interrupted tasks cannot continue
+      if ((token && token.cancelled) || session.state.generation !== expectedGeneration) {
+        session.cancelPendingActions("interrupted_mid_plan");
+        return {
+          ok: false,
+          error: "cancelled",
+          cancelled: true,
+          stepsCompleted: stepResults.filter((r) => r.ok).length,
+          modelRequests: session.guard.modelRequestsUsed,
+          results: stepResults,
+        };
+      }
+
+      const afterState = typeof readState === "function" ? await readState().catch(() => null) : null;
+      if (afterState) session.updateObservation(afterState);
+
+      let verified = Boolean(res && res.ok);
+      if (verified && step.route && beforeState && afterState) {
+        if (step.route.kind === "focus_app") {
+          verified = verifyActionOutcome("switch_window", beforeState, afterState, { query: step.route.query }).verified;
+        } else if (step.route.kind === "browser_tabs_select") {
+          verified = verifyActionOutcome("select_tab", beforeState, afterState, step.route).verified;
+        }
+      }
+
+      session.completeAction({
+        actionId,
+        command: step.command,
+        lane: (res && res.lane) || (step.route && step.route.lane) || "L0",
+        ok: Boolean(res && res.ok),
+        elapsedMs,
+        verified,
+        verifySignal: afterState ? "state_diff" : "executor_ack",
+        verifyDetail: (res && (res.reply || res.error)) || "",
+      });
+
+      const outcomeCheck = session.guard.recordOutcome({
+        ok: Boolean(res && res.ok && verified),
+        uncertain: Boolean(res && res.uncertain),
+        lostPermission: Boolean(res && (res.error === "privacy_shielded" || res.error === "privacy_shield_paused")),
+        unexpectedEffect: Boolean(res && res.unexpectedEffect),
+      });
+
+      stepResults.push({
+        stepIndex: step.stepIndex,
+        command: step.command,
+        lane: (res && res.lane) || (step.route && step.route.lane) || "L0",
+        ok: Boolean(res && res.ok && verified),
+        verified,
+        elapsedMs,
+        result: res,
+      });
+
+      if (!res || !res.ok || !verified) {
+        needsReplan = !outcomeCheck.allowed ? false : true;
+        replanReason = (res && (res.error || res.reply)) || "local_verification_mismatch";
+        break;
+      }
+    }
+
+    const allSucceeded =
+      !needsReplan &&
+      stepResults.length === plan.steps.length &&
+      stepResults.every((r) => r.ok);
+
+    if (allSucceeded && plan.steps.length >= 2 && this.workflows && typeof this.workflows.noteCompletedCommand === "function") {
+      this.workflows.noteCompletedCommand(
+        plan.steps.map((s) => s.command),
+        { ok: true, lane: "L0" }
+      );
+    }
+
+    return {
+      ok: allSucceeded,
+      needsReplan,
+      replanReason,
+      stepsCompleted: stepResults.filter((r) => r.ok).length,
+      totalSteps: plan.steps.length,
+      modelRequests: session.guard.modelRequestsUsed,
+      budget: session.guard.status(),
+      results: stepResults,
+      reply: allSucceeded
+        ? `Completed ${stepResults.length} verified local step(s) (0 model requests).`
+        : replanReason || session.guard.stopReason || "Plan stopped before completion.",
+    };
+  }
+}
+
+module.exports = {
+  INTELLIGENCE_TIERS,
+  CONTINUATION_PRESETS,
+  classifyIntelligenceTier,
+  ContinuationGuard,
+  validateActionEnvelope,
+  StreamedProposalAccumulator,
+  InteractiveSessionManager,
+  LocalMultiStepPlanner,
+};

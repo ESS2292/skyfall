@@ -55,6 +55,11 @@ const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = requir
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
+const {
+  InteractiveSessionManager,
+  LocalMultiStepPlanner,
+  validateActionEnvelope,
+} = require("./agent-runtime");
 const { PreInvokeCoordinator } = require("./preinvoke-fast");
 const {
   HOST_INPUT_CAPABILITIES,
@@ -62,7 +67,7 @@ const {
   decomposeCompoundInstruction,
 } = require("./instruction-stream");
 const { classifyCommand, isRiskyControlName } = require("./router");
-const { YoloMode, resolveDecider, turboStatus } = require("./run-modes");
+const { YoloMode, resolveDecider, turboStatus, zeroCloudStatus } = require("./run-modes");
 const { shieldResult } = require("./injection-shield");
 const { applyCleanup, planCleanup, previewReply, undoLastCleanup } = require("./folder-organizer");
 const { CoachSession, buildNoteCommands, normalizeNotes } = require("./coach");
@@ -83,7 +88,7 @@ const { SecretRelayEngine } = require("./secret-relay");
 const { SettingsStore } = require("./secrets");
 const { checkShellCommand, executeConfirmedShell } = require("./shell-lane");
 const { resolveSpatialWindow, resolveMonitorWindowMove, listWindowsOnDisplay } = require("./spatial-windows");
-const { AppTaskQueue, resolveLockKey } = require("./task-queue");
+const { AppTaskQueue, createCancellationToken, resolveLockKey, resolveResourceLocks } = require("./task-queue");
 const {
   detectAllSubscriptions,
   findAgyBin,
@@ -186,6 +191,9 @@ let stopGeneration = 0;
 let pendingL4Metric = null;
 const preInvokeCoordinator = new PreInvokeCoordinator();
 const instructionStream = new InstructionStreamProcessor();
+const sessionManager = new InteractiveSessionManager();
+let localPlanner = null;
+let activeCancellationToken = null;
 // YOLO lives in memory only: every Skyfall launch starts back in Safety Mode.
 const yoloMode = new YoloMode();
 let coachSession = null;
@@ -675,9 +683,14 @@ function requestLocalApproval({ summary, appLabel = "Skyfall Local Guard", count
 
 function triggerHardStop(source = "escape") {
   stopGeneration++;
+  if (activeCancellationToken) {
+    activeCancellationToken.cancel(source);
+    activeCancellationToken = null;
+  }
   const released = executor ? executor.abort() : [];
   const cancelledQueued = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
   if (instructionStream) instructionStream.invalidateAll(source);
+  if (sessionManager) sessionManager.cancelPendingActions(source);
   isBusy = false;
   brainTaskActive = false;
   if (l4CapturePump) l4CapturePump.stop();
@@ -2115,6 +2128,19 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
   }
 
   // ---------- Lane 4: Escalate to Streaming Multi-Model Vision Brain ----------
+  if (cfg.zeroCloudMode && !sessionIsLocal) {
+    const msg = `Zero-Cloud Mode is on: local Windows UIA, OCR, playbooks, and Browser DOM couldn't resolve "${clean.slice(0, 80)}" deterministically, and all remote AI model requests are blocked.`;
+    sendBar({ type: "say", text: msg });
+    recordAndPushMetric({ lane: "L0", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "zero_cloud_mode_blocked" });
+    return {
+      ok: false,
+      lane: "L4",
+      error: "zero_cloud_mode_active",
+      zeroCloudBlocked: true,
+      modelRequests: 0,
+      reply: msg,
+    };
+  }
   if (!brain || !brain.verified) {
     return { ok: false, lane: "L4", error: "Skyfall is still connecting to your AI plan — try again in a second." };
   }
@@ -2546,10 +2572,16 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
     return { ok: false, error: `Invalid mode: ${mode}` };
   }
 
-  const lockKey = resolveLockKey(route, {
+  const lockKeys = resolveResourceLocks(route, {
     activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
     command,
   });
+  const lockKey = lockKeys[0] || resolveLockKey(route, {
+    activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+    command,
+  });
+  sessionManager.updateGoal(command);
+  const sessionActionId = sessionManager.enqueuePendingAction({ command, lockKeys });
 
   const runCore = async () => {
     const prevMode = activeMode;
@@ -2714,6 +2746,16 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           }
         }
         const elapsedMs = Date.now() - t0;
+        sessionManager.completeAction({
+          actionId: sessionActionId,
+          command,
+          lane: res?.lane || route?.lane || "L0",
+          ok: Boolean(res && res.ok),
+          elapsedMs,
+          verified: Boolean(res && res.ok),
+          verifySignal: res?.lane || route?.lane || "L0",
+          verifyDetail: replyText,
+        });
         return {
           ...res,
           mode: desiredMode,
@@ -2731,7 +2773,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
 
   // Compound steps acquire their own locks. Holding an outer lock can deadlock a child.
   if (appTaskQueue && splitCompoundCommand(command).length === 1) {
-    return appTaskQueue.enqueue({ lockKey, command, fn: runCore });
+    return appTaskQueue.enqueue({ lockKey, lockKeys, command, fn: runCore });
   }
   return runCore();
 }
@@ -2806,6 +2848,7 @@ function handleBridgeStatus() {
     runModes: runModesStatus(cfg),
     coach: coachSession ? coachSession.status() : { active: false },
     perception: perceptionEngine ? perceptionEngine.status() : null,
+    session: sessionManager ? sessionManager.snapshot() : null,
     inputCapabilities: HOST_INPUT_CAPABILITIES,
     displayTopology: computeDesktopTopology(getNormalizedDisplays()),
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
@@ -3412,7 +3455,12 @@ async function handleBridgeWatcher(body = {}) {
 // Run Modes: Turbo Decision + YOLO / Safety Mode
 // ---------------------------------------------------------------------------
 function runModesStatus(cfg = store.getAll()) {
-  return { turbo: turboStatus(cfg), yolo: yoloMode.status(), incognitoShield: cfg.incognitoShield !== false };
+  return {
+    turbo: turboStatus(cfg),
+    yolo: yoloMode.status(),
+    zeroCloud: zeroCloudStatus(cfg),
+    incognitoShield: cfg.incognitoShield !== false,
+  };
 }
 
 // Turbo Decision turns on by itself once a Gemini key is added (and off if it's removed).
@@ -3431,7 +3479,25 @@ async function handleBridgeModes(body = {}) {
   const action = String(body.action || "status").toLowerCase();
   if (action === "status") {
     const modes = runModesStatus();
-    return { ok: true, ...modes, reply: `${modes.turbo.reply} ${modes.yolo.reply}` };
+    return { ok: true, ...modes, reply: `${modes.zeroCloud.reply} ${modes.turbo.reply} ${modes.yolo.reply}` };
+  }
+  if (action === "zero_cloud_on" || action === "zero_cloud_off" || action === "set_zero_cloud") {
+    const on = action === "zero_cloud_on" ? true : action === "zero_cloud_off" ? false : Boolean(body.on);
+    const before = resolveDecider(store.getAll());
+    const cfg = store.update({ zeroCloudMode: on });
+    const restarting = restartBrainIfDeciderChanged(before);
+    const zeroCloud = zeroCloudStatus(cfg);
+    try {
+      if (auditLedger) auditLedger.append({ lane: "SYS", action: `zero_cloud:${on ? "on" : "off"}`, ok: true, detail: zeroCloud.mode });
+    } catch {}
+    sendOverlay({
+      kind: "ambient",
+      state: "done",
+      label: on ? "Zero-Cloud Mode on" : "Hybrid Mode on",
+      detail: on ? "Strict 100% local execution · 0 cloud calls" : "Local-first + budgeted AI fallback",
+      ttlMs: 2600,
+    });
+    return { ok: true, ...runModesStatus(cfg), restarting, reply: zeroCloud.reply };
   }
   if (action === "incognito_on" || action === "incognito_off") {
     const on = action === "incognito_on";
@@ -3728,6 +3794,75 @@ function handleBridgeAudit({ limit = 40 } = {}) {
     stats: auditLedger ? auditLedger.stats() : { persistedCount: 0 },
     visionBudget: visionBudget ? visionBudget.stats() : null,
   };
+}
+
+async function handleBridgeSession(body = {}) {
+  if (!localPlanner) {
+    localPlanner = new LocalMultiStepPlanner({
+      classify: classifyCommand,
+      workflows,
+      sessionManager,
+    });
+  }
+  const action = String(body.action || (body.method === "GET" ? "status" : "status")).toLowerCase();
+  if (action === "status") {
+    return { ok: true, ...sessionManager.snapshot() };
+  }
+  if (action === "start") {
+    const cfg = store.getAll();
+    const snap = sessionManager.startSession({
+      sessionId: body.sessionId,
+      goal: body.goal || "",
+      tokenMode: body.tokenMode || cfg.tokenMode || "eco",
+      zeroCloudMode: body.zeroCloudMode !== undefined ? Boolean(body.zeroCloudMode) : Boolean(cfg.zeroCloudMode),
+      budgetOverrides: body.budget || {},
+    });
+    return { ok: true, ...snap };
+  }
+  if (action === "end" || action === "reset") {
+    return sessionManager.endSession(body.reason || "user_ended");
+  }
+  if (action === "validate_envelope") {
+    const curObs = sessionManager.state.currentObservation;
+    return {
+      ok: true,
+      ...validateActionEnvelope(body.envelope, {
+        currentObservationVersion: curObs ? curObs.version : null,
+      }),
+    };
+  }
+  if (action === "plan") {
+    return {
+      ok: true,
+      ...localPlanner.createPlan(body.goal || body.command || "", {
+        activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+      }),
+    };
+  }
+  if (action === "execute_plan") {
+    if (manualShieldPaused) {
+      return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
+    }
+    const cfg = store.getAll();
+    const token = createCancellationToken();
+    activeCancellationToken = token;
+    try {
+      return await localPlanner.executePlan(body.goal || body.command || "", {
+        token,
+        zeroCloudMode: Boolean(cfg.zeroCloudMode),
+        tokenMode: cfg.tokenMode || "eco",
+        budgetOverrides: body.budget || {},
+        readState: async () => {
+          const r = await getUiaSnapshotFast(180).catch(() => null);
+          return (r && r.snapshot) || lastUiaSnapshot;
+        },
+        executeStep: (step) => handleBridgeDo({ command: step.command, mode: body.mode || null, allowDuplicate: true }),
+      });
+    } finally {
+      if (activeCancellationToken === token) activeCancellationToken = null;
+    }
+  }
+  return { ok: false, error: `Unknown session action: ${action}` };
 }
 
 async function handleBridgePerception(body = {}) {
@@ -5177,6 +5312,7 @@ app.whenReady().then(async () => {
     onCoach: handleBridgeCoach,
     onPerception: handleBridgePerception,
     onIngest: handleBridgeIngest,
+    onSession: handleBridgeSession,
   });
   try {
     await desktopBridge.start();
@@ -5228,6 +5364,7 @@ app.on("will-quit", async () => {
   if (routineScheduler) routineScheduler.stop();
   if (screenWatcher) screenWatcher.stopAll();
   if (perceptionEngine) perceptionEngine.stopSession();
+  if (sessionManager) sessionManager.endSession("app_quit");
   if (l4CapturePump) l4CapturePump.stop();
   if (executor) executor.abort();
   if (uia) uia.close();

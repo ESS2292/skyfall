@@ -47,6 +47,7 @@ const DEFAULT_SETTINGS = {
   statusPill: true,
   cursorSpeed: "fast", // "fast" | "deliberate"
   tokenMode: "eco", // "eco" | "balanced" | "max" — eco minimizes vision tokens with zero idle capture
+  zeroCloudMode: false, // true = strict local-only mode; never makes silent remote AI or remote decision API calls
 };
 
 class SettingsStore {

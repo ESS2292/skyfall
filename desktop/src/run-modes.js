@@ -36,9 +36,13 @@ function hasGeminiKey(cfg = {}) {
 
 /**
  * The decider spec the brain should run with, given saved settings.
- * Never hands the brain a Gemini decider without a key (that would just fail every check).
+ * Never hands the brain a Gemini decider without a key (that would just fail every check),
+ * and ALWAYS forces offline local decider when strict Zero-Cloud Mode is enabled.
  */
 function resolveDecider(cfg = {}) {
+  if (cfg && cfg.zeroCloudMode) {
+    return OFFLINE_DECIDER;
+  }
   const saved = String((cfg && cfg.decider) || "").trim() || OFFLINE_DECIDER;
   if (cfg && cfg.turboDecision) {
     return hasGeminiKey(cfg) ? TURBO_DECIDER : isTurboDeciderSpec(saved) ? OFFLINE_DECIDER : saved;
@@ -47,20 +51,46 @@ function resolveDecider(cfg = {}) {
   return saved;
 }
 
+function zeroCloudStatus(cfg = {}) {
+  const on = Boolean(cfg && cfg.zeroCloudMode);
+  return {
+    on,
+    mode: on ? "zero_cloud" : "hybrid",
+    allowsRemoteModels: !on,
+    allowsRemoteDecider: !on,
+    reply: on
+      ? "Zero-Cloud Mode is on — Skyfall executes strictly with local Windows UIA, OCR, playbooks, and Browser DOM (0 cloud model or remote decision requests)."
+      : "Zero-Cloud Mode is off — Skyfall runs locally first and escalates to budgeted AI only when local lanes cannot resolve a task.",
+  };
+}
+
 function turboStatus(cfg = {}) {
   const wanted = Boolean(cfg && cfg.turboDecision);
+  const zeroCloud = Boolean(cfg && cfg.zeroCloudMode);
   const keyReady = hasGeminiKey(cfg);
   const decider = resolveDecider(cfg);
   const active = isTurboDeciderSpec(decider);
   let reply;
-  if (active) {
-    reply = "Turbo Decision is on — quick screen checks use Gemini Decision 2 (~150 ms, 0 output tokens).";
+  if (zeroCloud) {
+    reply = "Turbo Decision is paused by Zero-Cloud Mode — all screen checks run offline with 0 remote API calls.";
+  } else if (active) {
+    reply = "Turbo Decision is on — quick screen checks use Gemini Decision 2 (~150 ms, 0 output tokens; remote input request counted separately).";
   } else if (wanted && !keyReady) {
     reply = "Turbo Decision needs a Gemini API key. Add one in Skyfall settings (free at aistudio.google.com), then it turns on automatically.";
   } else {
     reply = "Turbo Decision is off — quick screen checks use the built-in offline checker.";
   }
-  return { on: wanted, active, needsKey: wanted && !keyReady, keyReady, decider, model: active ? "gemini-decision-2" : null, reply };
+  return {
+    on: wanted,
+    active,
+    pausedByZeroCloud: Boolean(wanted && zeroCloud),
+    needsKey: !zeroCloud && wanted && !keyReady,
+    keyReady,
+    decider,
+    model: active ? "gemini-decision-2" : null,
+    remoteInference: active,
+    reply,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -180,4 +210,5 @@ module.exports = {
   isTurboDeciderSpec,
   resolveDecider,
   turboStatus,
+  zeroCloudStatus,
 };

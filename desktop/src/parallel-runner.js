@@ -12,7 +12,7 @@
  * foreground-exclusive steps strictly ordered so your physical mouse stays free.
  */
 
-const { AppTaskQueue, resolveLockKey } = require("./task-queue");
+const { AppTaskQueue, resolveLockKey, resolveResourceLocks } = require("./task-queue");
 const { decomposeCompoundInstruction } = require("./instruction-stream");
 
 const PARALLEL_SAFE_KINDS = new Set([
@@ -81,12 +81,14 @@ async function runParallelBatch(
 
   const annotated = list.map((command, index) => {
     const route = typeof classify === "function" ? classify(command) : null;
-    const lockKey = resolveLockKey(route, { activeApp, command });
+    const lockKeys = resolveResourceLocks(route, { activeApp, command });
+    const lockKey = lockKeys[0] || resolveLockKey(route, { activeApp, command });
     return {
       index,
       command,
       route,
       lockKey,
+      lockKeys,
       parallel: !forceSequential && isParallelSafeRoute(route),
     };
   });
@@ -101,10 +103,11 @@ async function runParallelBatch(
     parallelItems.map(async (item) => {
       const res = await queue.enqueue({
         lockKey: item.lockKey,
+        lockKeys: item.lockKeys,
         command: item.command,
         fn: () => executeOne(item.command, { mode, isBatchChild: true }),
       });
-      results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, parallel: true, ...res };
+      results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, lockKeys: item.lockKeys, parallel: true, ...res };
     })
   );
 

@@ -16,7 +16,10 @@
   - Added `desktop/src/instruction-stream.js` (`normalizeInstructionEvent`, `HOST_INPUT_CAPABILITIES`, `analyzeInstructionBoundary`, `decomposeCompoundInstruction`, `inspectClauseSafety`, `isEarlyExecutableClause`, `classifyCorrectionCommand`, `InstructionStreamProcessor`).
   - Upgraded `parallel-runner.js` (quote-aware multi-clause splitter + sequential prerequisite failure abort), `followup-memory.js` (`reversibility` & `markUndone`), `router.js` (`switch to <name> workspace` + live corrections), `preinvoke-fast.js` (compound & correction fast dispatch + Hook<->MCP cross-source dedup), `desktop-bridge.js` (`/v1/ingest`), and `main.js` (`executeLiveUndo`, `handleBridgeIngest`).
   - Verified with `phase17-realtime-instructions.test.js` + regression suites (49/49 passing, 0 model requests, 0 microphone contention).
-- [ ] **Phase 18 — Persistent Real-Time Agent Runtime (Upgrades 11–15)**
+- [x] **Phase 18 — Persistent Real-Time Agent Runtime (Upgrades 11–15)**
+  - Added `desktop/src/agent-runtime.js` (`InteractiveSessionManager`, `validateActionEnvelope`, `StreamedProposalAccumulator`, `LocalMultiStepPlanner`, `ContinuationGuard`, and 7-tier `INTELLIGENCE_TIERS`).
+  - Upgraded `task-queue.js` with multi-resource lock acquisition (`resolveResourceLocks`), `createCancellationToken`, deadlines, backpressure, and `idempotencyKey` duplicate suppression while preserving `<1 ms` Phase 12 queue overhead across 600 concurrent tasks.
+  - Added strict Section 4 **Zero-Cloud-Inference Mode** (`zeroCloudMode` in `secrets.js`, `run-modes.js`, `power-up-intents.js`, `main.js`, and `/v1/modes` + `/v1/session`), verified in `phase18-agent-runtime.test.js` (39/39 passing).
 - [ ] **Phase 19 — Advanced Native Windows Control (Upgrades 16–20)**
 - [ ] **Phase 20 — Real-Time Safety and Reliability (Upgrades 21–25)**
 - [ ] **Phase 21 — Live Interactive Experience (Upgrades 26–28)**

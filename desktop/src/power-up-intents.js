@@ -84,6 +84,18 @@ function classifyPowerUpCommand(rawText) {
   m = /^save shortcut(?:\s+(.+))?$/i.exec(text);
   if (m) return { lane: "L0", kind: "save_shortcut", name: m[1] || "" };
 
+  // ---- Zero-Cloud-Inference Mode (Section 4) ----
+  const zeroCloudWord = "(?:zero[\\s-]+cloud(?:\\s+inference)?|offline[\\s-]+only|strict[\\s-]+local)(?:\\s+mode)?";
+  if (new RegExp(`^(?:turn\\s+on|enable|start|activate|switch\\s+on|use)\\s+${zeroCloudWord}$|^${zeroCloudWord}\\s+on$`, "i").test(text)) {
+    return { lane: "L0", kind: "run_mode", mode: "zero_cloud", on: true };
+  }
+  if (new RegExp(`^(?:turn\\s+off|disable|stop|deactivate|switch\\s+off|exit|leave)\\s+${zeroCloudWord}$|^${zeroCloudWord}\\s+off$`, "i").test(text)) {
+    return { lane: "L0", kind: "run_mode", mode: "zero_cloud", on: false };
+  }
+  if (new RegExp(`^(?:is\\s+${zeroCloudWord}\\s+on|${zeroCloudWord}\\s+status)$`, "i").test(text)) {
+    return { lane: "L0", kind: "run_mode", mode: "zero_cloud", on: null };
+  }
+
   // ---- Turbo Decision ----
   const turboWord = "turbo(?:\\s+decision)?(?:\\s+mode)?";
   if (new RegExp(`^(?:turn\\s+on|enable|start|activate|switch\\s+on|use|go)\\s+${turboWord}$|^${turboWord}\\s+on$`, "i").test(text)) {
