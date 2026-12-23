@@ -48,18 +48,59 @@ function splitIntoIncrementalChunks(text, chunkSize = 24) {
 }
 
 class TextComposer {
-  constructor({ win32 = null, uia = null, extensionBridge = null, selfPid = process.pid } = {}) {
+  constructor({
+    win32 = null,
+    uia = null,
+    extensionBridge = null,
+    getShieldState = null,
+    getActiveTab = null,
+    selfPid = process.pid,
+  } = {}) {
     this.win32 = win32;
     this.uia = uia;
     this.extensionBridge = extensionBridge;
+    this.getShieldState = getShieldState;
+    this.getActiveTab = getActiveTab;
     this.selfPid = selfPid;
   }
 
   /**
-   * Verify the destination window/control before inserting text.
-   * Fails closed if target is Skyfall itself, a password field, or does not match `expectedTarget`.
+   * Verify the destination window, tab, control identity, editability, password status,
+   * and Privacy Shield before inserting each text chunk.
    */
-  async verifyDestination({ expectedApp = "", expectedHwnd = 0, sensitive = false } = {}) {
+  async verifyDestination({
+    expectedApp = "",
+    expectedHwnd = 0,
+    expectedElementId = "",
+    expectedTabId = null,
+    requireEditable = false,
+    sensitive = false,
+  } = {}) {
+    if (typeof this.getShieldState === "function") {
+      const shield = this.getShieldState();
+      if (shield && shield.shielded) {
+        return {
+          ok: false,
+          verified: false,
+          error: "privacy_shielded",
+          reply: `Blocked typing while Privacy Shield is active (${shield.reason || "protected window"}).`,
+        };
+      }
+    }
+
+    let liveTab = null;
+    if (expectedTabId !== null && expectedTabId !== undefined && typeof this.getActiveTab === "function") {
+      liveTab = await Promise.resolve(this.getActiveTab()).catch(() => null);
+      if (!liveTab || liveTab.tabId !== expectedTabId) {
+        return {
+          ok: false,
+          verified: false,
+          error: "destination_tab_mismatch",
+          reply: "Active browser tab changed during text composition; stopped safely.",
+        };
+      }
+    }
+
     if (!this.uia || typeof this.uia.focused !== "function") {
       if (sensitive) {
         return {
@@ -69,7 +110,7 @@ class TextComposer {
           reply: "Blocked inserting sensitive text because the destination window could not be verified.",
         };
       }
-      return { ok: true, verified: false };
+      return { ok: true, verified: false, tabId: liveTab ? liveTab.tabId : null };
     }
 
     let focusInfo = null;
@@ -106,12 +147,35 @@ class TextComposer {
       };
     }
 
+    if (requireEditable && focusInfo.focus && focusInfo.focus.isEditable === false) {
+      return {
+        ok: false,
+        verified: false,
+        error: "field_not_editable",
+        reply: "Focused control is not editable; stopped typing safely.",
+      };
+    }
+
     if (expectedHwnd && Number(focusInfo.hwnd || 0) !== Number(expectedHwnd)) {
       return {
         ok: false,
         verified: false,
         error: sensitive ? "unverified_sensitive_destination" : "destination_window_mismatch",
-        reply: `Destination window changed before typing (expected hwnd ${expectedHwnd}, saw ${focusInfo.hwnd || 0}).`,
+        reply: `Destination window changed during typing (expected hwnd ${expectedHwnd}, saw ${focusInfo.hwnd || 0}).`,
+      };
+    }
+
+    if (
+      expectedElementId &&
+      focusInfo.focus &&
+      focusInfo.focus.id &&
+      String(focusInfo.focus.id) !== String(expectedElementId)
+    ) {
+      return {
+        ok: false,
+        verified: false,
+        error: "focused_element_changed",
+        reply: "Focused field changed mid-typing; stopped before writing to a different control.",
       };
     }
 
@@ -144,6 +208,7 @@ class TextComposer {
       appName: focusInfo.appName || "",
       windowTitle: focusInfo.windowTitle || "",
       hwnd: Number(focusInfo.hwnd || 0),
+      tabId: liveTab ? liveTab.tabId : null,
       focusedControl: focusInfo.focus || null,
     };
   }
@@ -160,19 +225,26 @@ class TextComposer {
     clearFirst = false,
     expectedApp = "",
     expectedHwnd = 0,
+    expectedElementId = "",
+    expectedTabId = null,
+    requireEditable = true,
     allowSensitive = false,
     chunkSize = 24,
-    charDelayMs = 2,
+    charDelayMs = 16,
     token = null,
     shouldStop = null,
   } = {}) {
     const cleanMode = COMPOSITION_MODES.has(mode) ? mode : "literal_dictation";
     const fullCandidate = Array.isArray(chunks) ? chunks.join("") : String(text ?? replaceWith ?? "");
-    const isSensitive = !allowSensitive && containsSensitiveText(fullCandidate);
+    const containsSecret = containsSensitiveText(fullCandidate);
+    const isSensitive = !allowSensitive && containsSecret;
 
     const dest = await this.verifyDestination({
       expectedApp,
       expectedHwnd,
+      expectedElementId,
+      expectedTabId,
+      requireEditable,
       sensitive: isSensitive,
     });
     if (!dest.ok) {
@@ -186,6 +258,13 @@ class TextComposer {
         reply: dest.reply || dest.error,
       };
     }
+
+    // Bind exact target window, app, tab, and control identity across all subsequent chunks!
+    const boundHwnd = expectedHwnd || dest.hwnd || 0;
+    const boundApp = expectedApp || dest.appName || "";
+    const boundElementId =
+      expectedElementId || (dest.focusedControl && dest.focusedControl.id) || "";
+    const boundTabId = expectedTabId !== null && expectedTabId !== undefined ? expectedTabId : dest.tabId;
 
     const isStopped = () =>
       Boolean((token && token.cancelled) || (typeof shouldStop === "function" && shouldStop()));
@@ -208,48 +287,129 @@ class TextComposer {
         findText,
         replaceWith,
         clearFirst,
+        chunkSize,
         charDelayMs,
         isStopped,
         dest,
+        boundHwnd,
+        boundApp,
+        boundElementId,
+        boundTabId,
+        requireEditable,
+        containsSecret,
       });
     }
 
     // Modes 1-3: literal_dictation, user_supplied, ai_composed
+    // Sub-split any oversized piece inside `chunks` so long input sequences revalidate mid-sequence too!
+    const maxPiece = Math.max(1, Math.min(256, Number(chunkSize) || 24));
     const pieceList = Array.isArray(chunks)
-      ? chunks.map((c) => normalizeNewlines(c)).filter((c) => c.length > 0)
-      : splitIntoIncrementalChunks(text, chunkSize);
+      ? chunks.flatMap((c) => splitIntoIncrementalChunks(c, maxPiece))
+      : splitIntoIncrementalChunks(text, maxPiece);
 
+    if (clearFirst && pieceList.length > 0) {
+      const clearRes = await this._executeEditReplace({
+        findText: "",
+        replaceWith: "",
+        clearFirst: true,
+        chunkSize: maxPiece,
+        charDelayMs,
+        isStopped,
+        dest,
+        boundHwnd,
+        boundApp,
+        boundElementId,
+        boundTabId,
+        requireEditable,
+        containsSecret,
+      });
+      if (!clearRes.ok) return clearRes;
+    }
+
+    const totalExpectedChars = Array.from(pieceList.join("")).length;
     let insertedChars = 0;
     let insertedText = "";
     let interrupted = false;
+    let stopError = null;
+    let stopReply = null;
 
-    for (const piece of pieceList) {
+    for (let idx = 0; idx < pieceList.length; idx++) {
+      const piece = pieceList[idx];
       if (isStopped()) {
         interrupted = true;
+        stopError = "cancelled";
         break;
       }
+
+      // CRITICAL (Upgrade 18): Revalidate destination window, HWND, tab, field identity, editability,
+      // password status, and Privacy Shield BEFORE EVERY chunk (and mid-sequence on split long strings)!
+      if (idx > 0 || clearFirst) {
+        const chunkDest = await this.verifyDestination({
+          expectedApp: boundApp,
+          expectedHwnd: boundHwnd,
+          expectedElementId: boundElementId,
+          expectedTabId: boundTabId,
+          requireEditable,
+          sensitive: isSensitive,
+        });
+        if (!chunkDest.ok) {
+          interrupted = true;
+          stopError = chunkDest.error || "destination_changed_mid_typing";
+          stopReply = chunkDest.reply;
+          break;
+        }
+        if (isStopped()) {
+          interrupted = true;
+          stopError = "cancelled";
+          break;
+        }
+      }
+
       if (!this.win32 || typeof this.win32.typeText !== "function") {
         return {
           ok: false,
           mode: cleanMode,
           error: "win32_unavailable",
           insertedChars,
-          insertedText,
+          insertedText: containsSecret ? "[redacted]" : insertedText,
+          partialProgress: { insertedChars, remainingChars: Math.max(0, totalExpectedChars - insertedChars) },
           modelCalls: 0,
         };
       }
-      const typed = await this.win32.typeText(piece, {
-        charDelayMs,
-        shouldStop: isStopped,
-      });
+
+      let typed;
+      try {
+        typed = await this.win32.typeText(piece, {
+          charDelayMs,
+          shouldStop: isStopped,
+        });
+      } catch (osErr) {
+        return {
+          ok: false,
+          interrupted: true,
+          mode: cleanMode,
+          error: "os_input_error",
+          osError: String((osErr && osErr.message) || osErr),
+          insertedChars,
+          insertedText: containsSecret ? "[redacted]" : insertedText,
+          partialProgress: { insertedChars, remainingChars: Math.max(0, totalExpectedChars - insertedChars) },
+          modelCalls: 0,
+          reply: `OS input error after ${insertedChars} character(s): ${String((osErr && osErr.message) || osErr)}`,
+        };
+      }
+
       const pieceInserted =
         typed && typeof typed === "object" && typeof typed.insertedText === "string"
           ? typed.insertedText
-          : piece;
+          : typed && typed.ok === false
+            ? ""
+            : piece;
       insertedText += pieceInserted;
       insertedChars = Array.from(insertedText).length;
-      if (typed && typeof typed === "object" && typed.interrupted) {
+
+      if (typed && typeof typed === "object" && (typed.interrupted || typed.ok === false)) {
         interrupted = true;
+        stopError = (typed && typed.error) || "interrupted_while_composing";
         break;
       }
     }
@@ -257,45 +417,120 @@ class TextComposer {
     return {
       ok: !interrupted,
       interrupted,
-      cancelled: interrupted,
+      cancelled: stopError === "cancelled" || (interrupted && isStopped()),
       mode: cleanMode,
       insertedChars,
-      insertedText,
+      insertedText: containsSecret ? "[redacted]" : insertedText,
+      partialProgress: {
+        insertedChars,
+        totalExpectedChars,
+        remainingChars: Math.max(0, totalExpectedChars - insertedChars),
+      },
       destination: dest,
       modelCalls: 0,
-      error: interrupted ? "interrupted_while_composing" : undefined,
+      error: interrupted ? stopError || "interrupted_while_composing" : undefined,
       reply: interrupted
-        ? `Stopped typing after ${insertedChars} character(s).`
+        ? stopReply || `Stopped typing after ${insertedChars} of ${totalExpectedChars} character(s) (${stopError || "interrupted"}).`
         : `Inserted ${insertedChars} character(s) (${cleanMode.replace("_", " ")}).`,
     };
   }
 
-  async _executeEditReplace({ findText, replaceWith, clearFirst, charDelayMs, isStopped, dest }) {
+  async _executeEditReplace({
+    findText,
+    replaceWith,
+    clearFirst,
+    chunkSize = 24,
+    charDelayMs,
+    isStopped,
+    dest,
+    boundHwnd = 0,
+    boundApp = "",
+    boundElementId = "",
+    boundTabId = null,
+    requireEditable = true,
+    containsSecret = false,
+  }) {
     const replacement = normalizeNewlines(replaceWith);
     const needle = String(findText || "");
+    const secretInEdit = Boolean(containsSecret || containsSensitiveText(replacement) || containsSensitiveText(needle));
 
-    // Prefer UIA direct ValuePattern read+write on the focused Edit control when available!
+    if (isStopped()) {
+      return { ok: false, cancelled: true, mode: "edit_replace", error: "cancelled", insertedChars: 0, modelCalls: 0 };
+    }
+
+    // 1) Scoped native UIA ValuePattern read+write on the verified focused control!
     if (
       dest &&
       dest.focusedControl &&
-      typeof dest.focusedControl.value === "string" &&
-      needle &&
-      dest.focusedControl.value.includes(needle) &&
       this.uia &&
       typeof this.uia.setFocusedValue === "function"
     ) {
-      const updated = dest.focusedControl.value.split(needle).join(replacement);
-      const setRes = await this.uia.setFocusedValue({ text: updated, selfPid: this.selfPid }).catch(() => null);
-      if (setRes && setRes.ok) {
-        return {
-          ok: true,
-          mode: "edit_replace",
-          via: "uia-value",
-          insertedChars: Array.from(replacement).length,
-          insertedText: replacement,
-          modelCalls: 0,
-          reply: `Replaced "${needle}" with "${replacement}".`,
-        };
+      if (needle && typeof dest.focusedControl.value === "string") {
+        if (!dest.focusedControl.value.includes(needle)) {
+          return {
+            ok: false,
+            mode: "edit_replace",
+            error: "target_substring_not_found",
+            insertedChars: 0,
+            modelCalls: 0,
+            reply: "Target text to replace was not found in the focused field.",
+          };
+        }
+        const updated = dest.focusedControl.value.split(needle).join(replacement);
+        const setRes = await this.uia
+          .setFocusedValue({
+            text: updated,
+            expectedHwnd: boundHwnd,
+            expectedId: boundElementId,
+            selfPid: this.selfPid,
+          })
+          .catch(() => null);
+        if (setRes && setRes.ok && setRes.verified) {
+          return {
+            ok: true,
+            verified: true,
+            mode: "edit_replace",
+            via: "uia-focused-value",
+            insertedChars: Array.from(replacement).length,
+            insertedText: secretInEdit ? "[redacted]" : replacement,
+            modelCalls: 0,
+            reply: `Replaced text via native UIA (${Array.from(replacement).length} character(s)).`,
+          };
+        }
+        if (setRes && setRes.error && setRes.error !== "value_pattern_unavailable") {
+          return {
+            ok: false,
+            mode: "edit_replace",
+            error: setRes.error,
+            insertedChars: 0,
+            modelCalls: 0,
+            reply: `Blocked replacement (${setRes.error}).`,
+          };
+        }
+      } else if ((clearFirst || !needle) && dest.focusedControl.hasValuePattern) {
+        const setRes = await this.uia
+          .setFocusedValue({
+            text: replacement,
+            expectedHwnd: boundHwnd,
+            expectedId: boundElementId,
+            selfPid: this.selfPid,
+          })
+          .catch(() => null);
+        if (setRes && setRes.ok && setRes.verified) {
+          return {
+            ok: true,
+            verified: true,
+            mode: "edit_replace",
+            cleared: true,
+            via: "uia-focused-value",
+            insertedChars: Array.from(replacement).length,
+            insertedText: secretInEdit ? "[redacted]" : replacement,
+            modelCalls: 0,
+            reply: replacement
+              ? `Cleared field and inserted ${Array.from(replacement).length} character(s).`
+              : "Cleared focused text field.",
+          };
+        }
       }
     }
 
@@ -304,8 +539,29 @@ class TextComposer {
     }
 
     if (clearFirst || !needle) {
-      this.win32.pressChord("ctrl+a");
-      this.win32.pressChord("backspace");
+      const recheck = await this.verifyDestination({
+        expectedApp: boundApp,
+        expectedHwnd: boundHwnd,
+        expectedElementId: boundElementId,
+        expectedTabId: boundTabId,
+        requireEditable,
+      });
+      if (!recheck.ok) {
+        return { ok: false, mode: "edit_replace", error: recheck.error, insertedChars: 0, modelCalls: 0, reply: recheck.reply };
+      }
+      try {
+        this.win32.pressChord("ctrl+a");
+        this.win32.pressChord("backspace");
+      } catch (osErr) {
+        return {
+          ok: false,
+          mode: "edit_replace",
+          error: "os_input_error",
+          osError: String((osErr && osErr.message) || osErr),
+          insertedChars: 0,
+          modelCalls: 0,
+        };
+      }
       if (!replacement) {
         return {
           ok: true,
@@ -317,17 +573,25 @@ class TextComposer {
           reply: "Cleared focused text field.",
         };
       }
-      const typed = await this.win32.typeText(replacement, { charDelayMs, shouldStop: isStopped });
-      const insText = (typed && typed.insertedText) ?? replacement;
+      // Insert replacement via revalidated chunks so mid-replacement focus changes also abort safely!
+      const subRes = await this.compose({
+        mode: "user_supplied",
+        text: replacement,
+        expectedApp: boundApp,
+        expectedHwnd: boundHwnd,
+        expectedElementId: boundElementId,
+        expectedTabId: boundTabId,
+        requireEditable,
+        allowSensitive: true,
+        chunkSize,
+        charDelayMs,
+        shouldStop: isStopped,
+      });
       return {
-        ok: !(typed && typed.interrupted),
-        interrupted: Boolean(typed && typed.interrupted),
+        ...subRes,
         mode: "edit_replace",
         cleared: true,
-        insertedChars: Array.from(insText).length,
-        insertedText: insText,
-        modelCalls: 0,
-        reply: `Cleared field and inserted ${Array.from(insText).length} character(s).`,
+        insertedText: secretInEdit ? "[redacted]" : subRes.insertedText,
       };
     }
 
@@ -337,7 +601,7 @@ class TextComposer {
       error: "target_text_not_readable",
       insertedChars: 0,
       modelCalls: 0,
-      reply: `Couldn't read field contents to replace "${needle}" safely without overwriting unrelated text.`,
+      reply: "Couldn't read field contents to replace text safely without overwriting unrelated content.",
     };
   }
 }

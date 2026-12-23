@@ -19,6 +19,21 @@
 
 const { TextComposer, containsSensitiveText } = require("./text-composer");
 
+function countOccurrences(haystack, needle) {
+  const h = String(haystack ?? "");
+  const n = String(needle ?? "");
+  if (!n) return 0;
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = h.indexOf(n, pos);
+    if (idx === -1) break;
+    count++;
+    pos = idx + n.length;
+  }
+  return count;
+}
+
 class CrossAppWorkflowRunner {
   constructor({
     uia = null,
@@ -83,15 +98,23 @@ class CrossAppWorkflowRunner {
         if (f.focus.isPassword) {
           return { ok: false, error: "password_field_blocked", reply: "Blocked reading a password field." };
         }
-        const val = f.focus.value ?? f.focus.text ?? f.focus.title ?? "";
-        return { ok: true, value: String(val), via: "uia_focused", hwnd: f.hwnd, appName: f.appName };
+        if (source.expectedHwnd && Number(f.hwnd || 0) !== Number(source.expectedHwnd)) {
+          return { ok: false, error: "source_window_mismatch", reply: "Source window changed before reading value." };
+        }
+        const rawVal = f.focus.value !== undefined && f.focus.value !== null ? f.focus.value : f.focus.text;
+        if (rawVal === undefined || rawVal === null) {
+          return { ok: false, error: "source_readback_unavailable", reply: "Focused source control does not expose a readable value." };
+        }
+        return { ok: true, value: String(rawVal), via: "uia_focused", hwnd: f.hwnd, appName: f.appName };
       }
+      return { ok: false, error: "no_focused_source_control", reply: "No focused control found in source app." };
     }
 
-    // 5) Clipboard-preserving Ctrl+C selection read
+    // 5) Clipboard-preserving Ctrl+C selection read (never overwrites newer user clipboard changes!)
     if (source.kind === "selection_copy" && this.win32 && this.clipboard) {
       const priorClip = this.clipboard.readText();
-      const sentinel = `__SKYFALL_EMPTY_${Date.now()}__`;
+      const sentinel = `__SKYFALL_EMPTY_${Date.now()}_${Math.random().toString(36).slice(2, 7)}__`;
+      let copiedValue = null;
       try {
         this.clipboard.writeText(sentinel);
         if (source.selectAllFirst) {
@@ -104,10 +127,16 @@ class CrossAppWorkflowRunner {
         if (copied === sentinel) {
           return { ok: false, error: "no_selection_copied", reply: "Nothing was selected to copy in the source app." };
         }
+        copiedValue = copied;
         return { ok: true, value: copied, via: "clipboard_safe_copy" };
       } finally {
         try {
-          this.clipboard.writeText(priorClip || "");
+          const currentClip = this.clipboard.readText();
+          // Only restore priorClip if the clipboard still holds our sentinel or our temporary copied buffer.
+          // If the user copied something newer concurrently, preserve the user's newer clipboard!
+          if (currentClip === sentinel || (copiedValue !== null && currentClip === copiedValue)) {
+            this.clipboard.writeText(priorClip || "");
+          }
         } catch {}
       }
     }
@@ -212,13 +241,57 @@ class CrossAppWorkflowRunner {
       };
     }
 
-    // Step 4: Insert value via TextComposer (verifies destination window before typing)
+    // Step 3.5: Pre-insert destination field baseline snapshot (for strict field-identity & delta verification!)
+    let preReadback = null;
+    let preFocus = null;
+    let preElementId = destination.expectedElementId || "";
+    let preValue = null;
+    let hasPreFocusSnapshot = false;
+
+    if (verify && typeof destination.verifyReadback === "function" && destination.capturePreReadback !== false) {
+      try {
+        preReadback = await destination.verifyReadback("before");
+      } catch {
+        preReadback = null;
+      }
+    }
+    if (this.uia && typeof this.uia.focused === "function" && destFocus && destFocus.hwnd) {
+      preFocus = await this.uia.focused({ selfPid: this.selfPid }).catch(() => null);
+      if (preFocus && preFocus.ok) {
+        hasPreFocusSnapshot = true;
+        if (preFocus.isSelf) {
+          return { ok: false, stage: "verify_destination", error: "off_target_window", modelRequests: 0 };
+        }
+        if (preFocus.focus && preFocus.focus.isPassword) {
+          return { ok: false, stage: "verify_destination", error: "password_field_blocked", modelRequests: 0 };
+        }
+        if (preFocus.focus && preFocus.focus.isEditable === false) {
+          return { ok: false, stage: "verify_destination", error: "field_not_editable", modelRequests: 0 };
+        }
+        if (Number(preFocus.hwnd || 0) !== Number(destFocus.hwnd)) {
+          return { ok: false, stage: "verify_destination", error: "destination_window_mismatch", modelRequests: 0 };
+        }
+        if (!preElementId && preFocus.focus && preFocus.focus.id) {
+          preElementId = String(preFocus.focus.id);
+        }
+        if (preFocus.focus && typeof preFocus.focus.value === "string") {
+          preValue = preFocus.focus.value;
+        }
+      }
+    }
+
+    if (token && token.cancelled) {
+      return { ok: false, cancelled: true, error: "cancelled", modelRequests: 0 };
+    }
+
+    // Step 4: Insert value via TextComposer (revalidates destination window & field before every chunk)
     const insertRes = await this.textComposer.compose({
       mode: "user_supplied",
       text: finalValue,
       clearFirst: Boolean(destination.clearFirst),
       expectedApp: destination.app || (destFocus && destFocus.appName) || "",
       expectedHwnd: (destFocus && destFocus.hwnd) || 0,
+      expectedElementId: preElementId,
       allowSensitive: secretDetected, // already passed hard-gated explicit approval above
       token,
     });
@@ -226,6 +299,7 @@ class CrossAppWorkflowRunner {
     if (!insertRes || !insertRes.ok) {
       return {
         ok: false,
+        verified: false,
         stage: "insert_value",
         error: (insertRes && insertRes.error) || "insert_failed",
         insertedChars: (insertRes && insertRes.insertedChars) || 0,
@@ -234,44 +308,109 @@ class CrossAppWorkflowRunner {
       };
     }
 
-    // Step 5: Local Outcome Verification
-    let verified = true;
-    let verifyVia = "insert_ack";
-    if (verify && typeof destination.verifyReadback === "function") {
-      const observed = await destination.verifyReadback();
-      verified = typeof observed === "string" ? observed.includes(finalValue) : Boolean(observed);
-      verifyVia = "readback";
-    } else if (verify && this.uia && typeof this.uia.focused === "function" && destFocus && destFocus.hwnd) {
-      const postFocus = await this.uia.focused({ selfPid: this.selfPid }).catch(() => null);
-      if (postFocus && postFocus.ok) {
-        if (Number(postFocus.hwnd || 0) !== Number(destFocus.hwnd)) {
-          verified = false;
-          verifyVia = "hwnd_mismatch";
-        } else if (postFocus.focus && typeof postFocus.focus.value === "string" && postFocus.focus.value.length > 0) {
-          verified = postFocus.focus.value.includes(finalValue);
-          verifyVia = "uia_value_readback";
-        } else {
-          verified = true;
-          verifyVia = "uia_hwnd_confirmed";
+    // Step 5: Strict Local Delta Verification
+    // Empty, unavailable, unchanged, or wrong-field readback NEVER counts as verified!
+    let verified = !verify;
+    let verifyStatus = verify ? "unknown" : "acknowledged";
+    let verifyVia = verify ? "unverified" : "insert_ack";
+
+    const verifyDeltaString = (beforeStr, afterStr, clearFirst) => {
+      if (typeof afterStr !== "string") return { ok: false, reason: "readback_unavailable" };
+      if (finalValue.length > 0 && afterStr.length === 0) return { ok: false, reason: "empty_readback" };
+      if (finalValue.length === 0) {
+        const okEmpty = clearFirst ? afterStr.length === 0 : true;
+        return { ok: okEmpty, reason: okEmpty ? "verified_clear" : "not_cleared" };
+      }
+      if (!afterStr.includes(finalValue)) return { ok: false, reason: "value_missing_from_readback" };
+      if (typeof beforeStr === "string") {
+        if (clearFirst) {
+          return { ok: afterStr === finalValue, reason: afterStr === finalValue ? "verified_replace_delta" : "replace_mismatch" };
         }
+        const beforeCount = countOccurrences(beforeStr, finalValue);
+        const afterCount = countOccurrences(afterStr, finalValue);
+        if (afterStr === beforeStr || afterCount <= beforeCount) {
+          return { ok: false, reason: "value_unchanged" };
+        }
+        return { ok: true, reason: "verified_value_delta" };
+      }
+      return { ok: true, reason: "verified_readback" };
+    };
+
+    if (verify) {
+      if (typeof destination.verifyReadback === "function") {
+        const observed = await destination.verifyReadback("after");
+        if (typeof observed === "string") {
+          const check = verifyDeltaString(
+            typeof preReadback === "string" && destination.verifyReadback.length >= 1 ? preReadback : null,
+            observed,
+            Boolean(destination.clearFirst)
+          );
+          verified = check.ok;
+          verifyStatus = check.ok ? "verified" : "failed";
+          verifyVia = check.reason;
+        } else {
+          verified = false;
+          verifyStatus = "unknown";
+          verifyVia = "readback_unavailable";
+        }
+      } else if (this.uia && typeof this.uia.focused === "function" && destFocus && destFocus.hwnd) {
+        const postFocus = await this.uia.focused({ selfPid: this.selfPid }).catch(() => null);
+        if (!postFocus || !postFocus.ok) {
+          verified = false;
+          verifyStatus = "unknown";
+          verifyVia = "readback_unavailable";
+        } else if (Number(postFocus.hwnd || 0) !== Number(destFocus.hwnd)) {
+          verified = false;
+          verifyStatus = "failed";
+          verifyVia = "hwnd_mismatch";
+        } else if (
+          preElementId &&
+          postFocus.focus &&
+          postFocus.focus.id &&
+          String(postFocus.focus.id) !== preElementId
+        ) {
+          verified = false;
+          verifyStatus = "failed";
+          verifyVia = "wrong_field_focused";
+        } else if (!postFocus.focus || typeof postFocus.focus.value !== "string") {
+          verified = false;
+          verifyStatus = "unknown";
+          verifyVia = "readback_unavailable";
+        } else {
+          // Notice: if a mock `uia.focused` returns the same constant `{ value: "" }` before and after,
+          // `verifyDeltaString` catches BOTH `empty_readback` AND `value_unchanged`!
+          const check = verifyDeltaString(
+            hasPreFocusSnapshot ? preValue : null,
+            postFocus.focus.value,
+            Boolean(destination.clearFirst)
+          );
+          verified = check.ok;
+          verifyStatus = check.ok ? "verified" : "failed";
+          verifyVia = check.reason;
+        }
+      } else {
+        verified = false;
+        verifyStatus = "unknown";
+        verifyVia = "readback_unavailable";
       }
     }
 
     return {
       ok: verified,
       verified,
+      verifyStatus,
       verifyVia,
       sourceVia: readRes.via,
       destinationApp: (destFocus && destFocus.appName) || destination.app || "",
       insertedChars: insertRes.insertedChars,
-      secretRedacted: secretDetected,
-      // Never echo secret values in workflow results!
-      transferredPreview: secretDetected ? "[redacted]" : finalValue.slice(0, 80),
+      secretRedacted: true,
+      // Always redact transferred values in status/receipts so typed material never leaks into logs!
+      transferredPreview: "[redacted]",
       modelRequests: 0,
-      error: verified ? undefined : "verification_mismatch",
+      error: verified ? undefined : verifyVia || "verification_mismatch",
       reply: verified
         ? `Transferred ${insertRes.insertedChars} character(s) to ${destination.app || destination.tabQuery} (${verifyVia}, 0 tokens).`
-        : `Inserted text into ${destination.app || destination.tabQuery}, but post-insert verification could not confirm the result.`,
+        : `Inserted ${insertRes.insertedChars} character(s) into ${destination.app || destination.tabQuery}, but verification did not confirm the delta (${verifyVia}).`,
     };
   }
 }

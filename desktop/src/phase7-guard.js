@@ -26,7 +26,18 @@ const REDACT_RX =
 
 function redactAuditText(raw, maxLen = 120) {
   let s = String(raw || "");
-  s = s.replace(/^type\s+.+$/i, "type [redacted]");
+  s = s.replace(
+    /\b(replace)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)\s+with\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;]+)/gi,
+    "$1 [redacted] with [redacted]"
+  );
+  s = s.replace(
+    /\b(dom\s+fill)\s+(@?\d+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)\s+([^;]+)/gi,
+    "$1 $2 [redacted]"
+  );
+  s = s.replace(
+    /(^|(?:;|,|\band\b|\bthen\b)\s*)(type|dictate)\s+([^;]+?)(?=(?:\s+(?:and\s+then|then)\b|;|$))/gi,
+    "$1$2 [redacted]"
+  );
   s = s.replace(REDACT_RX, "[redacted]");
   return s.slice(0, maxLen);
 }

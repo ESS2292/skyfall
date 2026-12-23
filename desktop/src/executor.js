@@ -13,6 +13,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { intersectsPasswordRect, verifyBeforeAct } = require("./guard");
 const { BUILTIN_WIN_APPS, KNOWN_FOLDERS } = require("./customer-intents");
+const { splitIntoIncrementalChunks } = require("./text-composer");
 
 const DRAW_VERBS = new Set([
   "point",
@@ -599,30 +600,80 @@ class CommandExecutor {
 
     if (verb === "type") {
       const text = tokens[1] ? tokens[1].value : "";
-      const check = await verifyBeforeAct({
-        mode,
-        verb: "type",
-        expectedWindowId: this.lastWindowId,
-        passwordRects: this.lastPasswordRects,
-        uiaClient: this.uiaClient,
-        selfPid: this.selfPid,
-      });
-      if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
-      const typed = await this.win32.typeText(text, { shouldStop: () => this.aborted });
-      if (typed && typed.interrupted) {
-        return {
-          cmd_id: cmd.cmd_id,
-          ok: false,
-          at: this.clockNow(),
-          error: "interrupted",
-          observed: { via: "hid-events", insertedChars: typed.insertedChars },
-        };
+      const pieces = splitIntoIncrementalChunks(text, 24);
+      let insertedChars = 0;
+      let boundHwnd = 0;
+      let boundFocusId = "";
+      for (let i = 0; i < Math.max(1, pieces.length); i++) {
+        if (this.aborted) {
+          return {
+            cmd_id: cmd.cmd_id,
+            ok: false,
+            at: this.clockNow(),
+            error: "interrupted",
+            observed: { via: "hid-events", insertedChars },
+          };
+        }
+        const check = await verifyBeforeAct({
+          mode,
+          verb: "type",
+          expectedWindowId: this.lastWindowId,
+          passwordRects: this.lastPasswordRects,
+          uiaClient: this.uiaClient,
+          selfPid: this.selfPid,
+        });
+        if (!check.ok) {
+          return {
+            cmd_id: cmd.cmd_id,
+            ok: false,
+            at: this.clockNow(),
+            error: check.error,
+            observed: { via: "hid-events", insertedChars },
+          };
+        }
+        if (this.uiaClient && typeof this.uiaClient.focused === "function") {
+          const foc = await this.uiaClient.focused({ selfPid: this.selfPid }).catch(() => null);
+          if (foc && foc.ok) {
+            if (foc.isSelf) {
+              return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "off_target_window", observed: { via: "hid-events", insertedChars } };
+            }
+            if (foc.focus && foc.focus.isPassword) {
+              return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "password_field_blocked", observed: { via: "hid-events", insertedChars } };
+            }
+            if (foc.focus && foc.focus.isEditable === false) {
+              return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "field_not_editable", observed: { via: "hid-events", insertedChars } };
+            }
+            if (i === 0) {
+              boundHwnd = Number(foc.hwnd || 0);
+              boundFocusId = (foc.focus && foc.focus.id) || "";
+            } else {
+              if (boundHwnd && Number(foc.hwnd || 0) !== boundHwnd) {
+                return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "destination_window_mismatch", observed: { via: "hid-events", insertedChars } };
+              }
+              if (boundFocusId && foc.focus && foc.focus.id && String(foc.focus.id) !== String(boundFocusId)) {
+                return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "focused_element_changed", observed: { via: "hid-events", insertedChars } };
+              }
+            }
+          }
+        }
+        if (!pieces.length) break;
+        const typed = await this.win32.typeText(pieces[i], { shouldStop: () => this.aborted });
+        insertedChars += typed && typeof typed.insertedChars === "number" ? typed.insertedChars : Array.from(pieces[i]).length;
+        if (typed && (typed.interrupted || typed.ok === false)) {
+          return {
+            cmd_id: cmd.cmd_id,
+            ok: false,
+            at: this.clockNow(),
+            error: typed.error || "interrupted",
+            observed: { via: "hid-events", insertedChars },
+          };
+        }
       }
       return {
         cmd_id: cmd.cmd_id,
         ok: true,
         at: this.clockNow(),
-        observed: { via: "hid-events", insertedChars: typed ? typed.insertedChars : text.length },
+        observed: { via: "hid-events", insertedChars },
       };
     }
 

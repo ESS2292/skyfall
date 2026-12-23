@@ -63,8 +63,8 @@ const {
   HumanTakeoverDetector,
   redactActionSummary,
 } = require("./safety-engine");
-const { SemanticTargetResolver } = require("./semantic-targeting");
-const { TextComposer } = require("./text-composer");
+const { SemanticTargetResolver, makeTargetId } = require("./semantic-targeting");
+const { TextComposer, containsSensitiveText } = require("./text-composer");
 const { CrossAppWorkflowRunner } = require("./cross-app-workflow");
 const {
   InteractiveSessionManager,
@@ -1430,38 +1430,103 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     if (route.kind === "type_text") {
       if (activeMode === "guide" || activeMode === "dry-run") {
         const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
-        sendBar({ type: "say", text: `${modeWord}: would type "${route.text}"` });
-        recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: type` });
+        sendBar({ type: "say", text: `${modeWord}: would type ${Array.from(String(route.text || "")).length} character(s)` });
+        recordAndPushMetric({ lane: "L0", action: redactActionSummary(clean), ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: type` });
         return { ok: true, lane: "L0" };
       }
-      const escaped = route.text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      const res = await executor.executeOne({ cmd_id: `type_${Date.now()}`, line: `type "${escaped}"` }, activeMode);
-      sendBar({ type: "say", text: res.ok ? `Typed "${route.text.slice(0, 40)}" (${Date.now() - t0} ms)` : `Blocked typing: ${res.error}` });
-      recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: "type" });
-      if (res.ok && workflows) workflows.recordRecentAction(clean, { lane: "L0", ok: true });
-      return { ok: res.ok, lane: "L0", insertedChars: res.observed?.insertedChars };
+      const auth = actionAuthorizer.authorize({
+        lane: "L0",
+        route,
+        command: clean,
+        mode: activeMode,
+        driveConsent: Boolean(cfg.driveConsent),
+        confirmationsEnabled: cfg.confirmations !== false,
+        readOnlyScope: Boolean(readOnlyScope),
+        privacyShielded: getEffectiveShieldState().shielded,
+      });
+      if (!auth.allowed) {
+        sendBar({ type: "say", text: auth.reason });
+        return { ok: false, lane: "L0", error: auth.category, reply: auth.reason };
+      }
+      if (auth.requiresApproval) {
+        const approved = await requestLocalApproval({
+          summary: `Insert sensitive text (${Array.from(String(route.text || "")).length} characters, redacted) into focused field?`,
+          appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+          hardGate: Boolean(auth.hardGate),
+        });
+        if (!approved) {
+          sendBar({ type: "say", text: "Cancelled typing sensitive text." });
+          return { ok: false, lane: "L0", error: "denied" };
+        }
+      }
+      const compRes = await ensureTextComposer().compose({
+        mode: "user_supplied",
+        text: route.text || "",
+        allowSensitive: true,
+        chunkSize: 24,
+        shouldStop: () => Boolean(executor && executor.aborted),
+      });
+      const msg = compRes.ok
+        ? `Typed ${compRes.insertedChars} character(s) (${Date.now() - t0} ms)`
+        : `Blocked typing: ${compRes.reply || compRes.error}`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: redactActionSummary(clean), ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: "type" });
+      if (compRes.ok && workflows && !containsSensitiveText(route.text)) {
+        workflows.recordRecentAction(redactActionSummary(clean), { lane: "L0", ok: true });
+      }
+      return {
+        ok: Boolean(compRes.ok),
+        lane: "L0",
+        insertedChars: compRes.insertedChars,
+        partialProgress: compRes.partialProgress,
+        ...(compRes.error ? { error: compRes.error } : {}),
+        reply: msg,
+      };
     }
 
     if (route.kind === "compose_text") {
       if (activeMode === "guide" || activeMode === "dry-run") {
         const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
-        const msg = `${modeWord}: would ${route.mode === "edit_replace" ? "edit text field" : `dictate "${route.text}"`}`;
+        const msg = `${modeWord}: would ${route.mode === "edit_replace" ? "edit text field" : `dictate ${Array.from(String(route.text || "")).length} character(s)`}`;
         sendBar({ type: "say", text: msg });
         return { ok: true, lane: "L0", reply: msg };
       }
-      if (!textComposer) {
-        textComposer = new TextComposer({ win32, uia, extensionBridge, selfPid: process.pid });
+      const auth = actionAuthorizer.authorize({
+        lane: "L0",
+        route,
+        command: clean,
+        mode: activeMode,
+        driveConsent: Boolean(cfg.driveConsent),
+        confirmationsEnabled: cfg.confirmations !== false,
+        readOnlyScope: Boolean(readOnlyScope),
+        privacyShielded: getEffectiveShieldState().shielded,
+      });
+      if (!auth.allowed) {
+        sendBar({ type: "say", text: auth.reason });
+        return { ok: false, lane: "L0", error: auth.category, reply: auth.reason };
       }
-      const compRes = await textComposer.compose({
+      if (auth.requiresApproval) {
+        const approved = await requestLocalApproval({
+          summary: `Compose/edit sensitive text (${Array.from(String(route.text || route.replaceWith || "")).length} characters, redacted)?`,
+          appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+          hardGate: Boolean(auth.hardGate),
+        });
+        if (!approved) {
+          sendBar({ type: "say", text: "Cancelled composing sensitive text." });
+          return { ok: false, lane: "L0", error: "denied" };
+        }
+      }
+      const compRes = await ensureTextComposer().compose({
         mode: route.mode,
         text: route.text || "",
         findText: route.findText || "",
         replaceWith: route.replaceWith ?? "",
         clearFirst: Boolean(route.clearFirst),
+        allowSensitive: Boolean(auth.requiresApproval),
         shouldStop: () => Boolean(executor && executor.aborted),
       });
       sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
-      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: route.mode });
+      recordAndPushMetric({ lane: "L0", action: redactActionSummary(clean), ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: route.mode });
       return { ...compRes, lane: "L0" };
     }
 
@@ -2151,6 +2216,26 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
         sendBar({ type: "say", text: res.ok ? `Clicked "${top.title}" instantly (${Date.now() - t0} ms)` : `Couldn't click "${top.title}": ${res.error}` });
         recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: top.title });
+        if (res.ok && semanticResolver && lastUiaSnapshot && !top.isPassword) {
+          semanticResolver.rememberVerifiedTarget(
+            route.query,
+            {
+              targetId: makeTargetId("uia", lastUiaSnapshot.appName || "", top.role || "control", top.title || "", top.automationId || top.n),
+              label: top.title || "",
+              role: top.role || "control",
+              appName: lastUiaSnapshot.appName || "",
+              bounds: { x: top.x, y: top.y, w: top.w, h: top.h, cx: top.cx, cy: top.cy },
+              locator: { n: top.n, automationId: top.automationId || null },
+              stateVersion: perceptionEngine && perceptionEngine.newest() ? perceptionEngine.newest().version : 1,
+            },
+            {
+              appName: lastUiaSnapshot.appName || "",
+              hwnd: lastUiaSnapshot.hwnd || 0,
+              windowId: lastUiaSnapshot.windowId || "",
+              displayEpoch: perceptionEngine ? perceptionEngine.displayEpoch : 0,
+            }
+          );
+        }
         if (res.ok && atlasMemory && lastUiaSnapshot) {
           atlasMemory.rememberAppHint(lastUiaSnapshot.appName, route.query, top.title, { role: top.role });
         }
@@ -2180,70 +2265,84 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: res.ok, lane: "L1", stateId: preStateId };
       }
 
-      // Auto-fallback from L1 UIA to L2 Browser Companion Extension (first!) or CDP!
-      if (route.kind === "uia_click_named" && activeMode !== "guide" && activeMode !== "dry-run") {
-        if (extensionBridge && extensionBridge.isConnected()) {
-          try {
-            const extRes = await extensionBridge.request("dom.act", { action: "click", query: route.query });
-            if (extRes && extRes.ok) {
-              sendBar({ type: "say", text: `Clicked "${extRes.matchedName || route.query}" via Browser Companion (${Date.now() - t0} ms · 0 tokens)` });
-              recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${extRes.matchedName || route.query}${extRes.cacheHit ? " (cache)" : ""}` });
-              return { ok: true, lane: "L2" };
-            }
-          } catch {}
+      // 6-Tier Semantic Target Resolver fallback (DOM -> UIA -> OCR -> Fresh Prior Target -> Local Patch -> Budgeted Vision)
+      const semResolved = await handleBridgeTargeting({
+        query: route.query,
+        includeDom: Boolean(extensionBridge && extensionBridge.isConnected() && !readBlock()),
+        includeOcr: Boolean(uia && !privacyShieldState.shielded && !manualShieldPaused),
+        consequential: Boolean(route.risky),
+      });
+      if (semResolved && semResolved.ambiguous) {
+        sendBar({ type: "say", text: semResolved.reply });
+        recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "ambiguous_consequential_target" });
+        return { ok: false, lane: "L1", ambiguous: true, error: semResolved.error, reply: semResolved.reply };
+      }
+      if (semResolved && semResolved.ok && semResolved.bounds) {
+        const b = semResolved.bounds;
+        const laneUsed = semResolved.source === "dom" ? "L2" : semResolved.source === "ocr" ? "L1.5" : "L1";
+        if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
+          sendOverlay({ kind: "cursor", state: "working", x: b.cx, y: b.cy, ripple: true, label: `${semResolved.source.toUpperCase()}: "${semResolved.label}"` });
+          sendOverlay({ kind: "spotlight", rect: { x: b.x, y: b.y, w: b.w, h: b.h }, label: `"${semResolved.label}"` });
+          sendBar({ type: "say", text: `Highlighted "${semResolved.label}" via ${semResolved.source} (${Date.now() - t0} ms · 0 tokens).` });
+          recordAndPushMetric({ lane: laneUsed, action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Highlight "${semResolved.label}" (${semResolved.source})` });
+          return { ok: true, lane: laneUsed, target: semResolved };
         }
+        if (semResolved.source === "dom" && extensionBridge && extensionBridge.isConnected()) {
+          const extRes = await extensionBridge.request("dom.act", { action: "click", query: route.query }).catch(() => null);
+          if (extRes && extRes.ok) {
+            sendBar({ type: "say", text: `Clicked "${extRes.matchedName || semResolved.label}" via Browser Companion (${Date.now() - t0} ms · 0 tokens)` });
+            recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: extRes.matchedName || semResolved.label });
+            return { ok: true, lane: "L2", target: semResolved };
+          }
+        }
+        const authSem = actionAuthorizer.authorize({
+          lane: laneUsed,
+          route,
+          command: clean,
+          mode: activeMode,
+          driveConsent: Boolean(cfg.driveConsent),
+          targetLabel: semResolved.label || route.query,
+          appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+          confirmationsEnabled: cfg.confirmations !== false,
+          readOnlyScope: Boolean(readOnlyScope),
+          privacyShielded: getEffectiveShieldState().shielded,
+        });
+        if (!authSem.allowed) {
+          sendBar({ type: "say", text: authSem.reason });
+          return { ok: false, lane: laneUsed, error: authSem.category, reply: authSem.reason };
+        }
+        if (authSem.requiresApproval) {
+          const ok = await requestLocalApproval({
+            summary: `Click "${semResolved.label}" (${semResolved.source}) in ${(lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App"}`,
+            appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+            hardGate: Boolean(authSem.hardGate),
+          });
+          if (!ok) {
+            sendBar({ type: "say", text: `Cancelled clicking "${semResolved.label}".` });
+            return { ok: false, lane: laneUsed, error: "denied" };
+          }
+        }
+        if ((activeMode === "drive" || activeMode === "background") && !getEffectiveShieldState().shielded) {
+          if (activeMode === "drive" && !cfg.driveConsent) {
+            return { ok: false, lane: laneUsed, error: "drive_consent_required" };
+          }
+          await win32.borrowAndAct(b.cx, b.cy, (ix, iy) => win32.clickAt(ix, iy, route.button || "left", route.count || 1));
+          sendOverlay({ kind: "cursor", state: "working", x: b.cx, y: b.cy, ripple: true, label: `${semResolved.source.toUpperCase()}: "${semResolved.label}"` });
+          sendBar({ type: "say", text: `Clicked "${semResolved.label}" via ${semResolved.source} (${Date.now() - t0} ms · 0 tokens)` });
+          recordAndPushMetric({ lane: laneUsed, action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${semResolved.source}: "${semResolved.label}"` });
+          if (workflows) workflows.recordRecentAction(clean, { lane: laneUsed, ok: true });
+          return { ok: true, lane: laneUsed, target: semResolved };
+        }
+      }
+
+      // Secondary CDP fallback when Browser Companion is not loaded
+      if (route.kind === "uia_click_named" && activeMode !== "guide" && activeMode !== "dry-run") {
         try {
           const cdpRes = await actActiveTab(cfg.cdpPort || 9222, { action: "click", query: route.query }, cfg);
           if (cdpRes && cdpRes.ok) {
             sendBar({ type: "say", text: `Clicked "${cdpRes.matchedName || route.query}" in your browser (${Date.now() - t0} ms)` });
             recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: cdpRes.matchedName || route.query });
             return { ok: true, lane: "L2" };
-          }
-        } catch {}
-      }
-
-      // Lane 1.5: Built-in Windows WinRT OCR fallback (<40 ms, 0 tokens, 0 extra RAM) before escalating to L4 Vision Brain!
-      if (uia && !privacyShieldState.shielded && !manualShieldPaused) {
-        try {
-          const shot = await handleBridgeScreenshot();
-          if (shot && shot.ok && !shot.shielded && shot.jpegBase64) {
-            const d = activeDisplay || resolveCurrentDisplay();
-            const ocrRes = await uia.ocr({
-              jpegBase64: shot.jpegBase64,
-              query: route.query,
-              originX: d.originX,
-              originY: d.originY,
-              screenWidth: d.screenWidth,
-              screenHeight: d.screenHeight,
-            });
-            const oTop = ocrRes && ocrRes.ok && ocrRes.matches && ocrRes.matches[0];
-            if (oTop && oTop.score >= 72) {
-              if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
-                sendOverlay({ kind: "cursor", state: "working", x: oTop.cx, y: oTop.cy, ripple: true, label: `OCR: "${oTop.text}"` });
-                sendOverlay({ kind: "spotlight", rect: { x: oTop.x, y: oTop.y, w: oTop.w, h: oTop.h }, label: `OCR "${oTop.text}"` });
-                sendBar({ type: "say", text: `Highlighted "${oTop.text}" via Windows OCR (${Date.now() - t0} ms · 0 tokens).` });
-                recordAndPushMetric({ lane: "L1.5", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `OCR highlight "${oTop.text}"` });
-                return { ok: true, lane: "L1.5" };
-              }
-              if (route.risky && cfg.confirmations !== false) {
-                const ok = await requestLocalApproval({
-                  summary: `Click on-screen text "${oTop.text}" (Windows OCR) in ${(lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App"}`,
-                  appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
-                });
-                if (!ok) {
-                  sendBar({ type: "say", text: `Cancelled clicking "${oTop.text}".` });
-                  return { ok: false, lane: "L1.5", error: "denied" };
-                }
-              }
-              if (activeMode === "drive" && cfg.driveConsent && !getEffectiveShieldState().shielded) {
-                await win32.borrowAndAct(oTop.cx, oTop.cy, (ix, iy) => win32.clickAt(ix, iy, "left", 1));
-                sendOverlay({ kind: "cursor", state: "working", x: oTop.cx, y: oTop.cy, ripple: true, label: `OCR: "${oTop.text}"` });
-                sendBar({ type: "say", text: `Clicked "${oTop.text}" via Windows OCR (${Date.now() - t0} ms · 0 tokens)` });
-                recordAndPushMetric({ lane: "L1.5", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `OCR "${oTop.text}"` });
-                if (workflows) workflows.recordRecentAction(clean, { lane: "L1.5", ok: true });
-                return { ok: true, lane: "L1.5" };
-              }
-            }
           }
         } catch {}
       }
@@ -4245,6 +4344,27 @@ function handleBridgeAudit({ limit = 40 } = {}) {
   };
 }
 
+function ensureTextComposer() {
+  if (!textComposer) {
+    textComposer = new TextComposer({
+      win32,
+      uia,
+      extensionBridge,
+      getShieldState: () => getEffectiveShieldState(),
+      getActiveTab: async () => {
+        if (extensionBridge && extensionBridge.isConnected()) {
+          const res = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 1200).catch(() => null);
+          const active = res && res.ok && Array.isArray(res.tabs) ? res.tabs.find((t) => t.selected) : null;
+          if (active) return { tabId: active.id ?? active.index, title: active.title || "" };
+        }
+        return null;
+      },
+      selfPid: process.pid,
+    });
+  }
+  return textComposer;
+}
+
 async function handleBridgeTargeting(body = {}) {
   const query = String(body.query || "").trim();
   if (!query) return { ok: false, error: "query_required" };
@@ -4261,10 +4381,17 @@ async function handleBridgeTargeting(body = {}) {
   return semanticResolver.resolve(query, {
     domElements,
     uiaElements: (snap && snap.elements) || [],
+    ocrMatches: Array.isArray(body.ocrMatches) ? body.ocrMatches : [],
     fetchOcr: body.includeOcr ? async (q) => handleBridgeOcr({ query: q }) : null,
+    localPatchProbe: body.localPatchProbe || null,
     appName: (snap && snap.appName) || "",
+    hwnd: (snap && snap.hwnd) || 0,
+    windowId: (snap && snap.windowId) || "",
+    displayEpoch: perceptionEngine ? perceptionEngine.displayEpoch : 0,
+    invalidatedKeys: perceptionEngine ? perceptionEngine.invalidatedTargetKeys : null,
     windowBounds: snap && snap.frame ? snap.frame : null,
     stateVersion: perceptionEngine && perceptionEngine.newest() ? perceptionEngine.newest().version : 1,
+    consequential: body.consequential !== undefined ? Boolean(body.consequential) : null,
     zeroCloudMode: Boolean(cfg.zeroCloudMode),
   });
 }
@@ -4273,9 +4400,7 @@ async function handleBridgeCrossApp(body = {}) {
   if (manualShieldPaused) {
     return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
   }
-  if (!textComposer) {
-    textComposer = new TextComposer({ win32, uia, extensionBridge, selfPid: process.pid });
-  }
+  ensureTextComposer();
   if (!crossAppRunner) {
     crossAppRunner = new CrossAppWorkflowRunner({
       uia,

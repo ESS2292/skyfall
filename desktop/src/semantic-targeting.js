@@ -90,10 +90,14 @@ class SemanticTargetResolver {
     minConfidence = 0.72,
     ambiguityMargin = 0.08,
     maxPriorTargets = 64,
+    maxPriorAgeMs = 15000,
+    now = () => Date.now(),
   } = {}) {
     this.minConfidence = minConfidence;
     this.ambiguityMargin = ambiguityMargin;
     this.maxPriorTargets = maxPriorTargets;
+    this.maxPriorAgeMs = maxPriorAgeMs;
+    this.now = now;
     this.priorTargets = new Map(); // key `${appNorm}::${queryNorm}` -> verified target record
   }
 
@@ -101,7 +105,7 @@ class SemanticTargetResolver {
     return `${normalizeLabel(appName || "global")}::${normalizeLabel(query)}`;
   }
 
-  rememberVerifiedTarget(query, target, { appName = "" } = {}) {
+  rememberVerifiedTarget(query, target, { appName = "", hwnd = 0, windowId = "", displayEpoch = 0 } = {}) {
     if (!query || !target || !target.bounds) return;
     // Never cache password controls
     if (target.isPassword) return;
@@ -115,11 +119,22 @@ class SemanticTargetResolver {
       label: target.label || "",
       role: target.role || "",
       appName: appName || target.appName || "",
+      hwnd: Number(hwnd || target.hwnd || 0),
+      windowId: String(windowId || target.windowId || ""),
+      displayEpoch: Number(displayEpoch || 0),
       bounds: { ...target.bounds },
       locator: target.locator,
       stateVersion: target.stateVersion || 0,
-      savedAt: Date.now(),
+      savedAt: this.now(),
     });
+  }
+
+  invalidateWindow(hwnd) {
+    const h = Number(hwnd || 0);
+    if (!h) return;
+    for (const [k, v] of Array.from(this.priorTargets.entries())) {
+      if (v.hwnd && v.hwnd === h) this.priorTargets.delete(k);
+    }
   }
 
   invalidateApp(appName = "") {
@@ -169,6 +184,10 @@ class SemanticTargetResolver {
       fetchOcr = null,
       localPatchProbe = null, // { currentRgba, referenceRgba, width, height, candidateRects, maxMad }
       appName = "",
+      hwnd = 0,
+      windowId = "",
+      displayEpoch = 0,
+      invalidatedKeys = null, // Set of relocated/invalidated stable keys from SemanticPerceptionEngine
       windowBounds = null,
       stateVersion = 1,
       consequential = null,
@@ -215,7 +234,9 @@ class SemanticTargetResolver {
         const amb = this._checkAmbiguity(domHits, { consequential: isConsequential || isRiskyControlName(domHits[0].label) });
         if (amb) return amb;
         const chosen = domHits[0];
-        if (rememberOnMatch && chosen.bounds) this.rememberVerifiedTarget(query, chosen, { appName });
+        if (rememberOnMatch && chosen.bounds) {
+          this.rememberVerifiedTarget(query, chosen, { appName, hwnd, windowId, displayEpoch });
+        }
         return { ok: true, ...chosen, alternatives: domHits.slice(1, 5), modelRequests: 0 };
       }
     }
@@ -249,7 +270,9 @@ class SemanticTargetResolver {
         const amb = this._checkAmbiguity(uiaHits, { consequential: isConsequential || isRiskyControlName(uiaHits[0].label) });
         if (amb) return amb;
         const chosen = uiaHits[0];
-        if (rememberOnMatch && chosen.bounds) this.rememberVerifiedTarget(query, chosen, { appName });
+        if (rememberOnMatch && chosen.bounds) {
+          this.rememberVerifiedTarget(query, chosen, { appName, hwnd, windowId, displayEpoch });
+        }
         return { ok: true, ...chosen, alternatives: uiaHits.slice(1, 5), modelRequests: 0 };
       }
     }
@@ -295,37 +318,54 @@ class SemanticTargetResolver {
         const amb = this._checkAmbiguity(ocrHits, { consequential: isConsequential || isRiskyControlName(ocrHits[0].label) });
         if (amb) return amb;
         const chosen = ocrHits[0];
-        if (rememberOnMatch && chosen.bounds) this.rememberVerifiedTarget(query, chosen, { appName });
+        if (rememberOnMatch && chosen.bounds) {
+          this.rememberVerifiedTarget(query, chosen, { appName, hwnd, windowId, displayEpoch });
+        }
         return { ok: true, ...chosen, alternatives: ocrHits.slice(1, 5), modelRequests: 0 };
       }
     }
 
-    // ---------------- Tier 4: Previously Verified Target Identity ----------------
+    // ---------------- Tier 4: Fresh Previously Verified Target Identity ----------------
     if (!isConsequential) {
-      const prior = this.priorTargets.get(this._priorKey(appName, query));
+      const priorKey = this._priorKey(appName, query);
+      const prior = this.priorTargets.get(priorKey);
       if (prior && prior.bounds) {
-        const insideWindow =
-          !windowBounds ||
-          (prior.bounds.cx >= windowBounds.x &&
-            prior.bounds.cx <= windowBounds.x + windowBounds.w &&
-            prior.bounds.cy >= windowBounds.y &&
-            prior.bounds.cy <= windowBounds.y + windowBounds.h);
-        if (insideWindow) {
-          return {
-            ok: true,
-            targetId: prior.targetId,
-            tier: TIER_ORDER.PRIOR_TARGET,
-            source: "prior_target",
-            confidence: 0.75,
-            label: prior.label,
-            role: prior.role,
-            locator: prior.locator,
-            bounds: { ...prior.bounds },
-            appName: prior.appName,
-            stateVersion,
-            alternatives: [],
-            modelRequests: 0,
-          };
+        const expired = this.now() - (prior.savedAt || 0) > this.maxPriorAgeMs;
+        const hwndMismatch = Boolean(hwnd && prior.hwnd && Number(hwnd) !== Number(prior.hwnd));
+        const winIdMismatch = Boolean(windowId && prior.windowId && String(windowId) !== String(prior.windowId));
+        const dispMismatch = Boolean(displayEpoch && prior.displayEpoch && Number(displayEpoch) !== Number(prior.displayEpoch));
+        const relocated =
+          invalidatedKeys instanceof Set &&
+          (invalidatedKeys.has(`uia:${normalizeLabel(prior.role)}:${normalizeLabel(prior.label)}`) ||
+            (prior.locator && prior.locator.automationId && invalidatedKeys.has(`auto:${normalizeLabel(prior.locator.automationId)}`)));
+        if (expired || hwndMismatch || winIdMismatch || dispMismatch || relocated) {
+          this.priorTargets.delete(priorKey);
+        } else {
+          const insideWindow =
+            !windowBounds ||
+            (prior.bounds.cx >= windowBounds.x &&
+              prior.bounds.cx <= windowBounds.x + windowBounds.w &&
+              prior.bounds.cy >= windowBounds.y &&
+              prior.bounds.cy <= windowBounds.y + windowBounds.h);
+          if (insideWindow) {
+            return {
+              ok: true,
+              targetId: prior.targetId,
+              tier: TIER_ORDER.PRIOR_TARGET,
+              source: "prior_target",
+              confidence: 0.75,
+              label: prior.label,
+              role: prior.role,
+              locator: prior.locator,
+              bounds: { ...prior.bounds },
+              appName: prior.appName,
+              hwnd: prior.hwnd,
+              stateVersion,
+              alternatives: [],
+              modelRequests: 0,
+            };
+          }
+          this.priorTargets.delete(priorKey);
         }
       }
     }

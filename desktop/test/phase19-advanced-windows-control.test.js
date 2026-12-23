@@ -190,7 +190,11 @@ test("Upgrade 18: TextComposer separates literal dictation, AI chunked compositi
     focused: async () => focusedInfo,
     setFocusedValue: async ({ text }) => {
       setValueArg = text;
-      return { ok: true };
+      focusedInfo = {
+        ...focusedInfo,
+        focus: { ...focusedInfo.focus, value: text },
+      };
+      return { ok: true, verified: true, verifiedValue: text };
     },
   };
 
@@ -253,6 +257,74 @@ test("Upgrade 18: TextComposer separates literal dictation, AI chunked compositi
   });
   assert.equal(blockedMismatch.ok, false);
   assert.equal(blockedMismatch.error, "unverified_sensitive_destination");
+
+  // 5) Per-chunk revalidation MUST stop before chunk 2 if focus moves to a different HWND, element ID, or password field
+  let dynHwnd = 777;
+  let dynElemId = "edit_1";
+  const chunkLog = [];
+  const perChunkComposer = new TextComposer({
+    uia: {
+      focused: async () => ({
+        ok: true,
+        isSelf: false,
+        appName: "notepad",
+        hwnd: dynHwnd,
+        focus: { id: dynElemId, role: "Edit", isEditable: true, isPassword: dynHwnd === 888, value: "" },
+      }),
+    },
+    win32: {
+      typeText: async (piece) => {
+        chunkLog.push({ hwnd: dynHwnd, elem: dynElemId, piece });
+        // Simulate focus stolen to another window right after chunk 1
+        dynHwnd = 888;
+        dynElemId = "pwd_2";
+        return { ok: true, insertedChars: piece.length, insertedText: piece };
+      },
+    },
+    selfPid: 1,
+  });
+  const shiftedRes = await perChunkComposer.compose({
+    mode: "user_supplied",
+    chunks: ["first-chunk ", "second-chunk-MUST-NOT-TYPE"],
+    expectedHwnd: 777,
+    charDelayMs: 0,
+  });
+  assert.equal(shiftedRes.ok, false);
+  assert.equal(chunkLog.length, 1);
+  assert.equal(chunkLog[0].hwnd, 777);
+  assert.equal(shiftedRes.partialProgress.insertedChars, "first-chunk ".length);
+  assert.equal(shiftedRes.partialProgress.remainingChars, "second-chunk-MUST-NOT-TYPE".length);
+
+  // 6) OS input error reports exact partial progress cleanly without throwing
+  let osCalls = 0;
+  const errComposer = new TextComposer({
+    uia: {
+      focused: async () => ({
+        ok: true,
+        isSelf: false,
+        appName: "notepad",
+        hwnd: 777,
+        focus: { id: "edit_1", role: "Edit", isEditable: true, isPassword: false, value: "" },
+      }),
+    },
+    win32: {
+      typeText: async (piece) => {
+        osCalls++;
+        if (osCalls === 2) throw new Error("SendInput blocked by UIPI");
+        return { ok: true, insertedChars: piece.length, insertedText: piece };
+      },
+    },
+    selfPid: 1,
+  });
+  const osErrRes = await errComposer.compose({
+    mode: "literal_dictation",
+    chunks: ["abc", "def"],
+    charDelayMs: 0,
+  });
+  assert.equal(osErrRes.ok, false);
+  assert.equal(osErrRes.error, "os_input_error");
+  assert.equal(osErrRes.insertedChars, 3);
+  assert.equal(osErrRes.partialProgress.remainingChars, 3);
 });
 
 test("Upgrade 19: CrossAppWorkflowRunner executes 0-token read -> switch -> verify -> insert -> verify workflows and enforces secret-relay approval & clipboard restoration", async () => {
@@ -315,11 +387,76 @@ test("Upgrade 19: CrossAppWorkflowRunner executes 0-token read -> switch -> veri
   });
   assert.equal(okRun.ok, true);
   assert.equal(okRun.verified, true);
-  assert.equal(okRun.verifyVia, "uia_value_readback");
+  assert.equal(okRun.verifyVia, "verified_value_delta");
   assert.equal(okRun.insertedChars, "Order #94821".length);
   assert.equal(okRun.modelRequests, 0);
   assert.equal(clipText, "USER_ORIGINAL_CLIPBOARD", "User's prior clipboard MUST be restored cleanly");
   assert.equal(approvalPrompts.length, 0);
+
+  // 1b) Empty or unchanged destination readback MUST fail verification (even if pre-existing string already matched!)
+  const unchangedRunner = new CrossAppWorkflowRunner({
+    uia: {
+      focused: async () => ({
+        ok: true,
+        isSelf: false,
+        appName: "notepad",
+        hwnd: 202,
+        focus: { id: "e1", role: "Edit", isEditable: true, isPassword: false, value: "Order #94821" }, // stays unchanged!
+      }),
+    },
+    openOrFocusApp: async () => ({ ok: true, appName: "notepad", hwnd: 202 }),
+    textComposer: { compose: async () => ({ ok: true, insertedChars: 12 }) },
+    selfPid: 1,
+  });
+  const unchangedRun = await unchangedRunner.run({
+    source: { literalValue: "Order #94821" },
+    destination: { app: "notepad" },
+    verify: true,
+  });
+  assert.equal(unchangedRun.ok, false);
+  assert.equal(unchangedRun.verified, false);
+  assert.equal(unchangedRun.verifyVia, "value_unchanged");
+
+  // 1c) Concurrent newer user clipboard MUST NOT be overwritten during selection_copy cleanup
+  let liveClip = "PRIOR_CLIP";
+  const nonClobberRunner = new CrossAppWorkflowRunner({
+    clipboard: {
+      readText: () => liveClip,
+      writeText: (t) => {
+        liveClip = t;
+      },
+    },
+    win32: {
+      pressChord: (c) => {
+        if (c === "ctrl+c") {
+          // Suppose copy landed, and immediately before cleanup user copied something newer in another app
+          liveClip = "USER_NEWER_CLIP";
+        }
+      },
+    },
+    selfPid: 1,
+  });
+  let readIdx = 0;
+  nonClobberRunner.clipboard = {
+    readText: () => {
+      readIdx++;
+      if (readIdx === 1) return "PRIOR_CLIP";
+      if (readIdx === 2) {
+        // Right after our Ctrl+C read completes, the user copies something newer in another app:
+        liveClip = "USER_NEWER_CLIP";
+        return "COPIED_SOURCE";
+      }
+      return liveClip;
+    },
+    writeText: (t) => {
+      liveClip = t;
+    },
+  };
+  nonClobberRunner.win32 = { pressChord: () => {} };
+  const srcCopy = await nonClobberRunner.readSourceValue({ kind: "selection_copy" });
+  assert.equal(srcCopy.ok, true);
+  assert.equal(srcCopy.value, "COPIED_SOURCE");
+  assert.equal(liveClip, "USER_NEWER_CLIP", "Newer user clipboard change must never be clobbered");
 
   // 2) Secret value triggers mandatory hardGate approval and refuses transfer when denied
   const secretRun = await runner.run({
@@ -365,14 +502,50 @@ test("Upgrade 20: SemanticTargetResolver enforces strict 6-tier priority (DOM ->
   assert.equal(t3.ok, true);
   assert.equal(t3.tier, TIER_ORDER.OCR);
 
-  // 4) Tier 4 (Previously Verified Target) resolves non-consequential target when live trees miss temporarily
-  const t4 = await resolver.resolve("View", {
+  // 4) Tier 4 (Previously Verified Target) resolves non-consequential target when live trees miss temporarily,
+  //    and immediately invalidates on HWND mismatch, relocation, displayEpoch change, or expiry!
+  let fakeNow = 1000;
+  const timedResolver = new SemanticTargetResolver({ now: () => fakeNow, maxPriorAgeMs: 5000 });
+  await timedResolver.resolve("View", {
+    uiaElements: [{ n: 4, title: "View", role: "MenuItem", x: 40, y: 30, w: 60, h: 24 }],
+    appName: "notepad",
+    hwnd: 500,
+    windowId: "w_500",
+    displayEpoch: 1,
+  });
+  const t4 = await timedResolver.resolve("View", {
     uiaElements: [],
     appName: "notepad",
+    hwnd: 500,
+    windowId: "w_500",
+    displayEpoch: 1,
     windowBounds: { x: 0, y: 0, w: 800, h: 600 },
   });
   assert.equal(t4.ok, true);
   assert.equal(t4.tier, TIER_ORDER.PRIOR_TARGET);
+
+  // Different HWND must invalidate stale prior target!
+  const t4WrongWin = await timedResolver.resolve("View", {
+    uiaElements: [],
+    appName: "notepad",
+    hwnd: 999,
+    windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+  });
+  assert.equal(t4WrongWin.ok, false);
+
+  // Re-seed and verify relocation invalidation via `invalidatedKeys`
+  await timedResolver.resolve("View", {
+    uiaElements: [{ n: 4, title: "View", role: "MenuItem", x: 40, y: 30, w: 60, h: 24 }],
+    appName: "notepad",
+    hwnd: 500,
+  });
+  const t4Relocated = await timedResolver.resolve("View", {
+    uiaElements: [],
+    appName: "notepad",
+    hwnd: 500,
+    invalidatedKeys: new Set(["uia:menuitem:view"]),
+  });
+  assert.equal(t4Relocated.ok, false);
 
   // 5) Tier 5 (Local Image Patch) resolves matching visual icon patch at 0 cloud tokens
   const refRgba = Buffer.alloc(64 * 64 * 4, 180);
@@ -417,7 +590,250 @@ test("Upgrade 20: SemanticTargetResolver enforces strict 6-tier priority (DOM ->
   assert.equal(ambDelete.error, "ambiguous_consequential_target");
 });
 
-test("Phase 19 Live Windows Acceptance: real native UIA interactions across Antigravity, Settings, Calculator, Notepad, File Explorer, Chrome, Edge, and VS Code", async (t) => {
+test("Phase 19 Live Disposable WinForms Fixture: real Win32 pointer speed, hover, middle/right/double click, wheel scroll, interrupted drag release, Unicode typing, undo/redo, and scoped UIA ValuePattern edit/replace", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Live WinForms input fixture runs on win32 only");
+    return;
+  }
+  const uiaExe = resolveUiaExe();
+  assert.ok(uiaExe && fs.existsSync(uiaExe), "Compiled skyfall-uia.exe must exist");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-winforms-p19-"));
+  const statePath = path.join(tmpDir, "events.json");
+  const scriptPath = path.join(tmpDir, "fixture.ps1");
+  fs.writeFileSync(
+    scriptPath,
+    [
+      "Add-Type -AssemblyName System.Windows.Forms",
+      "Add-Type -AssemblyName System.Drawing",
+      `$stateFile = '${statePath.replace(/'/g, "''")}'`,
+      "$script:events = New-Object System.Collections.ArrayList",
+      "$f = New-Object Windows.Forms.Form",
+      "$f.Text = 'Skyfall Input Fixture'",
+      "$f.StartPosition = 'Manual'",
+      "$f.Location = New-Object Drawing.Point(140, 140)",
+      "$f.Size = New-Object Drawing.Size(460, 340)",
+      "$f.TopMost = $true",
+      "$tb = New-Object Windows.Forms.TextBox",
+      "$tb.AccessibleName = 'PrimaryEdit'",
+      "$tb.Location = New-Object Drawing.Point(20, 20)",
+      "$tb.Size = New-Object Drawing.Size(380, 28)",
+      "$tb.Text = 'Initial draft text'",
+      "$pwd = New-Object Windows.Forms.TextBox",
+      "$pwd.AccessibleName = 'SecretPin'",
+      "$pwd.UseSystemPasswordChar = $true",
+      "$pwd.Location = New-Object Drawing.Point(20, 65)",
+      "$pwd.Size = New-Object Drawing.Size(200, 28)",
+      "$pad = New-Object Windows.Forms.Button",
+      "$pad.AccessibleName = 'PointerTarget'",
+      "$pad.Text = 'Pointer Target'",
+      "$pad.FlatStyle = 'Flat'",
+      "$pad.Location = New-Object Drawing.Point(20, 115)",
+      "$pad.Size = New-Object Drawing.Size(260, 120)",
+      "function Save-State {",
+      "  $obj = @{ text = $tb.Text; pwdLen = $pwd.Text.Length; selLen = $tb.SelectionLength; events = @($script:events) }",
+      "  ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $stateFile -Encoding UTF8",
+      "}",
+      "$tb.add_TextChanged({ Save-State })",
+      "$tb.add_DoubleClick({ [void]$script:events.Add('double'); Save-State })",
+      "$pwd.add_TextChanged({ Save-State })",
+      "$pad.add_MouseEnter({ [void]$script:events.Add('hover'); Save-State })",
+      "$pad.add_MouseDown({ param($s,$e) [void]$script:events.Add('down:' + $e.Button); if ($e.Clicks -ge 2) { [void]$script:events.Add('double') }; Save-State })",
+      "$pad.add_MouseUp({ param($s,$e) [void]$script:events.Add('up:' + $e.Button); Save-State })",
+      "$pad.add_DoubleClick({ [void]$script:events.Add('double'); Save-State })",
+      "$f.add_MouseWheel({ param($s,$e) [void]$script:events.Add('wheel:' + $e.Delta); Save-State })",
+      "$pad.add_MouseWheel({ param($s,$e) [void]$script:events.Add('wheel:' + $e.Delta); Save-State })",
+      "$timer = New-Object Windows.Forms.Timer",
+      "$timer.Interval = 25000",
+      "$timer.add_Tick({ $f.Close() })",
+      "$f.Controls.AddRange(@($tb, $pwd, $pad))",
+      "$f.Show(); $f.Hide(); $f.Show(); $f.Activate(); $tb.Focus() | Out-Null; Save-State",
+      "$pScreen = $pad.PointToScreen((New-Object Drawing.Point(130, 60)))",
+      "$tScreen = $tb.PointToScreen((New-Object Drawing.Point(60, 14)))",
+      "$out = @{ hwnd = $f.Handle.ToInt64(); padX = $pScreen.X; padY = $pScreen.Y; tbX = $tScreen.X; tbY = $tScreen.Y }",
+      "[Console]::WriteLine(($out | ConvertTo-Json -Compress))",
+      "[Console]::Out.Flush()",
+      "$timer.Start()",
+      "[Windows.Forms.Application]::Run($f)",
+    ].join("\r\n"),
+    "utf8"
+  );
+
+  const uia = new UiaClient(uiaExe);
+  const win32 = createWin32Driver();
+  const originCursor = win32.getCursorPos();
+  let fixtureProc = null;
+  let fixtureMeta = null;
+
+  try {
+    fixtureProc = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Sta", "-File", scriptPath],
+      { stdio: ["ignore", "pipe", "pipe"], windowsHide: false }
+    );
+    fixtureMeta = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error(`WinForms fixture timed out: ${buf}`)), 9000);
+      fixtureProc.stdout.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const line = buf.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+        if (line) {
+          clearTimeout(timer);
+          resolve(JSON.parse(line.trim()));
+        }
+      });
+      fixtureProc.once("exit", (code) => {
+        clearTimeout(timer);
+        if (!buf.includes("{")) reject(new Error(`WinForms fixture exited early (${code})`));
+      });
+    });
+
+    await uia.moveWindow({ hwnd: fixtureMeta.hwnd, x: 180, y: 180, w: 480, h: 360, activate: true });
+    await uia.focusApp({ hwnd: fixtureMeta.hwnd, selfPid: process.pid });
+    await new Promise((r) => setTimeout(r, 180));
+    const fixSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: fixtureMeta.hwnd, maxElements: 30 });
+    const tbEl = (fixSnap.elements || []).find((e) => /primaryedit/i.test(String(e.title || ""))) || {
+      n: 1,
+      cx: fixtureMeta.tbX,
+      cy: fixtureMeta.tbY,
+    };
+    const padEl = (fixSnap.elements || []).find((e) => /pointertarget/i.test(String(e.title || ""))) || {
+      cx: fixtureMeta.padX,
+      cy: fixtureMeta.padY,
+    };
+    fixtureMeta.tbX = tbEl.cx;
+    fixtureMeta.tbY = tbEl.cy;
+    fixtureMeta.padX = padEl.cx;
+    fixtureMeta.padY = padEl.cy;
+
+    if (tbEl.n) {
+      await uia.act({ n: tbEl.n, action: "focus", windowId: fixSnap.windowId || "" });
+    }
+    win32.clickAt(fixtureMeta.tbX, fixtureMeta.tbY, "left", 1);
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 1) Native UIA scoped focused readback + setFocusedValue edit/replace
+    const composer = new TextComposer({ win32, uia, selfPid: process.pid });
+    const editRes = await composer.compose({
+      mode: "edit_replace",
+      findText: "draft",
+      replaceWith: "verified",
+      expectedHwnd: fixtureMeta.hwnd,
+    });
+    assert.equal(editRes.ok, true, `Expected edit_replace ok, got ${JSON.stringify(editRes)}`);
+    assert.equal(editRes.via, "uia-focused-value");
+
+    // 2) Real Win32 Unicode typing + clearFirst + undo/redo on focused PrimaryEdit
+    win32.clickAt(fixtureMeta.tbX, fixtureMeta.tbY, "left", 1);
+    await new Promise((r) => setTimeout(r, 60));
+    const uniRes = await composer.compose({
+      mode: "literal_dictation",
+      text: "Hi 🚀 Ω",
+      clearFirst: true,
+      expectedHwnd: fixtureMeta.hwnd,
+      charDelayMs: 16,
+    });
+    assert.equal(uniRes.ok, true, `Expected literal_dictation ok, got ${JSON.stringify(uniRes)}`);
+    await new Promise((r) => setTimeout(r, 120));
+    const readUni = await uia.focused({ selfPid: process.pid });
+    assert.equal(readUni.ok, true);
+    assert.equal(readUni.focus.value, "Hi 🚀 Ω");
+
+    // Undo (Ctrl+Z -> reverts "Hi 🚀 Ω" back to "") and Redo (Win32 Edit Ctrl+Z toggle -> restores "Hi 🚀 Ω")
+    win32.pressChord("ctrl+z");
+    await new Promise((r) => setTimeout(r, 80));
+    const afterUndo = await uia.focused({ selfPid: process.pid });
+    assert.equal(afterUndo.focus.value, "", "Ctrl+Z must undo typed Unicode text back to empty baseline");
+    win32.pressChord("ctrl+z");
+    await new Promise((r) => setTimeout(r, 80));
+    const afterRedo = await uia.focused({ selfPid: process.pid });
+    assert.equal(afterRedo.focus.value, "Hi 🚀 Ω", "Second Ctrl+Z on Win32 Edit control must redo back to 'Hi 🚀 Ω'");
+
+    // Key hold + guaranteed release + drag text selection on PrimaryEdit
+    win32.holdKey("shift", { maxHoldMs: 3000 });
+    assert.ok(win32.heldNames().length === 1);
+    win32.releaseKey("shift");
+    assert.equal(win32.heldNames().length, 0);
+    await win32.selectDrag(fixtureMeta.tbX - 30, fixtureMeta.tbY, fixtureMeta.tbX + 40, fixtureMeta.tbY, {
+      steps: 5,
+      stepDelayMs: 4,
+    });
+    win32.clickAt(fixtureMeta.tbX, fixtureMeta.tbY, "left", 2);
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 3) Real pointer speed ('fast' vs 'deliberate'), hover, right/middle/double click, precise wheel scroll, and interrupted drag release
+    win32.move(fixtureMeta.padX - 180, fixtureMeta.padY - 120);
+    const tFast = Date.now();
+    await win32.smoothMove(fixtureMeta.padX - 40, fixtureMeta.padY, { speed: "fast" });
+    const fastElapsed = Date.now() - tFast;
+    const tDelib = Date.now();
+    await win32.smoothMove(fixtureMeta.padX, fixtureMeta.padY, { speed: "deliberate" });
+    const delibElapsed = Date.now() - tDelib;
+    assert.ok(delibElapsed >= fastElapsed, "Deliberate cursor speed should take at least as long as fast speed");
+
+    await win32.hover(fixtureMeta.padX, fixtureMeta.padY, { speed: "fast", dwellMs: 35 });
+    win32.clickAt(fixtureMeta.padX, fixtureMeta.padY, "middle", 1);
+    await new Promise((r) => setTimeout(r, 40));
+    win32.clickAt(fixtureMeta.padX, fixtureMeta.padY, "right", 1);
+    await new Promise((r) => setTimeout(r, 40));
+    win32.scroll(0, 240);
+    win32.scroll(0, -60);
+    await new Promise((r) => setTimeout(r, 90));
+
+    // Interrupted drag MUST release mouse button and return cursor cleanly to drag origin (x1, y1)
+    const dragStartX = fixtureMeta.padX - 30;
+    const dragStartY = fixtureMeta.padY;
+    let stepCount = 0;
+    const dragInterrupted = await win32.drag(
+      dragStartX,
+      dragStartY,
+      fixtureMeta.padX + 90,
+      fixtureMeta.padY + 30,
+      {
+        steps: 10,
+        stepDelayMs: 6,
+        shouldStop: () => ++stepCount >= 3,
+      }
+    );
+    assert.equal(dragInterrupted.interrupted, true);
+    assert.equal(win32.isAgentMouseDown(), false, "Interrupted drag must immediately release held mouse button");
+    const postDragPos = win32.getCursorPos();
+    assert.ok(
+      Math.hypot(postDragPos.x - dragStartX, postDragPos.y - dragStartY) <= 4,
+      `Interrupted drag must restore drag origin (${dragStartX}, ${dragStartY}), got (${postDragPos.x}, ${postDragPos.y})`
+    );
+
+    // Verify password field blocks typing in live WinForms fixture!
+    const snap = await uia.snapshot({ selfPid: process.pid, targetHwnd: fixtureMeta.hwnd, maxElements: 30 });
+    assert.ok((snap.passwordRects || []).length >= 1, "WinForms password TextBox must be detected in passwordRects");
+
+    const stateJson = JSON.parse(fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, ""));
+    const evs = stateJson.events || [];
+    assert.ok(evs.includes("hover"), `Expected real WinForms MouseEnter hover event, got ${JSON.stringify(evs)}`);
+    assert.ok(evs.some((e) => e === "down:Middle"), `Expected Middle click event, got ${JSON.stringify(evs)}`);
+    assert.ok(evs.some((e) => e === "down:Right"), `Expected Right click event, got ${JSON.stringify(evs)}`);
+    assert.ok(evs.includes("double"), `Expected DoubleClick event, got ${JSON.stringify(evs)}`);
+    assert.ok(evs.some((e) => String(e).startsWith("wheel:")), `Expected MouseWheel event, got ${JSON.stringify(evs)}`);
+    assert.equal(stateJson.pwdLen, 0, "Password field must remain untouched (0 chars)");
+  } finally {
+    win32.releaseAll();
+    if (originCursor) win32.move(originCursor.x, originCursor.y);
+    if (fixtureMeta && fixtureMeta.hwnd) {
+      await uia.closeWindow({ hwnd: fixtureMeta.hwnd, selfPid: process.pid }).catch(() => {});
+    }
+    if (fixtureProc && fixtureProc.exitCode === null) {
+      try {
+        fixtureProc.kill();
+      } catch {}
+    }
+    uia.close();
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test("Phase 19 Live Windows Acceptance: real verified interactions across Antigravity, Settings, Calculator, Notepad, File Explorer, Chrome, Edge, and VS Code", async (t) => {
   if (process.platform !== "win32") {
     t.skip("Live Windows app integration test runs on win32 only");
     return;
@@ -431,6 +847,16 @@ test("Phase 19 Live Windows Acceptance: real native UIA interactions across Anti
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-p19-live-"));
   const noteFile = path.join(tmpDir, "skyfall-live-note.txt");
   fs.writeFileSync(noteFile, "Skyfall Phase 19 Live Test", "utf8");
+  const htmlFile = path.join(tmpDir, "skyfall-browser-fixture.html");
+  fs.writeFileSync(
+    htmlFile,
+    "<!doctype html><html><head><meta charset='utf-8'><title>Skyfall Browser Fixture Ready</title></head>" +
+      "<body><button id='go' onclick=\"document.title='Skyfall Browser Clicked'\">Verify Action</button></body></html>",
+    "utf8"
+  );
+  const htmlUrl = "file:///" + htmlFile.replace(/\\/g, "/");
+  const vscodeFile = path.join(tmpDir, "skyfall-vscode-fixture.md");
+  fs.writeFileSync(vscodeFile, "# Skyfall Disposable VS Code Fixture\n", "utf8");
 
   const beforeWinsRes = await uia.windows({ selfPid: process.pid, includeMinimized: true });
   assert.equal(beforeWinsRes.ok, true);
@@ -464,29 +890,50 @@ test("Phase 19 Live Windows Acceptance: real native UIA interactions across Anti
       assert.equal(resultsMatrix.antigravity.verified, true);
     }
 
-    // 2) Windows Settings (SystemSettings / ApplicationFrameHost)
+    // 2) Windows Settings (SystemSettings / ApplicationFrameHost) — require elementsCount > 0 AND real interaction!
     let settingsWin = (beforeWinsRes.windows || []).find(
       (w) => /systemsettings|applicationframehost/i.test(w.appName) && /settings/i.test(w.title)
     );
     if (!settingsWin) {
-      spawn("cmd.exe", ["/c", "start", "", "ms-settings:"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+      spawn("cmd.exe", ["/c", "start", "", "ms-settings:about"], { detached: true, stdio: "ignore", windowsHide: true }).unref();
       settingsWin = await waitForMatchingWindow({
         uia,
         selfPid: process.pid,
-        timeoutMs: 4000,
+        timeoutMs: 8000,
         matchFn: (w) => /settings/i.test(w.title) && !beforeHwnds.has(Number(w.hwnd)),
       });
       if (settingsWin) spawnedHwnds.push(settingsWin.hwnd);
     }
-    if (settingsWin) {
-      const setSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: settingsWin.hwnd, maxElements: 60 });
-      resultsMatrix.windowsSettings = {
-        verified: Boolean(setSnap && setSnap.ok),
-        hwnd: settingsWin.hwnd,
-        elementsCount: (setSnap && setSnap.elements && setSnap.elements.length) || 0,
-      };
-      assert.equal(resultsMatrix.windowsSettings.verified, true);
+    assert.ok(settingsWin, "Windows Settings window must open on Windows 11");
+    let setSnap = null;
+    const setDeadline = Date.now() + 8000;
+    while (Date.now() < setDeadline) {
+      setSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: settingsWin.hwnd, maxElements: 90 });
+      if (setSnap && setSnap.ok && Array.isArray(setSnap.elements) && setSnap.elements.length > 0) break;
+      await new Promise((r) => setTimeout(r, 250));
     }
+    const setElems = (setSnap && setSnap.elements) || [];
+    assert.ok(setElems.length > 0, `Windows Settings must expose >0 UIA controls (got ${setElems.length})`);
+    // Perform a safe, non-mutating interaction: focus the Settings search box or System navigation item
+    const searchBox = setElems.find((e) => /find a setting|search/i.test(String(e.title || "")) || /edit/i.test(String(e.role || "")));
+    let settingsActOk = false;
+    if (searchBox) {
+      const act = await uia.act({ n: searchBox.n, action: "focus", windowId: setSnap.windowId || "" });
+      settingsActOk = Boolean(act && act.ok);
+    } else {
+      const navItem = setElems.find((e) => /^(?:system|bluetooth|network|personalization)$/i.test(String(e.title || "").trim()));
+      if (navItem) {
+        const act = await uia.act({ n: navItem.n, action: "press", windowId: setSnap.windowId || "" });
+        settingsActOk = Boolean(act && act.ok);
+      }
+    }
+    resultsMatrix.windowsSettings = {
+      verified: Boolean(setElems.length > 0 && settingsActOk),
+      hwnd: settingsWin.hwnd,
+      elementsCount: setElems.length,
+      interactionVerified: settingsActOk,
+    };
+    assert.equal(resultsMatrix.windowsSettings.verified, true, "Windows Settings must have >0 controls and a verified UIA interaction");
 
     // 3) Calculator: launch, press real buttons via zero-mouse UIA InvokePattern (7 + 5 = 12), and verify result!
     const preCalcRes = await uia.windows({ selfPid: process.pid, includeMinimized: true });
@@ -550,7 +997,7 @@ test("Phase 19 Live Windows Acceptance: real native UIA interactions across Anti
       `Expected Calculator UIA display to read 12 after pressing 7 + 5 =, got "${resultsMatrix.calculator.displayTitle}"`
     );
 
-    // 4) Notepad: launch on temp file (windowsHide: false so Win32 nCmdShow is SW_SHOWNORMAL, not SW_HIDE!), verify window & UIA controls
+    // 4) Notepad: launch on disposable temp file, type verified text, save (Ctrl+S), and verify disposable file on disk!
     const preNoteRes = await uia.windows({ selfPid: process.pid, includeMinimized: true });
     const preNoteSet = new Set((preNoteRes.windows || []).map((w) => Number(w.hwnd)));
     const noteChild = spawn("notepad.exe", [noteFile], { detached: true, stdio: "ignore", windowsHide: false });
@@ -558,70 +1005,189 @@ test("Phase 19 Live Windows Acceptance: real native UIA interactions across Anti
     const noteWin = await waitForMatchingWindow({
       uia,
       selfPid: process.pid,
-      timeoutMs: 5000,
+      timeoutMs: 6000,
       matchFn: (w) => !preNoteSet.has(Number(w.hwnd)) && /notepad/i.test(`${w.appName} ${w.title}`),
     });
     assert.ok(noteWin, "Notepad window must launch and verify");
     spawnedHwnds.push(noteWin.hwnd);
+    await uia.moveWindow({ hwnd: noteWin.hwnd, x: 180, y: 180, w: 860, h: 560, activate: true });
+    await new Promise((r) => setTimeout(r, 250));
     const noteSnap = await snapshotWithWarmup(noteWin.hwnd, 60);
+    await uia.focusApp({ hwnd: noteWin.hwnd, selfPid: process.pid });
+    await new Promise((r) => setTimeout(r, 150));
+    const liveWin32 = createWin32Driver();
+    const noteOriginCursor = liveWin32.getCursorPos();
+    const noteEdit =
+      (noteSnap.elements || []).find(
+        (e) => (/field|document|edit/i.test(String(e.role || "")) || /text editor/i.test(String(e.title || ""))) && e.w > 80 && e.h > 40
+      ) ||
+      (noteSnap.frame
+        ? { cx: Math.round(noteSnap.frame.x + noteSnap.frame.w / 2), cy: Math.round(noteSnap.frame.y + noteSnap.frame.h / 2) }
+        : null);
+    let notepadEditVerified = false;
+    if (noteEdit && Number.isFinite(noteEdit.cx)) {
+      if (noteEdit.n) {
+        await uia.act({ n: noteEdit.n, action: "focus", windowId: noteSnap.windowId || "" }).catch(() => {});
+      }
+      liveWin32.clickAt(noteEdit.cx, noteEdit.cy, "left", 1);
+      await new Promise((r) => setTimeout(r, 120));
+      await liveWin32.typeText(" [Verified]", { charDelayMs: 16 });
+      await new Promise((r) => setTimeout(r, 80));
+      liveWin32.pressChord("ctrl+s");
+      const saveDeadline = Date.now() + 2500;
+      while (Date.now() < saveDeadline) {
+        const diskText = fs.readFileSync(noteFile, "utf8");
+        if (diskText.includes("[Verified]")) {
+          notepadEditVerified = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 90));
+      }
+      if (noteOriginCursor) liveWin32.move(noteOriginCursor.x, noteOriginCursor.y);
+    }
     resultsMatrix.notepad = {
-      verified: Boolean(noteSnap && noteSnap.ok && (noteSnap.elements || []).length > 0),
+      verified: Boolean(noteSnap && noteSnap.ok && (noteSnap.elements || []).length > 0 && notepadEditVerified),
       title: noteWin.title,
       elementsCount: (noteSnap.elements || []).length,
+      interactionVerified: notepadEditVerified,
     };
-    assert.equal(resultsMatrix.notepad.verified, true);
+    assert.equal(resultsMatrix.notepad.verified, true, `Notepad disposable edit must verify on disk (${fs.readFileSync(noteFile, "utf8")})`);
 
-    // 5) Windows File Explorer: open temp folder & verify real Explorer window + UIA items via targetHwnd
+    // 5) Windows File Explorer: open disposable temp folder & verify real Explorer window + disposable file item in UIA
     const preExpRes = await uia.windows({ selfPid: process.pid, includeMinimized: true });
     const preExpSet = new Set((preExpRes.windows || []).map((w) => Number(w.hwnd)));
     spawn("explorer.exe", [tmpDir], { detached: true, stdio: "ignore", windowsHide: false }).unref();
     const expWin = await waitForMatchingWindow({
       uia,
       selfPid: process.pid,
-      timeoutMs: 5000,
+      timeoutMs: 6500,
       matchFn: (w) => !preExpSet.has(Number(w.hwnd)) && /explorer/i.test(w.appName),
     });
     assert.ok(expWin, "File Explorer window must open on temp directory");
     spawnedHwnds.push(expWin.hwnd);
-    const expSnap = await snapshotWithWarmup(expWin.hwnd, 60);
+    let expSnap = null;
+    let expItem = null;
+    const expDeadline = Date.now() + 4500;
+    while (Date.now() < expDeadline) {
+      expSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: expWin.hwnd, maxElements: 90 });
+      expItem = ((expSnap && expSnap.elements) || []).find((e) =>
+        /skyfall-(?:live-note|browser-fixture|vscode-fixture)/i.test(String(e.title || ""))
+      );
+      if (expItem) break;
+      await new Promise((r) => setTimeout(r, 220));
+    }
+    let expActOk = false;
+    if (expItem) {
+      const act = await uia.act({ n: expItem.n, action: "focus", windowId: expSnap.windowId || "" });
+      expActOk = Boolean(act && act.ok);
+    }
     resultsMatrix.fileExplorer = {
-      verified: Boolean(expSnap && expSnap.ok && (expSnap.elements || []).length > 0),
-      title: expWin.title,
-      elementsCount: (expSnap.elements || []).length,
+      verified: Boolean(expSnap && expSnap.ok && (expSnap.elements || []).length > 0 && expItem && expActOk),
+      title: (expSnap && expSnap.windowTitle) || expWin.title,
+      elementsCount: ((expSnap && expSnap.elements) || []).length,
+      disposableItemSeen: Boolean(expItem),
+      interactionVerified: expActOk,
     };
     assert.equal(resultsMatrix.fileExplorer.verified, true);
 
-    // 6) Chrome, Edge & VS Code: verify installed/running or real launch + UIA window inspection via targetHwnd
+    // 6) Chrome, Edge & VS Code: launch on disposable local fixtures, separate binary_not_installed from window_acquisition_failed,
+    //    and perform a real verified UIA interaction in each installed app!
+    const browserUserDirs = [];
     for (const spec of [
-      { key: "chrome", appRx: /^chrome$/i, exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", args: ["--new-window", "about:blank"] },
-      { key: "edge", appRx: /^msedge$/i, exe: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", args: ["--new-window", "about:blank"] },
-      { key: "vscode", appRx: /^code$/i, exe: path.join(process.env.LOCALAPPDATA || "", "Programs", "Microsoft VS Code", "Code.exe"), args: ["--new-window"] },
+      {
+        key: "chrome",
+        appRx: /^chrome$/i,
+        candidates: [
+          "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+          path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
+        ],
+        makeArgs: () => {
+          const prof = path.join(tmpDir, "chrome-prof");
+          browserUserDirs.push(prof);
+          return [`--user-data-dir=${prof}`, "--no-first-run", "--no-default-browser-check", "--new-window", htmlUrl];
+        },
+        timeoutMs: 12000,
+      },
+      {
+        key: "edge",
+        appRx: /^msedge$/i,
+        candidates: [
+          "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+          "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+        ],
+        makeArgs: () => ["--new-window", htmlUrl],
+        timeoutMs: 12000,
+      },
+      {
+        key: "vscode",
+        appRx: /^code$/i,
+        candidates: [
+          path.join(process.env.LOCALAPPDATA || "", "Programs", "Microsoft VS Code", "Code.exe"),
+          "C:\\Program Files\\Microsoft VS Code\\Code.exe",
+          "C:\\Program Files (x86)\\Microsoft VS Code\\Code.exe",
+        ],
+        makeArgs: () => ["--skip-welcome", "--skip-release-notes", "--disable-extensions", "--new-window", vscodeFile],
+        timeoutMs: 18000,
+      },
     ]) {
+      const exePath = spec.candidates.find((p) => p && fs.existsSync(p)) || null;
+      if (!exePath) {
+        resultsMatrix[spec.key] = { verified: false, installed: false, status: "binary_not_installed" };
+        continue;
+      }
       const curWins = (await uia.windows({ selfPid: process.pid, includeMinimized: true })).windows || [];
-      let win = curWins.find((w) => spec.appRx.test(w.appName));
-      if (!win && fs.existsSync(spec.exe)) {
-        const preSet = new Set(curWins.map((w) => Number(w.hwnd)));
-        spawn(spec.exe, spec.args, { detached: true, stdio: "ignore", windowsHide: false }).unref();
-        win = await waitForMatchingWindow({
-          uia,
-          selfPid: process.pid,
-          timeoutMs: 6500,
-          matchFn: (w) => !preSet.has(Number(w.hwnd)) && spec.appRx.test(w.appName),
-        });
-        if (win) spawnedHwnds.push(win.hwnd);
-      }
+      const preSet = new Set(curWins.map((w) => Number(w.hwnd)));
+      spawn(exePath, spec.makeArgs(), { detached: true, stdio: "ignore", windowsHide: false }).unref();
+      let win = await waitForMatchingWindow({
+        uia,
+        selfPid: process.pid,
+        timeoutMs: spec.timeoutMs,
+        matchFn: (w) => !preSet.has(Number(w.hwnd)) && spec.appRx.test(w.appName),
+      });
       if (win) {
-        const snap = await snapshotWithWarmup(win.hwnd, 50);
-        resultsMatrix[spec.key] = {
-          verified: Boolean(snap && snap.ok && (snap.elements || []).length > 0),
-          hwnd: win.hwnd,
-          title: win.title,
-          elementsCount: (snap && snap.elements && snap.elements.length) || 0,
-        };
-        assert.equal(resultsMatrix[spec.key].verified, true, `${spec.key} UIA snapshot must succeed`);
+        spawnedHwnds.push(win.hwnd);
       } else {
-        resultsMatrix[spec.key] = { verified: false, status: "binary_not_present" };
+        // Fallback if single-instance app reused an existing window (e.g. VS Code opened tab in running window)
+        const afterWins = (await uia.windows({ selfPid: process.pid, includeMinimized: true })).windows || [];
+        win = afterWins.find((w) => spec.appRx.test(w.appName)) || null;
       }
+      assert.ok(win, `${spec.key} binary exists at "${exePath}" — window_acquisition_failed!`);
+
+      const snap = await snapshotWithWarmup(win.hwnd, 80);
+      const elems = (snap && snap.elements) || [];
+      assert.ok(elems.length > 0, `${spec.key} must expose >0 UIA controls`);
+
+      // Perform a real verified UIA interaction inside the window
+      let interactionOk = false;
+      const verifyBtn = elems.find((e) => /verify action/i.test(String(e.title || "")));
+      if (verifyBtn) {
+        const pressRes = await uia.act({ n: verifyBtn.n, action: "press", windowId: snap.windowId || "" });
+        if (pressRes && pressRes.ok) {
+          await new Promise((r) => setTimeout(r, 250));
+          const postSnap = await uia.snapshot({ selfPid: process.pid, targetHwnd: win.hwnd, maxElements: 40 });
+          interactionOk = Boolean(postSnap && /clicked/i.test(String(postSnap.windowTitle || "")));
+        }
+      }
+      if (!interactionOk) {
+        const safeTarget =
+          elems.find((e) => /address and search|search|skyfall-vscode-fixture|editor/i.test(String(e.title || ""))) ||
+          elems.find((e) => e.enabled !== false && !/close/i.test(String(e.title || "")));
+        if (safeTarget) {
+          const focusAct = await uia.act({ n: safeTarget.n, action: "focus", windowId: snap.windowId || "" });
+          interactionOk = Boolean(focusAct && focusAct.ok);
+        }
+      }
+
+      resultsMatrix[spec.key] = {
+        installed: true,
+        exePath,
+        verified: Boolean(elems.length > 0 && interactionOk),
+        hwnd: win.hwnd,
+        title: win.title,
+        elementsCount: elems.length,
+        interactionVerified: interactionOk,
+      };
+      assert.equal(resultsMatrix[spec.key].verified, true, `${spec.key} UIA snapshot & interaction must succeed`);
     }
 
     // 7) Microsoft Office: check real installation status honestly (never fake!)

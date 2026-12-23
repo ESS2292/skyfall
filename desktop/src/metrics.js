@@ -6,6 +6,8 @@
  * by Skyfall's 5-lane local-first engine vs continuous cloud video streaming.
  */
 
+const { redactActionSummary } = require("./safety-engine");
+
 const CLOUD_STEP_BASELINE_USD = 0.0028;
 const CLOUD_STEP_BASELINE_MS = 1650;
 // Conservative continuous cloud video+audio streaming baseline per interactive step (~3-4s live frames + audio)
@@ -159,8 +161,9 @@ class MetricsTracker {
       this.savedMs += Math.max(0, CLOUD_STEP_BASELINE_MS - ms);
     }
 
-    // Never record raw typed secrets in timeline
-    const safeAction = String(action || "").replace(/^type\s+.+$/i, "type [redacted]").slice(0, 96);
+    // Never record raw typed text or secrets in timeline
+    const safeAction = redactActionSummary(String(action || "")).slice(0, 96);
+    const safeDetail = redactActionSummary(String(detail || "")).slice(0, 120);
     const entry = {
       at: new Date().toLocaleTimeString(),
       lane: key,
@@ -181,7 +184,7 @@ class MetricsTracker {
       outputTokens: isMeasured ? stepMeasuredOut : stepEstOut,
       modelRequests: modReqs,
       decisionRequests: decReqs,
-      detail: String(detail || "").slice(0, 120),
+      detail: safeDetail,
     };
     this.timeline.unshift(entry);
     if (this.timeline.length > this.maxTimeline) this.timeline.pop();

@@ -143,6 +143,22 @@ function createWin32Driver(koffiModule) {
   const koffi = koffiModule || require("koffi");
   const user32 = koffi.load("user32.dll");
 
+  // Ensure Per-Monitor DPI v2 awareness in standalone Node workers as well as Electron so
+  // GetSystemMetrics(76..79), GetCursorPos, SetCursorPos, and SendInput match skyfall-uia.exe physical coordinates!
+  if (!koffiModule) {
+    try {
+      const SetProcessDpiAwarenessContext = user32.func("int SetProcessDpiAwarenessContext(intptr_t value)");
+      if (!SetProcessDpiAwarenessContext(-4)) {
+        SetProcessDpiAwarenessContext(-3);
+      }
+    } catch {
+      try {
+        const SetProcessDPIAware = user32.func("int SetProcessDPIAware()");
+        SetProcessDPIAware();
+      } catch {}
+    }
+  }
+
   const SetCursorPos = user32.func("int SetCursorPos(int x, int y)");
   const GetCursorPos = user32.func("int GetCursorPos(_Out_ uint8_t *pt)");
   const SendInput = user32.func("uint32_t SendInput(uint32_t count, const void *inputs, int cbSize)");
@@ -466,8 +482,16 @@ function createWin32Driver(koffiModule) {
       return VK[p];
     });
     try {
-      for (const code of codes) key(code, true);
-      for (let i = codes.length - 1; i >= 0; i--) key(codes[i], false);
+      const events = [];
+      for (const code of codes) {
+        events.push(buildKeyInput(code, true, false));
+        heldKeys.add(code);
+      }
+      for (let i = codes.length - 1; i >= 0; i--) {
+        events.push(buildKeyInput(codes[i], false, false));
+        heldKeys.delete(codes[i]);
+      }
+      sendRaw(events);
     } catch (err) {
       releaseAll();
       throw err;
@@ -516,7 +540,7 @@ function createWin32Driver(koffiModule) {
     return { ok: true, key: norm, vk: vkCode };
   }
 
-  async function typeText(text, { charDelayMs = 6, shouldStop = null } = {}) {
+  async function typeText(text, { charDelayMs = 16, shouldStop = null } = {}) {
     // Normalize CRLF -> LF so Windows apps never receive double Enter on multi-line text!
     const str = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     let insertedText = "";
