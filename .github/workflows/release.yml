@@ -44,7 +44,6 @@ jobs:
 
       # Signing settings are described in docs/code-signing.md. The build fails if they are only partly set.
       - name: Build zero-prereq standalone Windows NSIS installer & native helpers
-        id: build
         shell: powershell
         env:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
@@ -59,16 +58,11 @@ jobs:
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $signed = [bool]($env:AZURE_CLIENT_SECRET -or $env:CSC_LINK)
-          "signed=$($signed.ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          if (-not $signed) {
+          if ($env:AZURE_CLIENT_SECRET -or $env:CSC_LINK) {
+            .\scripts\verify-signatures.ps1
+          } else {
             Write-Host "::warning title=Unsigned release::Code signing is not set up, so Windows will warn people who download $env:TAG. See docs/code-signing.md."
           }
-
-      - name: Check signatures
-        if: steps.build.outputs.signed == 'true'
-        shell: powershell
-        run: .\scripts\verify-signatures.ps1
 
       - name: Package plugin, Chrome Web Store extension, native helpers & checksums
         shell: powershell
