@@ -219,7 +219,9 @@ class BrainClient extends EventEmitter {
     confirmations = true,
     capture = "screen",
     targetApp = null,
-    capabilities = ["ax.query", "ax.elements", "live", "voice.out", "draw", "routines"],
+    capabilities = ["ax.query", "ax.elements", "live", "voice.out", "draw", "routines", "proposals.v1"],
+    sessionGeneration = null,
+    instructionRevision = null,
   } = {}) {
     const wsUrl = url || `ws://127.0.0.1:${this.port}/v1/session`;
     this._stoppingIntentionally = false;
@@ -244,6 +246,8 @@ class BrainClient extends EventEmitter {
       capture,
       target_app: targetApp || null,
       app_notes: true,
+      ...(Number.isInteger(sessionGeneration) && sessionGeneration >= 1 ? { session_generation: sessionGeneration } : {}),
+      ...(Number.isInteger(instructionRevision) && instructionRevision >= 1 ? { instruction_revision: instructionRevision } : {}),
     };
     if (appProof) {
       createData.owner_nonce = nonce;

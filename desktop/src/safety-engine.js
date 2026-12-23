@@ -27,6 +27,13 @@ const { isReadOnlyRoute } = require("./snapshot-cache");
 const { containsSensitiveText } = require("./text-composer");
 const { redactErrorText } = require("./resilience");
 const { checkShellCommand } = require("./shell-lane");
+const { resolveOpenTarget } = require("./customer-intents");
+const {
+  BROWSER_PROCESS_SET,
+  normalizeProcName,
+  doesUrlMatchExpectedTarget,
+  doesWindowMatchAppTarget,
+} = require("./verified-actions");
 
 /**
  * Redact literal typed/dictated/replaced/filled payloads and secrets before storing
@@ -654,6 +661,8 @@ const OS_SUBSYSTEM_KINDS = new Set([
   "audio_mute",
   "audio_switch",
   "media_key",
+  "chord",
+  "scroll",
   "clipboard_op",
   "clear_overlay",
   "organize_folder",
@@ -708,14 +717,32 @@ class LocalResultVerifier {
     if (res && res.ok === false) {
       return { verified: false, status: "failed", uncertain: false, signal: "execution_error", detail: res.error || res.reply || "Execution failed" };
     }
-    if (res && res.uncertain === true) {
-      return { verified: false, status: "unknown", uncertain: true, signal: "explicit_uncertainty", detail: res.reply || "Action reported uncertain outcome" };
+    if (res && (res.uncertain === true || (res.partialProgress && Number(res.partialProgress.insertedChars || 0) > 0 && res.verified !== true))) {
+      return {
+        verified: false,
+        status: "unknown",
+        uncertain: true,
+        signal: "explicit_uncertainty",
+        detail: res.reply || "Action reported uncertain or partial outcome",
+      };
     }
     if (res && res.verified === false) {
-      return { verified: false, status: "failed", uncertain: true, signal: res.verifyVia || "explicit_unverified", detail: res.reply || "Sub-operation could not verify effect" };
-    }
-    if (res && res.verified === true) {
-      return { verified: true, status: "verified", uncertain: false, signal: res.verifyVia || res.via || "sub_verifier", detail: "Verified by local action handler" };
+      if (res.verifyStatus === "acknowledged") {
+        return {
+          verified: false,
+          status: "acknowledged",
+          uncertain: false,
+          signal: res.verifyVia || "sub_acknowledged",
+          detail: res.reply || "Action acknowledged by OS/driver without post-state readback",
+        };
+      }
+      return {
+        verified: false,
+        status: res.verifyStatus === "unknown" ? "unknown" : "failed",
+        uncertain: true,
+        signal: res.verifyVia || "explicit_unverified",
+        detail: res.reply || "Sub-operation could not verify effect",
+      };
     }
 
     const effKind = kind || (route && route.kind) || "";
@@ -725,64 +752,204 @@ class LocalResultVerifier {
       return { verified: true, status: "verified", uncertain: false, signal: "read_only_complete", detail: "Read-only query succeeded" };
     }
 
-    // Non-foreground OS subsystem routes (audio, workspace layout, overlay clear, folder organizer):
-    // UIA foreground HWND does not necessarily change; separate explicit handler verification from OS driver acknowledgement.
+    // 0) Route-specific App/URL Open verification MUST run BEFORE trusting `res.verified === true`!
+    //    A changed HWND, changed DOM URL, or contradicting sub-verifier can NEVER prove an unrelated target!
+    if (effKind === "open") {
+      const rawTarget = String((route && (route.target || route.url || route.label)) || expected.query || "").trim();
+      const openPlan = rawTarget ? resolveOpenTarget(rawTarget, { forceWeb: Boolean(route && route.forceWeb) }) : { kind: "unknown" };
+      const isUrlOpen = openPlan.kind === "url" || /^https?:\/\//i.test(rawTarget);
+
+      if (isUrlOpen) {
+        const expectedUrl = openPlan.url || rawTarget;
+        const observedDomUrl = (domAfter && domAfter.url) || (after && (after.url || after.tabUrl)) || (res && res.observedUrl) || "";
+        if (observedDomUrl) {
+          const urlCheck = doesUrlMatchExpectedTarget(expectedUrl, observedDomUrl);
+          return {
+            verified: urlCheck.matched,
+            status: urlCheck.matched ? "verified" : "failed",
+            uncertain: false,
+            signal: urlCheck.matched ? "dom_state" : "dom_target_mismatch",
+            detail: urlCheck.detail,
+          };
+        }
+        if (after) {
+          const afterProc = normalizeProcName(after.appName);
+          if (afterProc && !BROWSER_PROCESS_SET.has(afterProc)) {
+            return {
+              verified: false,
+              status: "failed",
+              uncertain: false,
+              signal: "wrong_application_process",
+              detail: `Expected browser navigation to "${expectedUrl}", but foreground is "${after.appName}".`,
+            };
+          }
+          const afterTitle = String(after.windowTitle || after.title || "").trim();
+          const siteLabel = String(openPlan.label || (route && route.label) || "").trim();
+          let hostToken = "";
+          try {
+            hostToken = new URL(/^https?:\/\//i.test(expectedUrl) ? expectedUrl : `https://${expectedUrl}`).hostname
+              .replace(/^www\./i, "")
+              .split(".")[0];
+          } catch {}
+          const candidates = [siteLabel, hostToken].filter((t) => t && t.length >= 3);
+          const titleMatched =
+            afterTitle &&
+            candidates.some((tok) => new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(afterTitle));
+          if (BROWSER_PROCESS_SET.has(afterProc) && titleMatched) {
+            return {
+              verified: true,
+              status: "verified",
+              uncertain: false,
+              signal: "window_metadata",
+              detail: `Browser window title matched requested destination ("${afterTitle}")`,
+            };
+          }
+          return {
+            verified: false,
+            status: "unknown",
+            uncertain: true,
+            signal: "url_observation_unavailable",
+            detail: `Browser "${after.appName || "window"}" is active, but URL/title could not confirm "${expectedUrl}".`,
+          };
+        }
+        if (res && res.verified === true && res.url && res.windowTitle) {
+          const resProc = normalizeProcName(res.appName);
+          if (BROWSER_PROCESS_SET.has(resProc)) {
+            return { verified: true, status: "verified", uncertain: false, signal: "sub_verifier", detail: res.reply || "Verified browser tab open" };
+          }
+        }
+        return {
+          verified: false,
+          status: "unknown",
+          uncertain: true,
+          signal: "missing_observation",
+          detail: `No post-navigation DOM or window observation available to confirm "${expectedUrl}".`,
+        };
+      }
+
+      // Application / Folder open verification
+      if (after) {
+        const appCheck = doesWindowMatchAppTarget(rawTarget, after, { plan: openPlan });
+        if (appCheck.matched) {
+          return {
+            verified: true,
+            status: "verified",
+            uncertain: false,
+            signal: "window_metadata",
+            detail: appCheck.detail,
+          };
+        }
+        const beforeHwnd = before ? Number(before.hwnd || 0) : 0;
+        const afterHwnd = Number(after.hwnd || 0);
+        const unchanged = Boolean(before && beforeHwnd && afterHwnd && beforeHwnd === afterHwnd);
+        return {
+          verified: false,
+          status: "failed",
+          uncertain: unchanged,
+          signal: unchanged ? "window_unchanged" : appCheck.reason || "wrong_window_target",
+          detail: appCheck.detail,
+        };
+      }
+      if (res && res.verified === true && res.appName) {
+        const subCheck = doesWindowMatchAppTarget(rawTarget, res, { plan: openPlan });
+        if (subCheck.matched) {
+          return { verified: true, status: "verified", uncertain: false, signal: "sub_verifier", detail: subCheck.detail };
+        }
+        return { verified: false, status: "failed", uncertain: false, signal: subCheck.reason, detail: subCheck.detail };
+      }
+      return {
+        verified: false,
+        status: "unknown",
+        uncertain: true,
+        signal: "missing_observation",
+        detail: `No post-launch window observation available to confirm "${rawTarget}".`,
+      };
+    }
+
+    // 0b) Route-specific Window Focus & Browser Tab Selection (checked before trusting `res.verified`)
+    if (effKind === "focus_app" || effKind === "switch_window") {
+      const q = expected.query || (route && (route.query || route.target)) || "";
+      const obs = after || (res && res.appName ? res : null);
+      if (!obs) {
+        return {
+          verified: false,
+          status: "unknown",
+          uncertain: true,
+          signal: "missing_observation",
+          detail: `No foreground window observation available to confirm switching to "${q}".`,
+        };
+      }
+      const check = verifyActionOutcome("switch_window", before || {}, obs, { query: q });
+      return {
+        verified: check.verified,
+        status: check.verified ? "verified" : "failed",
+        uncertain: false,
+        signal: "window_metadata",
+        detail: check.detail || (check.verified ? "Window focus verified" : "Foreground window did not match target"),
+      };
+    }
+
+    if (effKind === "browser_tabs_select") {
+      const tabObs = (res && res.tab) || (after && (after.activeTab || (after.index !== undefined || after.tabId !== undefined || after.title !== undefined ? after : null)));
+      if (!tabObs) {
+        return {
+          verified: false,
+          status: "unknown",
+          uncertain: true,
+          signal: "missing_tab_observation",
+          detail: "No post-selection browser tab observation available.",
+        };
+      }
+      const check = verifyActionOutcome("select_tab", before || {}, tabObs, route || expected);
+      return {
+        verified: check.verified,
+        status: check.verified ? "verified" : "failed",
+        uncertain: false,
+        signal: "tab_state",
+        detail: check.verified ? "Browser tab selection verified" : "Active browser tab did not match requested target",
+      };
+    }
+
+    // Trusted sub-verifier for routes with dedicated internal readback proof (e.g. text-composer, cross-app, closeWindow)
+    if (res && res.verified === true) {
+      return { verified: true, status: "verified", uncertain: false, signal: res.verifyVia || res.via || "sub_verifier", detail: "Verified by local action handler" };
+    }
+
+    // Non-foreground OS subsystem & driver-dispatched input routes (audio, media_key, chord, scroll, workspace, overlay):
+    // Separate concrete state readback (`verified`) from bare OS/driver acknowledgement (`acknowledged`).
     if (OS_SUBSYSTEM_KINDS.has(effKind) && res && res.ok) {
       const subVerified = Boolean(
-        res.verified === true ||
-          typeof res.restoredWindows === "number" ||
+        typeof res.restoredWindows === "number" ||
           typeof res.movedCount === "number" ||
           typeof res.muted === "boolean" ||
-          typeof res.level === "number"
+          typeof res.level === "number" ||
+          res.closedVerified === true
       );
       return {
         verified: subVerified,
         status: subVerified ? "verified" : "acknowledged",
         uncertain: false,
-        signal: subVerified ? "os_subsystem_verified" : "os_subsystem_acknowledged",
-        detail: res.reply || "OS subsystem operation completed",
+        signal: subVerified ? "os_subsystem_verified" : "driver_acknowledged_only",
+        detail: subVerified
+          ? res.reply || "OS subsystem state verified"
+          : "OS/input subsystem acknowledged dispatch without independent effect readback.",
       };
     }
 
-    // 0) App/URL Open verification: unchanged unrelated foreground window MUST fail verification!
-    if (effKind === "open") {
-      const targetStr = String((route && (route.target || route.label || route.url)) || expected.query || "").trim().toLowerCase();
-      if (domAfter && domBefore && (domAfter.url !== domBefore.url || domAfter.title !== domBefore.title)) {
-        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "Browser navigated to requested target" };
-      }
-      if (after) {
-        const afterApp = String(after.appName || "").toLowerCase();
-        const afterTitle = String(after.windowTitle || "").toLowerCase();
-        const beforeHwnd = before ? Number(before.hwnd || 0) : 0;
-        const afterHwnd = Number(after.hwnd || 0);
-        const hwndChanged = Boolean(before && beforeHwnd && afterHwnd && beforeHwnd !== afterHwnd);
-        const titleChanged = Boolean(before && String(before.windowTitle || "") !== String(after.windowTitle || ""));
-        const targetToken = targetStr.replace(/\.(?:exe|com|org|io|net)$/i, "").split(/[\s/.-]+/).filter(Boolean)[0] || "";
-        const matchesTarget =
-          targetToken &&
-          (afterApp.includes(targetToken) ||
-            afterTitle.includes(targetToken) ||
-            (targetToken === "calculator" && /calc/i.test(`${afterApp} ${afterTitle}`)) ||
-            (targetToken === "explorer" && /explorer|file/i.test(`${afterApp} ${afterTitle}`)));
-        if (hwndChanged || (matchesTarget && (!before || titleChanged || !String(before.appName || "").toLowerCase().includes(targetToken)))) {
-          return { verified: true, status: "verified", uncertain: false, signal: "window_metadata", detail: "Target window opened/focused" };
-        }
-        if (before) {
-          return {
-            verified: false,
-            status: "failed",
-            uncertain: true,
-            signal: "window_unchanged",
-            detail: `Expected "${targetStr || "target"}" to open, but foreground remained "${after.appName || "unchanged"}" (hwnd ${afterHwnd}).`,
-          };
-        }
-      }
-    }
-
-    // 1) Browser DOM state signal
+    // 1) Browser DOM state signal (route-specific: must match expected URL or expected DOM field value)
     if (domAfter && typeof domAfter === "object") {
-      if (expected.urlIncludes && String(domAfter.url || "").toLowerCase().includes(String(expected.urlIncludes).toLowerCase())) {
-        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "DOM URL matched" };
+      if (expected.urlIncludes) {
+        const urlCheck = doesUrlMatchExpectedTarget(expected.urlIncludes, domAfter.url || "");
+        const matched =
+          urlCheck.matched ||
+          String(domAfter.url || "").toLowerCase().includes(String(expected.urlIncludes).toLowerCase());
+        return {
+          verified: matched,
+          status: matched ? "verified" : "failed",
+          uncertain: false,
+          signal: matched ? "dom_state" : "dom_target_mismatch",
+          detail: matched ? "DOM URL matched expected target" : `Observed DOM URL "${domAfter.url || ""}" did not match "${expected.urlIncludes}"`,
+        };
       }
       if (expected.domValue !== undefined && domAfter.observedValue !== undefined) {
         const check = verifyActionOutcome("dom_fill", domBefore || {}, domAfter, { expectedValue: expected.domValue });
@@ -794,8 +961,15 @@ class LocalResultVerifier {
           detail: check.verified ? "DOM value matched" : "DOM value mismatch",
         };
       }
-      if (domBefore && (domBefore.url !== domAfter.url || domBefore.title !== domAfter.title || domBefore.stateId !== domAfter.stateId)) {
-        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "DOM state transitioned" };
+      if (
+        (effKind === "dom_click" || effKind === "cdp_act") &&
+        domBefore &&
+        domBefore.tabId === domAfter.tabId &&
+        domBefore.stateId &&
+        domAfter.stateId &&
+        domBefore.stateId !== domAfter.stateId
+      ) {
+        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "Target tab DOM state transitioned" };
       }
     }
 
@@ -825,37 +999,17 @@ class LocalResultVerifier {
         const hit = after.textReadouts.some((r) => String(r.title || "").toLowerCase().includes(needle));
         if (hit) return { verified: true, status: "verified", uncertain: false, signal: "uia_state", detail: "UIA text readout matched" };
       }
-    }
-
-    // 3) Window metadata signal
-    if (effKind === "focus_app" || effKind === "switch_window") {
-      const q = expected.query || (route && route.query) || "";
-      if (after) {
-        const check = verifyActionOutcome("switch_window", before || {}, after, { query: q });
-        return {
-          verified: check.verified,
-          status: check.verified ? "verified" : "failed",
-          uncertain: !check.verified,
-          signal: "window_metadata",
-          detail: check.verified ? "Window focus verified" : "Foreground window unchanged",
-        };
+      // Control click on the SAME authorized window where UIA tree transitioned (never an unrelated app stealing foreground!)
+      if (
+        (effKind === "uia_click_named" || effKind === "uia_click_id") &&
+        before &&
+        before.hwnd &&
+        after.hwnd &&
+        Number(before.hwnd) === Number(after.hwnd) &&
+        computeStateId(before) !== computeStateId(after)
+      ) {
+        return { verified: true, status: "verified", uncertain: false, signal: "uia_state", detail: "Authorized window UIA state transitioned after control invocation" };
       }
-    }
-    if (effKind === "browser_tabs_select" && after) {
-      const check = verifyActionOutcome("select_tab", before || {}, after, route || expected);
-      return {
-        verified: check.verified,
-        status: check.verified ? "verified" : "failed",
-        uncertain: !check.verified,
-        signal: "tab_state",
-        detail: check.verified ? "Browser tab selection verified" : "Browser tab did not change",
-      };
-    }
-    if (before && after && before.hwnd && after.hwnd && Number(before.hwnd) !== Number(after.hwnd)) {
-      return { verified: true, status: "verified", uncertain: false, signal: "window_metadata", detail: "Foreground window handle changed" };
-    }
-    if (before && after && computeStateId(before) !== computeStateId(after)) {
-      return { verified: true, status: "verified", uncertain: false, signal: "uia_state", detail: "UI state fingerprint changed" };
     }
 
     // 4) Native OCR text signal

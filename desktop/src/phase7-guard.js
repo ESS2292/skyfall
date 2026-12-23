@@ -85,21 +85,36 @@ function verifyStateId(expectedStateId, currentSnapshot) {
 function verifyActionOutcome(kind, before = {}, after = {}, target = {}) {
   const k = String(kind || "").toLowerCase();
   if (k === "switch_window") {
-    const q = String(target.query || "").trim().toLowerCase();
-    const afterApp = String((after && after.appName) || "").toLowerCase();
-    const afterTitle = String((after && after.windowTitle) || "").toLowerCase();
-    const matched = Boolean(q && (afterApp.includes(q) || afterTitle.includes(q)));
+    const q = String(target.query || "").trim();
+    if (!q || !after || (!after.appName && !after.windowTitle && !after.title)) {
+      return { verified: false, matched: false, changed: false };
+    }
+    const { doesWindowMatchAppTarget } = require("./verified-actions");
+    const appCheck = doesWindowMatchAppTarget(q, after);
     const changed = computeStateId(before) !== computeStateId(after);
-    return { verified: matched || changed, matched, changed };
+    // CRITICAL: A generic foreground/stateId change to an unrelated window is NEVER proof of switching to `target`!
+    return { verified: appCheck.matched, matched: appCheck.matched, changed, detail: appCheck.detail };
   }
   if (k === "select_tab") {
-    const afterIdx = Number(after && after.index);
+    if (!after || typeof after !== "object") {
+      return { verified: false, matched: false };
+    }
+    const afterIdx = Number(after.index);
     const targetIdx = Number(target && target.index);
+    const targetId = target && target.tabId !== undefined ? String(target.tabId) : "";
+    const afterId = after.tabId !== undefined ? String(after.tabId) : after.id !== undefined ? String(after.id) : "";
     const targetQ = String((target && target.query) || "").trim().toLowerCase();
-    const afterTitle = String((after && after.title) || "").toLowerCase();
-    const matched =
-      (Number.isInteger(targetIdx) && targetIdx > 0 && afterIdx === targetIdx) ||
-      Boolean(targetQ && afterTitle.includes(targetQ));
+    const afterTitle = String(after.title || after.tabTitle || after.windowTitle || "").toLowerCase();
+    const afterUrl = String(after.url || after.tabUrl || "").toLowerCase();
+
+    let matched = false;
+    if (targetId && afterId) {
+      matched = targetId === afterId;
+    } else if (Number.isInteger(targetIdx) && targetIdx > 0) {
+      matched = Number.isInteger(afterIdx) && afterIdx === targetIdx;
+    } else if (targetQ) {
+      matched = Boolean((afterTitle && afterTitle.includes(targetQ)) || (afterUrl && afterUrl.includes(targetQ)));
+    }
     return { verified: matched, matched };
   }
   if (k === "dom_fill") {

@@ -72,6 +72,8 @@ const {
   LocalMultiStepPlanner,
   StreamedProposalAccumulator,
   validateActionEnvelope,
+  bindAndValidateBrainCommandBatch,
+  createProductionLocalReplanner,
 } = require("./agent-runtime");
 const { PreInvokeCoordinator } = require("./preinvoke-fast");
 const {
@@ -2552,7 +2554,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     l4CapturePump.start();
   }
   onBrainStart?.(brain);
-  const sent = brain.sendText(clean);
+  const sent = brain.sendText(clean, {
+    session_generation: sessionManager.state.generation,
+    instruction_revision: Math.max(1, sessionManager.currentRevision()),
+  });
   if (!sent) {
     brainTaskActive = false;
     if (l4CapturePump) l4CapturePump.stop();
@@ -2736,52 +2741,33 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   });
 
   brain.on("msg:computer.commands", async (data) => {
-    // Upgrade 12: Validate streamed/structured action proposal envelopes if supplied on the Brain wire
-    if (data && typeof data.proposalChunk === "string") {
-      const curObs = sessionManager.state.currentObservation;
-      const fed = proposalAccumulator.pushChunk(data.proposalChunk, {
-        now: Date.now(),
-        minInstructionRevision: sessionManager.currentRevision(),
-        currentObservationVersion: curObs && curObs.version > 0 ? curObs.version : null,
-      });
-      if (fed.rejected.length > 0 || !fed.validProposals.length) {
-        if (Array.isArray(data.cmds) && data.cmds.length > 0) {
-          const reason = (fed.rejected[0] && fed.rejected[0].reason) || "incomplete_stream_fragment";
-          brain.sendCommandResults(
-            data.cmds.map((c) => ({
-              cmd_id: c.cmd_id,
-              ok: false,
-              error: `invalid_proposal:${reason}`,
-            }))
-          );
-        }
-        return;
+    const rawCmds = data && Array.isArray(data.cmds) ? data.cmds : [];
+    const requireProposals = Boolean(brain && brain.brainInfo && brain.brainInfo.proposals_v1);
+    const bound = bindAndValidateBrainCommandBatch(data, {
+      accumulator: proposalAccumulator,
+      sessionId: brain ? brain.sessionId : null,
+      sessionGeneration: sessionManager.state.generation,
+      minInstructionRevision: 1,
+      currentObservationVersion: brain && brain.seq > 1 ? brain.seq - 1 : null,
+      maxObservationLag: 24,
+      requireProposals,
+      now: Date.now(),
+    });
+    if (!bound.ok) {
+      if (rawCmds.length > 0) {
+        brain.sendCommandResults(
+          rawCmds.map((c) => ({
+            cmd_id: c && c.cmd_id,
+            ok: false,
+            error: `invalid_proposal:${bound.reason}`,
+          }))
+        );
       }
+      return;
     }
-    if (data && Array.isArray(data.envelopes)) {
-      const curObs = sessionManager.state.currentObservation;
-      for (const env of data.envelopes) {
-        const check = validateActionEnvelope(env, {
-          now: Date.now(),
-          minInstructionRevision: sessionManager.currentRevision(),
-          currentObservationVersion: curObs && curObs.version > 0 ? curObs.version : null,
-        });
-        if (!check.valid || !proposalAccumulator.markActionId(check.envelope.actionId)) {
-          const reason = !check.valid ? check.reason : "duplicate_proposal";
-          brain.sendCommandResults(
-            (Array.isArray(data.cmds) ? data.cmds : []).map((c) => ({
-              cmd_id: c.cmd_id,
-              ok: false,
-              error: `invalid_proposal:${reason}`,
-            }))
-          );
-          return;
-        }
-      }
-    }
+    if (bound.empty) return;
 
-    const cmds = Array.isArray(data.cmds) ? data.cmds : [];
-    if (!cmds.length) return;
+    const cmds = bound.derivedCmds;
     // Upgrade 23: Drop late AI responses from a cancelled or superseded epoch (zero resurrection!)
     if (!brainTaskActive || !cancellationController.isEpochCurrent(brainTaskEpoch)) {
       cancellationController.droppedLateCallbacks += 1;
@@ -2791,7 +2777,9 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
     const cfg = store.getAll();
     const shieldNow = getEffectiveShieldState();
     // Upgrade 21: Shared CentralActionAuthorizer across Brain L4 command batches (model can never self-approve!)
-    for (const c of cmds) {
+    for (let idx = 0; idx < cmds.length; idx++) {
+      const c = cmds[idx];
+      const rawC = rawCmds[idx] || c;
       const lineStr = String((c && c.line) || "");
       const auth = actionAuthorizer.authorize({
         lane: "L4",
@@ -2801,7 +2789,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
         confirmationsEnabled: cfg.confirmations !== false,
         readOnlyScope: Boolean(readOnlyScope),
         privacyShielded: Boolean(shieldNow && shieldNow.shielded),
-        approvalFromModel: Boolean(c && (c.approved || c.userApproved)),
+        approvalFromModel: Boolean(rawC && (rawC.approved || rawC.userApproved)),
       });
       if (!auth.allowed) {
         brain.sendCommandResults(cmds.map((x) => ({ cmd_id: x.cmd_id, ok: false, error: auth.category })));
@@ -2886,7 +2874,9 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
     confirmations: Boolean(cfg.confirmations),
     capture: cfg.captureMode || "screen",
     targetApp: boundTargetApp,
-    capabilities: ["ax.query", "ax.elements", "draw", "routines"],
+    capabilities: ["ax.query", "ax.elements", "draw", "routines", "proposals.v1"],
+    sessionGeneration: sessionManager.state.generation,
+    instructionRevision: Math.max(1, sessionManager.currentRevision()),
   };
   let info = null;
   for (let attempt = 0; attempt < 15; attempt++) {
@@ -2899,6 +2889,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+  proposalAccumulator.resetForSession(brain.sessionId || (info && info.session) || "brain", sessionManager.state.generation);
 
   const providerLow = String(cfg.provider || "").trim().toLowerCase();
   sessionTargetApp = boundTargetApp;
@@ -3231,35 +3222,6 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
         }
 
         const replyText = replies.join("\n") || (res && res.output) || (res && res.error) || (res && res.ok ? "Done" : "Failed");
-        if (!/^(?:clear|demo|showcase|tour|preview)/i.test(command)) {
-          sendOverlay({
-            kind: "ambient",
-            state: res && res.ok ? "done" : "error",
-            label: res && res.ok ? "Skyfall · Done" : "Skyfall · Attention",
-            detail: replyText.split("\n")[0].slice(0, 60),
-          });
-        }
-        // Record any general command that didn't already push a richer record with alternatives.
-        const isMetaFollowUp = Boolean(
-          route &&
-            route.kind &&
-            (route.kind.startsWith("followup_") || route.kind.startsWith("correction_"))
-        );
-        if (followUpMemory && !isMetaFollowUp && res && res.ok) {
-          const latest = followUpMemory.latest();
-          if (!latest || latest.command !== command || Date.now() - Date.parse(latest.timestamp) > 1500) {
-            followUpMemory.record({
-              command,
-              lane: (res && res.lane) || (route && route.lane) || "L0",
-              kind: (route && route.kind) || "general",
-              ok: true,
-              reply: replyText,
-              appName: (res && res.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
-              windowTitle: (res && res.windowTitle) || (lastUiaSnapshot && lastUiaSnapshot.windowTitle) || "",
-              hwnd: (res && res.hwnd) || (lastUiaSnapshot && lastUiaSnapshot.hwnd) || 0,
-            });
-          }
-        }
         const afterSnap = lastUiaSnapshot || null;
         const activeTabObj = (res && (res.tab || (res.data && res.data.tab))) || null;
         if (afterSnap || activeTabObj) {
@@ -3283,14 +3245,50 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
               res,
               before: beforeSnap,
               after: afterSnap,
+              domAfter: activeTabObj && activeTabObj.url ? { url: activeTabObj.url, title: activeTabObj.title || "" } : null,
               expected: route ? { query: route.query || route.target || "" } : {},
             });
+        const actionSucceeded = Boolean(res && res.ok && !wasCancelled && verification.status !== "failed");
+        if (!/^(?:clear|demo|showcase|tour|preview)/i.test(command)) {
+          sendOverlay({
+            kind: "ambient",
+            state: actionSucceeded ? "done" : "error",
+            label: verification.verified
+              ? "Skyfall · Verified"
+              : actionSucceeded
+                ? "Skyfall · Dispatched"
+                : "Skyfall · Attention",
+            detail: (verification.status === "failed" && verification.detail ? verification.detail : replyText).split("\n")[0].slice(0, 60),
+          });
+        }
+        const isMetaFollowUp = Boolean(
+          route &&
+            route.kind &&
+            (route.kind.startsWith("followup_") || route.kind.startsWith("correction_"))
+        );
+        if (followUpMemory && !isMetaFollowUp && actionSucceeded) {
+          const latest = followUpMemory.latest();
+          if (!latest || latest.command !== command || Date.now() - Date.parse(latest.timestamp) > 1500) {
+            followUpMemory.record({
+              command,
+              lane: (res && res.lane) || (route && route.lane) || "L0",
+              kind: (route && route.kind) || "general",
+              ok: true,
+              verified: verification.verified,
+              verifyStatus: verification.status,
+              reply: replyText,
+              appName: (res && res.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+              windowTitle: (res && res.windowTitle) || (lastUiaSnapshot && lastUiaSnapshot.windowTitle) || "",
+              hwnd: (res && res.hwnd) || (lastUiaSnapshot && lastUiaSnapshot.hwnd) || 0,
+            });
+          }
+        }
         const elapsedMs = Date.now() - t0;
         sessionManager.completeAction({
           actionId: sessionActionId,
           command,
           lane: res?.lane || route?.lane || "L0",
-          ok: Boolean(res && res.ok && !wasCancelled),
+          ok: actionSucceeded,
           elapsedMs,
           verified: verification.verified,
           verifyStatus: verification.status,
@@ -3300,12 +3298,20 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
         actionCompletedInSession = true;
         return {
           ...res,
+          ok: actionSucceeded,
           verified: verification.verified,
           verifyStatus: verification.status,
+          verifyDetail: verification.detail,
           mode: desiredMode,
           elapsedMs,
-          receipt: formatReceipt({ lane: res?.lane || route?.lane, elapsedMs }),
-          reply: replyText,
+          receipt: formatReceipt({
+            lane: res?.lane || route?.lane,
+            elapsedMs,
+            verifyStatus: verification.status,
+          }),
+          reply: verification.status === "failed" && verification.detail && (!res || res.ok !== false)
+            ? verification.detail
+            : replyText,
           appName: (res && res.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
         };
       } finally {
@@ -4581,14 +4587,27 @@ async function handleBridgeSession(body = {}) {
     const token = createCancellationToken();
     activeCancellationToken = token;
     try {
+      const productionReplan = createProductionLocalReplanner({ planner: localPlanner });
       return await localPlanner.executePlan(body.goal || body.command || "", {
         token,
         zeroCloudMode: Boolean(cfg.zeroCloudMode),
         tokenMode: cfg.tokenMode || "eco",
         budgetOverrides: body.budget || {},
+        maxReplans: body.maxReplans !== undefined ? Number(body.maxReplans) : 2,
+        replan: productionReplan,
         readState: async () => {
-          const r = await getUiaSnapshotFast(180).catch(() => null);
-          return (r && r.snapshot) || (typeof lastUiaSnapshot !== "undefined" ? lastUiaSnapshot : null);
+          const [snapRes, winsRes, tabsRes] = await Promise.all([
+            getUiaSnapshotFast(120).catch(() => null),
+            uia ? uia.windows({ selfPid: process.pid }).catch(() => null) : Promise.resolve(null),
+            uia ? uia.browserTabs({ selfPid: process.pid }).catch(() => null) : Promise.resolve(null),
+          ]);
+          const snap = (snapRes && snapRes.snapshot) || (typeof lastUiaSnapshot !== "undefined" ? lastUiaSnapshot : null);
+          if (!snap && !winsRes && !tabsRes) return null;
+          return {
+            ...(snap || {}),
+            openWindows: (winsRes && Array.isArray(winsRes.windows) ? winsRes.windows : []),
+            browserTabs: (tabsRes && Array.isArray(tabsRes.tabs) ? tabsRes.tabs : []),
+          };
         },
         executeStep: (step) => handleBridgeDo({ command: step.command, mode: body.mode || null, allowDuplicate: true }),
       });

@@ -21,6 +21,7 @@ from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
+from .proposals import PROPOSAL_CONTRACT_VERSION, build_command_proposal_envelope
 
 
 def target(cmd, frame):
@@ -368,7 +369,15 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        proposal_kwargs = (
+            dict(
+                proposalContract=PROPOSAL_CONTRACT_VERSION,
+                envelopes=[build_command_proposal_envelope(s, item, cmd=cmd)],
+            )
+            if "proposals.v1" in getattr(s, "capabilities", ())
+            else {}
+        )
+        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item], **proposal_kwargs)
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
@@ -745,4 +754,12 @@ class SessionBrain(Brain):
         s.serial += 1
         s.cmd_id = f"c_{s.serial:012d}"
         item = dict(cmd_id=s.cmd_id, line="release mouse", seq=frame.seq, frame_seq=frame.seq, mode=s.mode)
-        await s.emit("computer.commands", cmds=[item])
+        proposal_kwargs = (
+            dict(
+                proposalContract=PROPOSAL_CONTRACT_VERSION,
+                envelopes=[build_command_proposal_envelope(s, item, verb="release")],
+            )
+            if "proposals.v1" in getattr(s, "capabilities", ())
+            else {}
+        )
+        await s.emit("computer.commands", cmds=[item], **proposal_kwargs)

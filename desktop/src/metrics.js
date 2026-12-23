@@ -22,6 +22,7 @@ function formatReceipt({
   pending = false,
   isLocalModel = false,
   measuredTokens = null,
+  verifyStatus = null,
 } = {}) {
   const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
   if (turboIntent) {
@@ -36,6 +37,12 @@ function formatReceipt({
           ? " · started"
           : "";
     return `${scope} · ${ms} ms${tokNote}`;
+  }
+  if (verifyStatus === "acknowledged") {
+    return `Local (ack) · ${ms} ms · 0 tokens`;
+  }
+  if (verifyStatus === "unknown") {
+    return `Local (unverified) · ${ms} ms · 0 tokens`;
   }
   return `Local · ${ms} ms · 0 tokens`;
 }
@@ -59,6 +66,9 @@ class MetricsTracker {
     this.estimatedInputTokens = 0;
     this.estimatedOutputTokens = 0;
     this.unavailableUsageRequests = 0;
+    this.verifiedActions = 0;
+    this.acknowledgedOnlyActions = 0;
+    this.unknownOutcomeActions = 0;
     this.providerReportedCostUsd = 0;
     this.hasProviderReportedCost = false;
   }
@@ -67,6 +77,8 @@ class MetricsTracker {
     lane = "L0",
     action = "",
     ok = true,
+    verified = null,
+    verifyStatus = null,
     elapsedMs = 0,
     detail = "",
     tokensUsed = null,
@@ -169,12 +181,22 @@ class MetricsTracker {
     // Never record raw typed text or secrets in timeline
     const safeAction = redactActionSummary(String(action || "")).slice(0, 96);
     const safeDetail = redactActionSummary(String(detail || "")).slice(0, 120);
+    const resolvedStatus =
+      verifyStatus ||
+      (verified === true ? "verified" : ok ? "acknowledged" : "failed");
+    const isVerified = verified !== null ? Boolean(verified) : resolvedStatus === "verified";
+    if (isVerified) this.verifiedActions += 1;
+    else if (resolvedStatus === "acknowledged") this.acknowledgedOnlyActions += 1;
+    else if (resolvedStatus === "unknown") this.unknownOutcomeActions += 1;
+
     const entry = {
       at: new Date().toLocaleTimeString(),
       lane: key,
       processingScope: key === "L4" || turboIntent ? (isLocalModel ? "local_model" : "cloud_model") : "local_native",
       action: safeAction,
       ok: Boolean(ok),
+      verified: isVerified,
+      verifyStatus: resolvedStatus,
       elapsedMs: ms,
       receipt: formatReceipt({
         lane: key,
@@ -182,6 +204,7 @@ class MetricsTracker {
         turboIntent,
         isLocalModel,
         measuredTokens: isMeasured && stepMeasuredTotal > 0 ? stepMeasuredTotal : null,
+        verifyStatus: verifyStatus || null,
       }),
       tokens: stepTokens,
       tokenSource: isUnavailable ? "unavailable" : stepTokens === 0 ? "zero_local" : isMeasured ? "measured" : "estimated",
@@ -220,6 +243,9 @@ class MetricsTracker {
       hostBoundaryNote:
         "Counts Skyfall-side inference only; host Antigravity conversation usage is separate.",
       totalActions: total,
+      verifiedActions: this.verifiedActions,
+      acknowledgedOnlyActions: this.acknowledgedOnlyActions,
+      unknownOutcomeActions: this.unknownOutcomeActions,
       localActions: localCount,
       cloudOrModelActions: Math.max(0, total - localCount),
       zeroTokenPct: total ? Math.round((localCount / total) * 100) : 100,

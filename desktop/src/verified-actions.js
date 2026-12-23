@@ -32,18 +32,24 @@ const PROCESS_ALIASES = {
   "vs code": "code",
   vscode: "code",
   "visual studio code": "code",
+  code: "code",
   "file explorer": "explorer",
+  explorer: "explorer",
   files: "explorer",
   calculator: "calculatorapp",
   calc: "calculatorapp",
+  calculatorapp: "calculatorapp",
+  notepad: "notepad",
   terminal: "windowsterminal",
   "windows terminal": "windowsterminal",
   "task manager": "taskmgr",
+  taskmgr: "taskmgr",
   settings: "systemsettings",
   "windows settings": "systemsettings",
   "system settings": "systemsettings",
   paint: "mspaint",
   "ms paint": "mspaint",
+  mspaint: "mspaint",
   "phone link": "phoneexperiencehost",
   phone: "phoneexperiencehost",
   "my phone": "phoneexperiencehost",
@@ -51,7 +57,264 @@ const PROCESS_ALIASES = {
   camera: "windowscamera",
   webcam: "windowscamera",
   "windows camera": "windowscamera",
+  antigravity: "antigravity",
+  spotify: "spotify",
+  word: "winword",
+  "microsoft word": "winword",
+  excel: "excel",
+  "microsoft excel": "excel",
+  powerpoint: "powerpnt",
+  "microsoft powerpoint": "powerpnt",
 };
+
+// Canonical process family equivalents on Windows 10/11
+const PROCESS_FAMILY_EQUIVALENTS = {
+  calculatorapp: ["calculatorapp", "calc", "win32calc"],
+  mspaint: ["mspaint", "paint"],
+  notepad: ["notepad"],
+  explorer: ["explorer"],
+  systemsettings: ["systemsettings"],
+  code: ["code"],
+  chrome: ["chrome"],
+  msedge: ["msedge"],
+  brave: ["brave"],
+  firefox: ["firefox"],
+  windowsterminal: ["windowsterminal", "powershell", "pwsh", "cmd"],
+  taskmgr: ["taskmgr"],
+  phoneexperiencehost: ["phoneexperiencehost", "yourphone"],
+  windowscamera: ["windowscamera"],
+  antigravity: ["antigravity"],
+  spotify: ["spotify"],
+  winword: ["winword"],
+  excel: ["excel"],
+  powerpnt: ["powerpnt"],
+};
+
+const KNOWN_DISTINCT_PROCESSES = new Set(
+  Object.values(PROCESS_FAMILY_EQUIVALENTS).flat()
+);
+
+// Explicit legitimate cross-domain redirect & shortlink equivalences (never loose substring matching)
+const LEGITIMATE_HOST_REDIRECTS = {
+  "youtu.be": ["youtube.com"],
+  "youtube.com": ["youtu.be", "accounts.google.com"],
+  "gmail.com": ["mail.google.com", "accounts.google.com", "workspace.google.com"],
+  "mail.google.com": ["accounts.google.com"],
+  "docs.google.com": ["accounts.google.com", "drive.google.com"],
+  "drive.google.com": ["accounts.google.com"],
+  "twitter.com": ["x.com"],
+  "x.com": ["twitter.com"],
+  "fb.com": ["facebook.com"],
+  "redd.it": ["reddit.com"],
+  "outlook.com": ["outlook.live.com", "outlook.office.com", "login.microsoftonline.com", "login.live.com"],
+  "github.com": ["github.com"],
+};
+
+function normalizeProcName(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.exe$/i, "");
+}
+
+function escapeRx(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeHostname(host) {
+  return String(host || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "")
+    .replace(/^www\./, "");
+}
+
+function parseHttpUrlSafe(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `https://${s}`;
+    const u = new URL(withProto);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (!u.hostname || !u.hostname.includes(".")) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+function isSameOrSubdomain(observedHost, baseHost) {
+  if (!observedHost || !baseHost) return false;
+  return observedHost === baseHost || observedHost.endsWith(`.${baseHost}`);
+}
+
+/**
+ * Route-specific URL destination verifier.
+ * Rejects unrelated destinations and lookalike domains (`evil-example.org`, `example.org.attacker.invalid`)
+ * while permitting canonical `www.`, `http->https`, sub-paths, and explicit legitimate redirect aliases.
+ */
+function doesUrlMatchExpectedTarget(expectedTarget, observedUrl) {
+  const expUrl = parseHttpUrlSafe(expectedTarget);
+  if (!expUrl) {
+    return { matched: false, reason: "invalid_expected_url", detail: `Invalid expected URL "${expectedTarget}"` };
+  }
+  const obsRaw = String(observedUrl || "").trim();
+  if (!obsRaw || /^(?:about:blank|chrome:\/\/newtab|edge:\/\/newtab)/i.test(obsRaw)) {
+    return { matched: false, reason: "blank_or_newtab", detail: `Browser remained on blank/new-tab page (${obsRaw || "empty"})` };
+  }
+  const obsUrl = parseHttpUrlSafe(obsRaw);
+  if (!obsUrl) {
+    return { matched: false, reason: "unparseable_observed_url", detail: `Observed URL "${obsRaw}" is not a valid HTTP(S) destination` };
+  }
+
+  const expHost = normalizeHostname(expUrl.hostname);
+  const obsHost = normalizeHostname(obsUrl.hostname);
+
+  const directHostMatch = isSameOrSubdomain(obsHost, expHost);
+  const allowedAliases = LEGITIMATE_HOST_REDIRECTS[expHost] || [];
+  const aliasHostMatch = allowedAliases.some((alias) => isSameOrSubdomain(obsHost, normalizeHostname(alias)));
+
+  if (!directHostMatch && !aliasHostMatch) {
+    return {
+      matched: false,
+      reason: "url_host_mismatch",
+      detail: `Expected navigation to "${expHost}", but observed "${obsHost}" (${obsUrl.href})`,
+    };
+  }
+
+  // If expected URL specified a non-root path on the exact same host (and did not redirect to an auth host),
+  // require the observed path to share the leading path segment rather than an unrelated repo/page.
+  const expSegs = expUrl.pathname.split("/").filter(Boolean);
+  const obsSegs = obsUrl.pathname.split("/").filter(Boolean);
+  if (directHostMatch && expSegs.length > 0 && obsSegs.length > 0) {
+    if (expSegs[0].toLowerCase() !== obsSegs[0].toLowerCase()) {
+      return {
+        matched: false,
+        reason: "url_path_mismatch",
+        detail: `Expected path "/${expSegs[0]}" on "${expHost}", but observed "${obsUrl.pathname}"`,
+      };
+    }
+  }
+
+  return {
+    matched: true,
+    reason: aliasHostMatch && !directHostMatch ? "legitimate_redirect_matched" : "url_host_matched",
+    detail: `Verified navigation to ${obsUrl.href}`,
+  };
+}
+
+/**
+ * Route-specific application/window identity verifier.
+ * Enforces process identity (`appName`) ahead of window title so same-title windows in a different
+ * application (e.g. Notepad editing "Calculator - Notepad") can never impersonate Calculator!
+ */
+function doesWindowMatchAppTarget(targetQuery, afterSnap, { plan = null } = {}) {
+  if (!afterSnap || typeof afterSnap !== "object") {
+    return { matched: false, reason: "missing_observation", detail: "No post-action window observation available." };
+  }
+  if (afterSnap.minimized === true) {
+    return { matched: false, reason: "window_minimized", detail: "Candidate window is minimized." };
+  }
+
+  const qRaw = String(targetQuery || "").trim();
+  const qLow = qRaw.toLowerCase().replace(/^["']|["']$/g, "");
+  if (!qLow) {
+    return { matched: false, reason: "missing_target", detail: "No target application specified." };
+  }
+
+  const resolvedPlan = plan || resolveOpenTarget(qRaw);
+  const afterProc = normalizeProcName(afterSnap.appName || afterSnap.exe || "");
+  const afterTitle = String(afterSnap.windowTitle || afterSnap.title || "").trim();
+  const afterTitleLow = afterTitle.toLowerCase();
+
+  if (!afterProc && !afterTitleLow) {
+    return { matched: false, reason: "empty_observation", detail: "Window observation contains no process or title identity." };
+  }
+
+  const expectedProcs = new Set();
+  const aliasKey = PROCESS_ALIASES[qLow] || PROCESS_ALIASES[normalizeProcName(qLow)];
+  if (aliasKey) {
+    for (const eq of PROCESS_FAMILY_EQUIVALENTS[aliasKey] || [aliasKey]) expectedProcs.add(eq);
+  }
+  if (resolvedPlan && Array.isArray(resolvedPlan.processHints)) {
+    for (const h of resolvedPlan.processHints) {
+      const nh = normalizeProcName(h);
+      if (nh && nh !== "applicationframehost") {
+        expectedProcs.add(nh);
+        for (const eq of PROCESS_FAMILY_EQUIVALENTS[nh] || []) expectedProcs.add(eq);
+      }
+    }
+  }
+  if (resolvedPlan && resolvedPlan.kind === "folder") {
+    expectedProcs.add("explorer");
+  }
+
+  // 1) Known application process family check
+  if (expectedProcs.size > 0) {
+    if (afterProc && expectedProcs.has(afterProc)) {
+      // For folder open, also check folder title token when title is present
+      if (resolvedPlan && resolvedPlan.kind === "folder" && afterTitleLow) {
+        const folderTok = String(resolvedPlan.label || qLow).replace(/\s+folder$/i, "").trim().toLowerCase();
+        if (folderTok && !afterTitleLow.includes(folderTok) && afterTitleLow !== "file explorer") {
+          return {
+            matched: false,
+            reason: "wrong_folder_window",
+            detail: `Explorer is active ("${afterTitle}"), but does not match requested folder "${folderTok}".`,
+          };
+        }
+      }
+      return {
+        matched: true,
+        reason: "process_identity_matched",
+        detail: `Verified active application "${afterSnap.appName || afterProc}"`,
+      };
+    }
+
+    // Windows UWP container host fallback: only when appName is literally ApplicationFrameHost AND title matches word-bounded app label
+    if (afterProc === "applicationframehost" && afterTitleLow) {
+      const labelCandidate = String((resolvedPlan && resolvedPlan.label) || qLow).toLowerCase();
+      const wb = new RegExp(`\\b${escapeRx(labelCandidate)}\\b`, "i");
+      if (wb.test(afterTitle)) {
+        return {
+          matched: true,
+          reason: "uwp_frame_title_matched",
+          detail: `Verified UWP window "${afterTitle}"`,
+        };
+      }
+    }
+
+    // CRITICAL: Same-title & wrong-app defense — if `afterProc` is a different process (e.g. Paint or Notepad),
+    // reject immediately even if `afterTitle` happens to contain the word "Calculator"!
+    return {
+      matched: false,
+      reason: "wrong_application_process",
+      detail: `Expected process [${[...expectedProcs].join(", ")}], but foreground is "${afterSnap.appName || afterProc || "unknown"}" ("${afterTitle}").`,
+    };
+  }
+
+  // 2) Custom / non-catalog application or window query
+  const qNormProc = normalizeProcName(qLow);
+  if (afterProc && afterProc === qNormProc) {
+    return { matched: true, reason: "exact_process_matched", detail: `Verified process "${afterProc}"` };
+  }
+  // If `afterProc` is a known distinct built-in process (like Paint or Notepad) that wasn't asked for,
+  // only match title if the user wasn't asking for a different app name.
+  if (qLow.length >= 3) {
+    const wb = new RegExp(`\\b${escapeRx(qLow)}\\b`, "i");
+    if (afterProc && wb.test(afterProc)) {
+      return { matched: true, reason: "process_token_matched", detail: `Verified process "${afterProc}"` };
+    }
+    if (!KNOWN_DISTINCT_PROCESSES.has(qNormProc) && afterTitle && wb.test(afterTitle)) {
+      return { matched: true, reason: "window_title_matched", detail: `Verified window title "${afterTitle}"` };
+    }
+  }
+
+  return {
+    matched: false,
+    reason: "window_target_mismatch",
+    detail: `Foreground window "${afterSnap.appName || "unknown"}" ("${afterTitle}") does not match "${qRaw}".`,
+  };
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -482,15 +745,13 @@ async function executeVerifiedOpen(
       selfPid,
       timeoutMs: pollTimeoutMs,
       intervalMs: pollIntervalMs,
-      matchFn: (w) => {
-        if (!beforeHwnds.has(Number(w.hwnd))) return true;
-        const appLow = String(w.appName || "").toLowerCase();
-        const titleLow = String(w.title || "").toLowerCase();
-        if (hints.length && hints.includes(appLow)) return true;
-        if (qLow && (appLow.includes(qLow) || titleLow.includes(qLow))) return true;
-        if (labelLow && (appLow.includes(labelLow) || titleLow.includes(labelLow))) return true;
-        return false;
-      },
+      matchFn: (w) =>
+        doesWindowMatchAppTarget(plan.query || plan.label, {
+          appName: w.appName,
+          windowTitle: w.title,
+          hwnd: w.hwnd,
+          minimized: w.minimized,
+        }, { plan }).matched,
     });
 
     if (!launchedWin && uia) {
@@ -751,6 +1012,10 @@ async function executeVerifiedFocusApp(
 module.exports = {
   BROWSER_PROCESS_SET,
   PROCESS_ALIASES,
+  PROCESS_FAMILY_EQUIVALENTS,
+  normalizeProcName,
+  doesUrlMatchExpectedTarget,
+  doesWindowMatchAppTarget,
   findMatchingOpenWindow,
   waitForMatchingWindow,
   executeVerifiedOpen,

@@ -20,6 +20,9 @@ const { decomposeCompoundInstruction } = require("./instruction-stream");
 const { computeStateId } = require("./phase7-guard");
 const { LocalResultVerifier, redactActionSummary } = require("./safety-engine");
 const { resolveResourceLocks } = require("./task-queue");
+const { resolveOpenTarget } = require("./customer-intents");
+
+const PROPOSAL_CONTRACT_VERSION = "skyfall.proposal.v1";
 
 const INTELLIGENCE_TIERS = Object.freeze({
   TIER_0_DETERMINISTIC: Object.freeze({ tier: 0, id: "deterministic_local", cloud: false, label: "Exact deterministic local command" }),
@@ -390,6 +393,10 @@ function validateActionEnvelope(
     reason: null,
     errors: [],
     envelope: {
+      ...(envelope.contractVersion ? { contractVersion: String(envelope.contractVersion) } : {}),
+      ...(envelope.sessionId ? { sessionId: String(envelope.sessionId) } : {}),
+      ...(Number.isInteger(Number(envelope.sessionGeneration)) ? { sessionGeneration: Number(envelope.sessionGeneration) } : {}),
+      ...(envelope.cmdId ? { cmdId: String(envelope.cmdId) } : {}),
       taskId,
       actionId,
       observationVersion: obsVer,
@@ -527,7 +534,311 @@ class StreamedProposalAccumulator {
   reset() {
     this.buffer = "";
     this.seenActionIds.clear();
+    this.activeSessionId = null;
+    this.activeSessionGeneration = null;
   }
+
+  resetForSession(sessionId, sessionGeneration = 1) {
+    this.buffer = "";
+    this.seenActionIds.clear();
+    this.activeSessionId = sessionId ? String(sessionId) : null;
+    this.activeSessionGeneration = Number.isInteger(Number(sessionGeneration)) ? Number(sessionGeneration) : 1;
+  }
+}
+
+/**
+ * Derive an executable `CommandExecutor` wire command strictly from a validated `skyfall.proposal.v1`
+ * envelope so unvalidated raw fields on `cmd` cannot bypass envelope validation.
+ */
+function deriveCommandFromValidatedEnvelope(validatedEnvelope, rawCmd = null) {
+  const p = validatedEnvelope.params || {};
+  const tgt = validatedEnvelope.targetIdentity || {};
+  const derived = {
+    cmd_id: validatedEnvelope.actionId,
+    line: String(p.line || ""),
+    seq: Number.isInteger(Number(p.seq)) ? Number(p.seq) : validatedEnvelope.observationVersion,
+    frame_seq: validatedEnvelope.observationVersion,
+    mode: String(p.mode || "background"),
+  };
+  if (tgt.kind === "uia" && tgt.table !== undefined && tgt.n !== undefined) {
+    derived.element = { table: String(tgt.table), n: Number(tgt.n) };
+    if (tgt.axOnly || p.axOnly) derived.ax_only = true;
+  } else if (p.element && p.element.table !== undefined && p.element.n !== undefined) {
+    derived.element = { table: String(p.element.table), n: Number(p.element.n) };
+    if (p.axOnly) derived.ax_only = true;
+  }
+  if (tgt.kind === "coords" && tgt.bounds && Number.isFinite(Number(tgt.bounds.x)) && Number.isFinite(Number(tgt.bounds.y))) {
+    derived.target = { x: Number(tgt.bounds.x), y: Number(tgt.bounds.y) };
+  } else if (p.target && Number.isFinite(Number(p.target.x)) && Number.isFinite(Number(p.target.y))) {
+    derived.target = { x: Number(p.target.x), y: Number(p.target.y) };
+  }
+  if (p.hasImage && rawCmd && typeof rawCmd.image === "string") {
+    derived.image = rawCmd.image;
+  }
+  return derived;
+}
+
+/**
+ * Upgrade 12: Production 1-to-1 Python-to-Desktop `computer.commands` Proposal Batch Validator & Binder.
+ */
+function bindAndValidateBrainCommandBatch(
+  data,
+  {
+    accumulator = null,
+    sessionId = null,
+    sessionGeneration = null,
+    minInstructionRevision = 1,
+    currentObservationVersion = null,
+    maxObservationLag = 5,
+    requireProposals = true,
+    now = Date.now(),
+  } = {}
+) {
+  const cmds = data && Array.isArray(data.cmds) ? data.cmds : [];
+  if (!cmds.length) {
+    return { ok: true, empty: true, derivedCmds: [], validatedEnvelopes: [] };
+  }
+
+  const acc = accumulator || new StreamedProposalAccumulator();
+  let candidateEnvelopes = null;
+
+  if (data && typeof data.proposalChunk === "string") {
+    const fed = acc.pushChunk(data.proposalChunk, {
+      now,
+      minInstructionRevision,
+      currentObservationVersion,
+      maxObservationLag,
+    });
+    if (fed.rejected.length > 0 || fed.hasPendingFragment || !fed.validProposals.length) {
+      const reason =
+        (fed.rejected[0] && fed.rejected[0].reason) ||
+        (fed.hasPendingFragment ? "incomplete_stream_fragment" : "empty_proposal_stream");
+      return { ok: false, reason, derivedCmds: [] };
+    }
+    candidateEnvelopes = fed.validProposals;
+  } else if (data && Array.isArray(data.envelopes)) {
+    if (data.proposalContract && data.proposalContract !== PROPOSAL_CONTRACT_VERSION) {
+      return { ok: false, reason: `unsupported_proposal_contract:${data.proposalContract}`, derivedCmds: [] };
+    }
+    candidateEnvelopes = data.envelopes;
+  }
+
+  if (!candidateEnvelopes) {
+    if (requireProposals) {
+      return { ok: false, reason: "missing_proposal_envelope", derivedCmds: [] };
+    }
+    const converted = [];
+    for (const c of cmds) {
+      const lineStr = String((c && c.line) || "").trim();
+      const modeStr = String((c && c.mode) || "background");
+      const isSafeLegacy =
+        modeStr === "dry-run" ||
+        modeStr === "guide" ||
+        /^release(?:\s+mouse)?$/i.test(lineStr) ||
+        /^inspect\b/i.test(lineStr) ||
+        /^wait\b/i.test(lineStr);
+      if (!isSafeLegacy) {
+        return { ok: false, reason: "legacy_unvalidated_mutation_refused", derivedCmds: [] };
+      }
+      converted.push({ ...c });
+    }
+    return { ok: true, legacyConverted: true, derivedCmds: converted, validatedEnvelopes: [] };
+  }
+
+  if (candidateEnvelopes.length !== cmds.length) {
+    return {
+      ok: false,
+      reason: `proposal_count_mismatch:${candidateEnvelopes.length}_vs_${cmds.length}`,
+      derivedCmds: [],
+    };
+  }
+
+  const alreadyMarkedViaStream = Boolean(data && typeof data.proposalChunk === "string");
+  const validatedBatch = [];
+  const batchIds = new Set();
+
+  for (let i = 0; i < cmds.length; i++) {
+    const rawCmd = cmds[i];
+    const rawEnv = candidateEnvelopes[i];
+    if (!rawCmd || typeof rawCmd !== "object") {
+      return { ok: false, reason: "malformed_command_item", derivedCmds: [] };
+    }
+
+    const check = alreadyMarkedViaStream
+      ? { valid: true, envelope: rawEnv }
+      : validateActionEnvelope(rawEnv, {
+          now,
+          minInstructionRevision,
+          currentObservationVersion,
+          maxObservationLag,
+        });
+    if (!check.valid) {
+      return { ok: false, reason: check.reason || "invalid_envelope", errors: check.errors, derivedCmds: [] };
+    }
+    const env = check.envelope;
+
+    if (env.contractVersion && env.contractVersion !== PROPOSAL_CONTRACT_VERSION) {
+      return { ok: false, reason: `unsupported_contract_version:${env.contractVersion}`, derivedCmds: [] };
+    }
+    if (sessionId && env.sessionId && String(env.sessionId) !== String(sessionId)) {
+      return { ok: false, reason: "session_id_mismatch", derivedCmds: [] };
+    }
+    if (
+      sessionGeneration !== null &&
+      sessionGeneration !== undefined &&
+      env.sessionGeneration !== undefined &&
+      Number(env.sessionGeneration) !== Number(sessionGeneration)
+    ) {
+      return { ok: false, reason: "session_generation_mismatch", derivedCmds: [] };
+    }
+
+    const cmdId = String(rawCmd.cmd_id || "").trim();
+    if (!cmdId || env.actionId !== cmdId || (env.cmdId && env.cmdId !== cmdId)) {
+      return { ok: false, reason: "action_id_cmd_id_mismatch", derivedCmds: [] };
+    }
+    if (batchIds.has(cmdId) || (!alreadyMarkedViaStream && acc.hasSeenActionId(cmdId))) {
+      return { ok: false, reason: "duplicate_proposal", derivedCmds: [] };
+    }
+    batchIds.add(cmdId);
+
+    const cmdFrameSeq = Number(rawCmd.frame_seq ?? rawCmd.seq ?? -1);
+    if (Number.isFinite(cmdFrameSeq) && cmdFrameSeq >= 0 && env.observationVersion !== cmdFrameSeq) {
+      return { ok: false, reason: "observation_version_frame_seq_mismatch", derivedCmds: [] };
+    }
+
+    const envLine = typeof env.params.line === "string" ? env.params.line : "";
+    if (!envLine || envLine !== String(rawCmd.line || "")) {
+      return { ok: false, reason: "command_line_parameter_mismatch", derivedCmds: [] };
+    }
+    if (env.params.mode && rawCmd.mode && String(env.params.mode) !== String(rawCmd.mode)) {
+      return { ok: false, reason: "command_mode_mismatch", derivedCmds: [] };
+    }
+    if (Boolean(env.params.axOnly) !== Boolean(rawCmd.ax_only)) {
+      return { ok: false, reason: "ax_only_parameter_mismatch", derivedCmds: [] };
+    }
+    if (rawCmd.element) {
+      const et = env.targetIdentity;
+      if (
+        !et ||
+        et.kind !== "uia" ||
+        String(et.table) !== String(rawCmd.element.table) ||
+        Number(et.n) !== Number(rawCmd.element.n)
+      ) {
+        return { ok: false, reason: "element_target_mismatch", derivedCmds: [] };
+      }
+    } else if (rawCmd.target) {
+      const ct = env.targetIdentity;
+      if (
+        !ct ||
+        ct.kind !== "coords" ||
+        !ct.bounds ||
+        Number(ct.bounds.x) !== Number(rawCmd.target.x) ||
+        Number(ct.bounds.y) !== Number(rawCmd.target.y)
+      ) {
+        return { ok: false, reason: "coordinate_target_mismatch", derivedCmds: [] };
+      }
+    }
+
+    validatedBatch.push({ env, rawCmd });
+  }
+
+  if (!alreadyMarkedViaStream) {
+    for (const { env } of validatedBatch) {
+      acc.markActionId(env.actionId);
+    }
+  }
+
+  const derivedCmds = validatedBatch.map(({ env, rawCmd }) => deriveCommandFromValidatedEnvelope(env, rawCmd));
+  return {
+    ok: true,
+    derivedCmds,
+    validatedEnvelopes: validatedBatch.map((x) => x.env),
+  };
+}
+
+/**
+ * Upgrade 14: Production Deterministic Local Replanner.
+ */
+function createProductionLocalReplanner({ planner } = {}) {
+  return async function productionLocalReplan({
+    failedStep,
+    freshState,
+    verification,
+    res,
+    completedSteps = [],
+    attempt = 1,
+  } = {}) {
+    if (!failedStep || !failedStep.route || !planner) return null;
+    if (verification && (verification.status === "unknown" || verification.status === "acknowledged")) {
+      return null;
+    }
+    if (res && res.partialProgress && Number(res.partialProgress.insertedChars || 0) > 0) {
+      return null;
+    }
+
+    const route = failedStep.route;
+    const errCode = String((res && res.error) || "").toLowerCase();
+
+    if (
+      (route.kind === "focus_app" || route.kind === "switch_window") &&
+      (errCode === "window_not_found" || errCode === "window_not_open" || (verification && verification.status === "failed"))
+    ) {
+      const query = String(route.query || route.target || "").trim();
+      if (!query) return null;
+
+      const tabs = freshState && Array.isArray(freshState.browserTabs) ? freshState.browserTabs : [];
+      if (tabs.length > 0) {
+        const qLow = query.toLowerCase();
+        const tabHits = tabs.filter(
+          (t) =>
+            String(t.title || "").toLowerCase().includes(qLow) ||
+            String(t.url || "").toLowerCase().includes(qLow)
+        );
+        if (tabHits.length === 1 && Number.isInteger(Number(tabHits[0].index))) {
+          return planner.createPlan(`switch to tab ${Number(tabHits[0].index)}`);
+        }
+        if (tabHits.length > 1) return null;
+      }
+
+      if (errCode === "window_not_found" || errCode === "window_not_open") {
+        const openPlan = resolveOpenTarget(query);
+        if (openPlan && (openPlan.kind === "builtin_app" || openPlan.kind === "folder" || openPlan.kind === "shortcut")) {
+          return planner.createPlan(`open ${query}`);
+        }
+      }
+      return null;
+    }
+
+    if (
+      route.kind === "uia_click_named" &&
+      (errCode === "control_not_found" || errCode === "target_not_found" || errCode === "foreground_mismatch")
+    ) {
+      const openWins = freshState && Array.isArray(freshState.openWindows) ? freshState.openWindows : [];
+      const priorOpenStep = [...completedSteps]
+        .reverse()
+        .find((s) => s.ok && s.verified && s.result && s.result.appName);
+      if (priorOpenStep && openWins.length > 0 && attempt === 1) {
+        const intendedApp = String(priorOpenStep.result.appName || "").trim();
+        const curApp = String((freshState && freshState.appName) || "").trim();
+        const stillExists = openWins.filter(
+          (w) => String(w.appName || "").toLowerCase() === intendedApp.toLowerCase()
+        );
+        if (intendedApp && curApp.toLowerCase() !== intendedApp.toLowerCase() && stillExists.length === 1) {
+          return planner.createPlan(`switch to ${intendedApp}, then ${failedStep.command}`);
+        }
+      }
+      const els = freshState && Array.isArray(freshState.elements) ? freshState.elements : [];
+      const targetName = String(route.query || route.name || "").trim().toLowerCase();
+      if (targetName && els.length > 0) {
+        const hits = els.filter((e) => e.enabled !== false && String(e.title || "").toLowerCase().includes(targetName));
+        if (hits.length === 1 && Number.isInteger(Number(hits[0].n))) {
+          return planner.createPlan(`click #${Number(hits[0].n)}`);
+        }
+      }
+    }
+
+    return null;
+  };
 }
 
 /**
@@ -782,6 +1093,7 @@ class LocalMultiStepPlanner {
     this.workflows = workflows;
     this.sessionManager = sessionManager;
     this.verifier = verifier || new LocalResultVerifier();
+    this.defaultReplan = createProductionLocalReplanner({ planner: this });
   }
 
   createPlan(rawGoal, { activeApp = "" } = {}) {
@@ -861,7 +1173,7 @@ class LocalMultiStepPlanner {
     {
       executeStep,
       readState = null,
-      replan = null,
+      replan = undefined,
       replanIsModel = false,
       maxReplans = 2,
       token = null,
@@ -870,6 +1182,7 @@ class LocalMultiStepPlanner {
       budgetOverrides = {},
     } = {}
   ) {
+    const activeReplanner = replan !== undefined ? replan : this.defaultReplan;
     const plan =
       typeof planOrGoal === "string" ? this.createPlan(planOrGoal) : planOrGoal;
     if (!plan || !plan.ok) {
@@ -897,15 +1210,23 @@ class LocalMultiStepPlanner {
     }
 
     const session = this.sessionManager || new InteractiveSessionManager();
+    const goalSummary = plan.steps.map((s) => s.command).join(" -> ");
     if (!session.state.active) {
       session.startSession({
-        goal: plan.steps.map((s) => s.command).join(" -> "),
+        goal: goalSummary,
         tokenMode,
         zeroCloudMode,
         budgetOverrides,
       });
-    } else if (zeroCloudMode && !session.guard.zeroCloudMode) {
-      session.guard.reset({ tokenMode, zeroCloudMode, overrides: budgetOverrides });
+    } else {
+      session.updateGoal(goalSummary);
+      if (
+        session.guard.stopped ||
+        (zeroCloudMode && !session.guard.zeroCloudMode) ||
+        Object.keys(budgetOverrides || {}).length > 0
+      ) {
+        session.guard.reset({ tokenMode, zeroCloudMode, overrides: budgetOverrides });
+      }
     }
 
     const expectedGeneration = session.state.generation;
@@ -945,7 +1266,7 @@ class LocalMultiStepPlanner {
       if (!step.deterministic) {
         needsReplan = true;
         replanReason = `Step ${step.stepIndex + 1} ("${redactActionSummary(step.command)}") requires visual planning`;
-        if (typeof replan === "function" && replansUsed < maxReplans && !session.guard.stopped) {
+        if (typeof activeReplanner === "function" && replansUsed < maxReplans && !session.guard.stopped) {
           const freshForReplan = typeof readState === "function" ? await readState().catch(() => null) : null;
           if (isInterrupted()) return abortCancelled("cancelled_during_replan_read", stepResults);
           if (freshForReplan) session.updateObservation(freshForReplan);
@@ -954,6 +1275,8 @@ class LocalMultiStepPlanner {
             if (!modCharge.allowed) {
               return {
                 ok: false,
+                verified: false,
+                verifyStatus: "failed",
                 error: modCharge.code,
                 budgetStopped: true,
                 stopReason: modCharge.reason,
@@ -966,10 +1289,12 @@ class LocalMultiStepPlanner {
             }
           }
           replansUsed++;
-          const replacement = await replan({
+          const remainingBefore = [...pendingQueue];
+          const replacement = await activeReplanner({
             failedStep: step,
             freshState: freshForReplan,
             completedSteps: [...stepResults],
+            remainingSteps: remainingBefore,
             attempt: replansUsed,
           });
           if (isInterrupted()) return abortCancelled("cancelled_during_replan", stepResults);
@@ -977,7 +1302,7 @@ class LocalMultiStepPlanner {
           if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
             needsReplan = false;
             replanReason = null;
-            pendingQueue = [...nextPlan.steps];
+            pendingQueue = nextPlan.replacesAllRemaining ? [...nextPlan.steps] : [...nextPlan.steps, ...remainingBefore];
             continue;
           }
         }
@@ -1074,7 +1399,10 @@ class LocalMultiStepPlanner {
 
       // Connect LocalResultVerifier to verify the requested effect
       let verification;
-      if (typeof readState === "function" || (res && (res.uncertain || res.verified !== undefined || res.ok === false))) {
+      if (
+        typeof readState === "function" ||
+        (res && (res.uncertain || res.verified !== undefined || res.ok === false || (res.partialProgress && res.partialProgress.insertedChars > 0)))
+      ) {
         verification = this.verifier.verify({
           route: step.route,
           res,
@@ -1083,18 +1411,18 @@ class LocalMultiStepPlanner {
           expected: step.route ? { query: step.route.query || step.route.target || "" } : {},
         });
       } else {
-        // Synthetic unit step without state reader: honor res.ok unless uncertain/failed
         const okNoUncertain = Boolean(res && res.ok && !res.uncertain);
         verification = {
-          verified: okNoUncertain,
-          status: okNoUncertain ? "acknowledged" : res && res.uncertain ? "unknown" : "failed",
+          verified: Boolean(okNoUncertain && res && res.verified === true),
+          status: okNoUncertain ? (res && res.verified === true ? "verified" : "acknowledged") : res && res.uncertain ? "unknown" : "failed",
           uncertain: Boolean(res && res.uncertain),
           signal: "executor_ack",
           detail: (res && (res.reply || res.error)) || "",
         };
       }
 
-      const isUncertain = Boolean((res && res.uncertain) || (verification && verification.status === "unknown"));
+      const hasPartialInsert = Boolean(res && res.partialProgress && Number(res.partialProgress.insertedChars || 0) > 0 && !(res && res.verified === true));
+      const isUncertain = Boolean((res && res.uncertain) || hasPartialInsert || (verification && verification.status === "unknown"));
       const verified = Boolean(res && res.ok && !isUncertain && verification.verified);
       const stepOk = Boolean(
         res &&
@@ -1135,16 +1463,28 @@ class LocalMultiStepPlanner {
         result: res,
       });
 
+      if (stepOk && !verified && pendingQueue.length > 0 && typeof readState === "function") {
+        replanReason = `Stopped before dependent step "${redactActionSummary(pendingQueue[0].command)}": prerequisite "${redactActionSummary(step.command)}" was ${verification.status} (not independently verified).`;
+        stepResults[stepResults.length - 1].blockedDependentStep = redactActionSummary(pendingQueue[0].command);
+        break;
+      }
+
       if (!stepOk) {
+        if (isUncertain && pendingQueue.length > 0) {
+          stepResults[stepResults.length - 1].blockedDependentStep = redactActionSummary(pendingQueue[0].command);
+        }
         if (
-          typeof replan === "function" &&
+          typeof activeReplanner === "function" &&
           replansUsed < maxReplans &&
           outcomeCheck.allowed &&
           !session.guard.stopped &&
           !isUncertain
         ) {
+          const freshForReplan = typeof readState === "function" ? await readState().catch(() => afterState) : afterState;
+          if (isInterrupted()) return abortCancelled("cancelled_during_replan_read", stepResults);
+          if (freshForReplan) session.updateObservation(freshForReplan);
           if (replanIsModel) {
-            const modCharge = session.guard.consumeModelRequest({ tokens: 0, images: afterState ? 1 : 0, isRemote: true });
+            const modCharge = session.guard.consumeModelRequest({ tokens: 0, images: freshForReplan ? 1 : 0, isRemote: true });
             if (!modCharge.allowed) {
               needsReplan = false;
               replanReason = modCharge.reason;
@@ -1152,18 +1492,21 @@ class LocalMultiStepPlanner {
             }
           }
           replansUsed++;
-          const replacement = await replan({
+          const remainingBefore = [...pendingQueue];
+          const replacement = await activeReplanner({
             failedStep: step,
-            freshState: afterState,
+            freshState: freshForReplan,
             verification,
+            res,
             completedSteps: [...stepResults],
+            remainingSteps: remainingBefore,
             attempt: replansUsed,
           });
           if (isInterrupted()) return abortCancelled("cancelled_during_replan", stepResults);
           const nextPlan = typeof replacement === "string" ? this.createPlan(replacement) : replacement;
           if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
             stepResults[stepResults.length - 1].supersededByReplan = true;
-            pendingQueue = [...nextPlan.steps];
+            pendingQueue = nextPlan.replacesAllRemaining ? [...nextPlan.steps] : [...nextPlan.steps, ...remainingBefore];
             needsReplan = false;
             replanReason = null;
             continue;
@@ -1176,47 +1519,84 @@ class LocalMultiStepPlanner {
     }
 
     const activeStepResults = stepResults.filter((r) => !r.supersededByReplan);
+    const hasBlockedDependent = activeStepResults.some((r) => Boolean(r.blockedDependentStep));
     const allSucceeded =
       !needsReplan &&
+      !hasBlockedDependent &&
       !session.guard.stopped &&
       pendingQueue.length === 0 &&
       activeStepResults.length > 0 &&
       (replansUsed > 0 || activeStepResults.length >= plan.steps.length) &&
       activeStepResults.every((r) => r.ok && !r.uncertain);
 
-    if (allSucceeded && plan.steps.length >= 2 && this.workflows && typeof this.workflows.noteCompletedCommand === "function") {
+    const verifiedCount = activeStepResults.filter((r) => r.verified).length;
+    const acknowledgedCount = activeStepResults.filter((r) => r.ok && !r.verified && r.verifyStatus === "acknowledged").length;
+    const allVerified = Boolean(allSucceeded && verifiedCount === activeStepResults.length);
+    const overallVerifyStatus = allVerified
+      ? "verified"
+      : allSucceeded
+        ? "acknowledged"
+        : activeStepResults.some((r) => r.uncertain || r.verifyStatus === "unknown")
+          ? "unknown"
+          : "failed";
+
+    if (
+      allSucceeded &&
+      plan.steps.length >= 2 &&
+      this.workflows &&
+      typeof this.workflows.noteCompletedCommand === "function"
+    ) {
       this.workflows.noteCompletedCommand(
         plan.steps.map((s) => s.command),
         { ok: true, lane: "L0" }
       );
     }
 
+    let replyMsg;
+    if (allVerified) {
+      replyMsg = `Completed ${activeStepResults.length} verified local step(s) (${session.guard.modelRequestsUsed} model requests).`;
+    } else if (allSucceeded) {
+      replyMsg =
+        verifiedCount > 0
+          ? `Dispatched ${activeStepResults.length} local step(s) (${verifiedCount} verified, ${acknowledgedCount} acknowledged without effect readback; ${session.guard.modelRequestsUsed} model requests).`
+          : `Acknowledged ${activeStepResults.length} local step(s) without independent effect verification (${session.guard.modelRequestsUsed} model requests).`;
+    } else {
+      replyMsg = session.guard.stopReason || replanReason || "Plan stopped before completion.";
+    }
+
     return {
       ok: allSucceeded,
+      verified: allVerified,
+      verifyStatus: overallVerifyStatus,
+      stoppedOnUnprovenPrerequisite: hasBlockedDependent || undefined,
       needsReplan,
       replanReason,
       replansUsed,
       stoppedByGuard: Boolean(session.guard.stopped),
       stopCode: session.guard.stopCode || undefined,
-      stepsCompleted: stepResults.filter((r) => r.ok).length,
+      stepsCompleted: activeStepResults.filter((r) => r.ok).length,
+      stepsVerified: verifiedCount,
+      stepsAcknowledged: acknowledgedCount,
       totalSteps: plan.steps.length,
       modelRequests: session.guard.modelRequestsUsed,
       budget: session.guard.status(),
       results: stepResults,
-      reply: allSucceeded
-        ? `Completed ${stepResults.length} verified local step(s) (${session.guard.modelRequestsUsed} model requests).`
-        : session.guard.stopReason || replanReason || "Plan stopped before completion.",
+      reply: replyMsg,
     };
   }
 }
 
 module.exports = {
+  PROPOSAL_CONTRACT_VERSION,
   INTELLIGENCE_TIERS,
   CONTINUATION_PRESETS,
   classifyIntelligenceTier,
   ContinuationGuard,
   validateActionEnvelope,
   StreamedProposalAccumulator,
+  deriveCommandFromValidatedEnvelope,
+  bindAndValidateBrainCommandBatch,
+  createProductionLocalReplanner,
   InteractiveSessionManager,
   LocalMultiStepPlanner,
 };

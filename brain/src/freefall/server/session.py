@@ -352,6 +352,9 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        self.proposal_generation = 1
+        self.instruction_revision = 1
+        self.current_task_id = None
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -491,6 +494,12 @@ class Session:
         self.platform = platform
         if data.get("app_notes") is False:
             self.app_notes = False
+        session_gen = data.get("session_generation")
+        if type(session_gen) is int and session_gen >= 1:
+            self.proposal_generation = session_gen
+        instr_rev = data.get("instruction_revision")
+        if type(instr_rev) is int and instr_rev >= 1:
+            self.instruction_revision = instr_rev
         await self.emit(
             "session.created",
             session=self.id,
@@ -504,6 +513,7 @@ class Session:
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
+            **({"proposals_v1": True} if "proposals.v1" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -804,6 +814,14 @@ class Session:
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
+                s_gen = d.get("session_generation")
+                if type(s_gen) is int and s_gen >= 1:
+                    self.proposal_generation = s_gen
+                i_rev = d.get("instruction_revision")
+                if type(i_rev) is int and i_rev >= 1:
+                    self.instruction_revision = max(self.instruction_revision, i_rev)
+                else:
+                    self.instruction_revision += 1
                 if spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
