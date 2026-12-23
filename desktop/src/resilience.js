@@ -79,6 +79,21 @@ class CrashShield {
   }
 
   /**
+   * Wrap an async handler so unexpected helper/network errors are recorded (with secrets redacted)
+   * and contained cleanly without crashing the main process.
+   */
+  wrapAsync(source, fn, fallback = undefined) {
+    return async (...args) => {
+      try {
+        return await fn(...args);
+      } catch (err) {
+        this.recordError(source, err);
+        return typeof fallback === "function" ? fallback(err) : fallback;
+      }
+    };
+  }
+
+  /**
    * Attach process-level guards (idempotent). Returns an uninstall function for tests.
    */
   install(targetProcess = process) {

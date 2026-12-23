@@ -55,6 +55,13 @@ const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = requir
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
+const {
+  CentralActionAuthorizer,
+  ObservationBindingGuard,
+  CancellationController,
+  LocalResultVerifier,
+  HumanTakeoverDetector,
+} = require("./safety-engine");
 const { SemanticTargetResolver } = require("./semantic-targeting");
 const { TextComposer } = require("./text-composer");
 const { CrossAppWorkflowRunner } = require("./cross-app-workflow");
@@ -202,6 +209,12 @@ let localPlanner = null;
 let activeCancellationToken = null;
 // YOLO lives in memory only: every Skyfall launch starts back in Safety Mode.
 const yoloMode = new YoloMode();
+const actionAuthorizer = new CentralActionAuthorizer({ yoloMode });
+const observationGuard = new ObservationBindingGuard();
+const cancellationController = new CancellationController();
+const resultVerifier = new LocalResultVerifier();
+const takeoverDetector = new HumanTakeoverDetector();
+let brainTaskEpoch = 0;
 let coachSession = null;
 
 function finalizePendingL4Metric(ok, detailOverride = "") {
@@ -693,15 +706,22 @@ function triggerHardStop(source = "escape") {
     activeCancellationToken.cancel(source);
     activeCancellationToken = null;
   }
-  const released = executor ? executor.abort() : [];
-  const cancelledQueued = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
-  if (instructionStream) instructionStream.invalidateAll(source);
-  if (sessionManager) sessionManager.cancelPendingActions(source);
+  const cancelInfo = cancellationController.cancelAll(source, {
+    closeApproval: () => closePendingConfirm(false, "stopped"),
+    cancelQueue: () => (appTaskQueue ? appTaskQueue.cancelQueued() : 0),
+    abortExecutor: () => (executor ? executor.abort() : []),
+    invalidateStreams: (r) => (instructionStream ? instructionStream.invalidateAll(r) : 0),
+    cancelSession: (r) => (sessionManager ? sessionManager.cancelPendingActions(r) : 0),
+  });
+  const released = cancelInfo.releasedInputs;
+  const cancelledQueued = cancelInfo.cancelledQueued;
   isBusy = false;
   brainTaskActive = false;
+  brainTaskEpoch = 0;
+  takeoverDetector.disarm();
+  if (win32 && typeof win32.clearAgentCursor === "function") win32.clearAgentCursor();
   if (l4CapturePump) l4CapturePump.stop();
   if (visionBudget) visionBudget.endTask();
-  closePendingConfirm(false, "stopped");
   if (coachSession) coachSession.stop("stopped", { silent: true });
   if (perceptionEngine) perceptionEngine.stopSession();
   sendOverlay({ kind: "draw", op: "clear" });
@@ -709,10 +729,10 @@ function triggerHardStop(source = "escape") {
   sendOverlay({ kind: "cursor", state: "paused" });
   numbersVisible = false;
   if (brain && brain.verified) {
-    brain.sendInputNack(source === "user-input" ? "user-input" : "escape", [], released);
+    brain.sendInputNack(source === "user-input" || source === "human_takeover" ? "user-input" : "escape", [], released);
     brain.stopLive();
   }
-  sendBar({ type: "stopped", source, released, cancelledQueued });
+  sendBar({ type: "stopped", source, released, cancelledQueued, cancelEpoch: cancelInfo.epoch });
   return released;
 }
 
@@ -736,22 +756,40 @@ function startGlobalKeyMonitor() {
       }
       lastEscDown = escNow;
 
-      if (isBusy && activeMode === "drive" && win32.isAnyUserKeyDown()) {
-        triggerHardStop("user-input");
+      const pt = typeof win32.getCursorPos === "function" ? win32.getCursorPos() : null;
+
+      // Upgrade 25: Active human takeover during drive execution (physical keyboard, physical mouse click, or mouse deflection)
+      if ((isBusy || brainTaskActive) && activeMode === "drive") {
+        const check = takeoverDetector.evaluate({
+          agentActive: true,
+          userKeyDown: win32.isAnyUserKeyDown(),
+          anyMouseButtonDown: typeof win32.isAnyMouseButtonDown === "function" ? win32.isAnyMouseButtonDown() : false,
+          agentMouseDown: typeof win32.isAgentMouseDown === "function" ? win32.isAgentMouseDown() : false,
+          currentCursor: pt,
+          lastAgentCursor: typeof win32.getLastAgentCursor === "function" ? win32.getLastAgentCursor() : null,
+        });
+        if (check.takeover) {
+          aiCursorActiveUntil = 0;
+          triggerHardStop("human_takeover");
+          sendOverlay({ kind: "human_override", detail: check.detail });
+          if (pt) lastPolledMouse = pt;
+          return;
+        }
+      } else {
+        takeoverDetector.arm(pt);
       }
 
       // Instant Skyfall human-mouse-override fade when user moves physical mouse while AI cursor is visible
-      if (!isBusy && aiCursorActiveUntil > Date.now() && typeof win32.getCursorPos === "function") {
-        const pt = win32.getCursorPos();
-        if (pt && lastPolledMouse) {
+      if (!isBusy && aiCursorActiveUntil > Date.now() && pt) {
+        if (lastPolledMouse) {
           const moved = Math.hypot(pt.x - lastPolledMouse.x, pt.y - lastPolledMouse.y);
           if (moved > 28) {
             aiCursorActiveUntil = 0;
             sendOverlay({ kind: "human_override", detail: "Mouse moved" });
           }
         }
-        if (pt) lastPolledMouse = pt;
       }
+      if (pt) lastPolledMouse = pt;
     } catch {}
   }, 40);
 }
@@ -1951,25 +1989,54 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           recordAndPushMetric({ lane: "L1", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Highlighted "${top.title}"` });
           return { ok: true, lane: "L1" };
         }
-        if (route.risky && cfg.confirmations !== false) {
+        const authDecision = actionAuthorizer.authorize({
+          lane: "L1",
+          route,
+          command: clean,
+          targetLabel: top.title || "",
+          appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+          confirmationsEnabled: cfg.confirmations !== false,
+          readOnlyScope: Boolean(readOnlyScope),
+          privacyShielded: getEffectiveShieldState().shielded,
+        });
+        if (!authDecision.allowed) {
+          sendBar({ type: "say", text: authDecision.reason });
+          return { ok: false, lane: "L1", error: authDecision.category, reply: authDecision.reason };
+        }
+        const preBinding = observationGuard.captureBinding({
+          sessionGeneration: sessionManager.state.generation,
+          instructionRevision: sessionManager.state.instructionRevisions.length || 1,
+          snapshot: lastUiaSnapshot,
+          uiStateVersion: perceptionEngine && perceptionEngine.newest() ? perceptionEngine.newest().version : 1,
+          target: top,
+        });
+        if (authDecision.requiresApproval) {
           const ok = await requestLocalApproval({
             summary: `Click "${top.title}" (${top.role}) in ${(lastUiaSnapshot && lastUiaSnapshot.appName) || "this app"}`,
             appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+            hardGate: Boolean(authDecision.hardGate),
           });
           if (!ok) {
             sendBar({ type: "say", text: `Cancelled clicking "${top.title}".` });
             return { ok: false, error: "denied" };
           }
-          // State-bound stale-click check after approval: re-scan once if UI shifted while waiting
+          // Upgrade 22: 7-attribute stale-observation check after approval
           await refreshUiaSnapshot();
+          const refound = await uia.find({ query: route.query });
+          const retop = refound && refound.ok && refound.matches && refound.matches[0];
+          const reval = observationGuard.revalidateBeforeDispatch(preBinding, {
+            sessionGeneration: sessionManager.state.generation,
+            instructionRevision: sessionManager.state.instructionRevisions.length || 1,
+            snapshot: lastUiaSnapshot,
+            liveTarget: retop || null,
+            maxAgeMs: 30000, // allow approval review time while enforcing window/target/generation stability
+          });
           const stateCheck = verifyStateId(preStateId, lastUiaSnapshot);
-          if (stateCheck.stale) {
-            const refound = await uia.find({ query: route.query });
-            const retop = refound && refound.ok && refound.matches && refound.matches[0];
-            if (!retop || retop.score < 70) {
-              sendBar({ type: "say", text: `UI changed before clicking "${top.title}"; aborted safely to avoid a misclick.` });
+          if (stateCheck.stale || !reval.valid || !retop || retop.score < 70) {
+            if (!retop || retop.score < 70 || reval.mismatches.includes("session_generation_changed") || reval.mismatches.includes("foreground_app_changed")) {
+              sendBar({ type: "say", text: `UI changed before clicking "${top.title}" (${reval.mismatches.join(", ") || "stale"}); aborted safely to avoid a misclick.` });
               recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "stale state aborted" });
-              return { ok: false, lane: "L1", error: "stale_state" };
+              return { ok: false, lane: "L1", error: "stale_state", mismatches: reval.mismatches };
             }
             top = retop;
           }
@@ -2264,6 +2331,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     return { ok: false, lane: "L4", error: "privacy_shielded" };
   }
   brainTaskActive = true;
+  brainTaskEpoch = cancellationController.currentEpoch();
+  if (win32 && typeof win32.getCursorPos === "function") {
+    takeoverDetector.arm(win32.getCursorPos());
+  }
   pendingL4Metric = {
     action: clean,
     startedAt: t0,
@@ -2456,6 +2527,12 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   brain.on("msg:computer.commands", async (data) => {
     const cmds = Array.isArray(data.cmds) ? data.cmds : [];
     if (!cmds.length) return;
+    // Upgrade 23: Drop late AI responses from a cancelled or superseded epoch (zero resurrection!)
+    if (!brainTaskActive || !cancellationController.isEpochCurrent(brainTaskEpoch)) {
+      cancellationController.droppedLateCallbacks += 1;
+      brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: "cancelled_epoch" })));
+      return;
+    }
     if (readOnlyScope) {
       brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: "read_only_scope" })));
       return;
@@ -2959,6 +3036,13 @@ function handleBridgeStatus() {
     coach: coachSession ? coachSession.status() : { active: false },
     perception: perceptionEngine ? perceptionEngine.status() : null,
     session: sessionManager ? sessionManager.snapshot() : null,
+    safety: {
+      cancellation: cancellationController.stats(),
+      takeover: {
+        count: takeoverDetector.takeoverCount,
+        last: takeoverDetector.lastTakeover,
+      },
+    },
     inputCapabilities: HOST_INPUT_CAPABILITIES,
     displayTopology: computeDesktopTopology(getNormalizedDisplays()),
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },

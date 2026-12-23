@@ -24,6 +24,9 @@
   - Upgraded `win32.js` & `executor.js` with smooth speed-customizable cursor movement (`fast`/`deliberate`/`instant`), `hover`, mid-drag abort + return-to-origin, `F13–F24` & numpad VK keys, atomic 4-event UTF-16 surrogate-pair emoji typing, CRLF->LF single-Enter normalization, bounded `holdKey`/`releaseKey`, guaranteed `releaseAll()` on failure, and fixed Windows 11 `SW_HIDE` launch bug for direct Win32 GUI apps (`notepad.exe`, `explorer.exe`).
   - Added `text-composer.js` (`TextComposer`), `cross-app-workflow.js` (`CrossAppWorkflowRunner` + `/v1/cross-app`), and `semantic-targeting.js` (6-tier `SemanticTargetResolver` + consequential ambiguity refusal + `/v1/targeting`), and upgraded `SkyfallUia.cs` (`targetHwnd`, `TreeItem`/`DataItem`/`SplitButton`, `automationId`, `textReadouts`).
   - Live Windows 11 Acceptance verified across **8/8 installed desktop apps** (Antigravity, Windows Settings, Calculator `7 + 5 = 12` zero-mouse UIA execution & `Display is 12` readback, Notepad, File Explorer, Chrome, Edge, Visual Studio Code); Microsoft Office recorded honestly as not installed on test host (`unverified_not_installed_on_host`).
-- [ ] **Phase 20 — Real-Time Safety and Reliability (Upgrades 21–25)**
+- [x] **Phase 20 — Real-Time Safety and Reliability (Upgrades 21–25)**
+  - Added `desktop/src/safety-engine.js` (`CentralActionAuthorizer`, 7-attribute `ObservationBindingGuard`, monotonic `CancellationController`, 6-signal `LocalResultVerifier`, and active-task `HumanTakeoverDetector`), wired into `main.js`, `win32.js`, and `resilience.js`.
+  - Fixed Windows `msvcrt` post-crash handle teardown race in `brain/src/freefall/safety/acting.py` (3× consecutive `[100%]` `test_acting_lock.py` runs).
+  - Verified all 13 adversarial categories in `phase20-adversarial-safety.test.js` (21/21 passing) and authored `docs/ascension-security-report.md`.
 - [ ] **Phase 21 — Live Interactive Experience (Upgrades 26–28)**
 - [ ] **Phase 22 — Windows Productization and Performance (Upgrades 29–30)**

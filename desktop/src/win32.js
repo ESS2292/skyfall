@@ -181,6 +181,7 @@ function createWin32Driver(koffiModule) {
   let heldMouseButton = null;
   let dragOrigin = null;
   let cursorSpeedMode = "fast"; // "fast" | "deliberate" | "instant"
+  let lastAgentCursor = null; // { x, y, at } for distinguishing SKYF agent pointer motion from physical user takeover
 
   function virtualDesktopBounds() {
     return {
@@ -238,6 +239,7 @@ function createWin32Driver(koffiModule) {
     const ix = Math.round(x);
     const iy = Math.round(y);
     const { nx, ny } = toAbsCoords(ix, iy);
+    lastAgentCursor = { x: ix, y: iy, at: Date.now() };
     sendRaw([buildMouseInput(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
     SetCursorPos(ix, iy);
   }
@@ -311,14 +313,22 @@ function createWin32Driver(koffiModule) {
 
   function clickAt(x, y, button = "left", count = 1) {
     const [downFlag, upFlag] = buttonFlags(button);
-    const { nx, ny } = toAbsCoords(Math.round(x), Math.round(y));
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    const { nx, ny } = toAbsCoords(ix, iy);
     const base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    const events = [];
-    for (let i = 0; i < Math.max(1, Math.min(3, count)); i++) {
-      events.push(buildMouseInput(nx, ny, 0, base | downFlag));
-      events.push(buildMouseInput(nx, ny, 0, base | upFlag));
+    lastAgentCursor = { x: ix, y: iy, at: Date.now() };
+    heldMouseButton = button;
+    try {
+      const events = [];
+      for (let i = 0; i < Math.max(1, Math.min(3, count)); i++) {
+        events.push(buildMouseInput(nx, ny, 0, base | downFlag));
+        events.push(buildMouseInput(nx, ny, 0, base | upFlag));
+      }
+      sendRaw(events);
+    } finally {
+      heldMouseButton = null;
     }
-    sendRaw(events);
   }
 
   /**
@@ -339,6 +349,7 @@ function createWin32Driver(koffiModule) {
     } finally {
       unpinCursor();
       try {
+        lastAgentCursor = { x: before.x, y: before.y, at: Date.now() };
         SetCursorPos(before.x, before.y);
       } catch {}
     }
@@ -670,6 +681,11 @@ function createWin32Driver(koffiModule) {
     isEscapeDown,
     isAnyUserKeyDown,
     isAnyMouseButtonDown,
+    isAgentMouseDown: () => Boolean(heldMouseButton),
+    getLastAgentCursor: () => (lastAgentCursor ? { ...lastAgentCursor } : null),
+    clearAgentCursor: () => {
+      lastAgentCursor = null;
+    },
     heldNames: () => [...heldKeys].map((k) => `vk:${k}`),
   };
 }
