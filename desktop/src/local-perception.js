@@ -448,6 +448,7 @@ class SemanticPerceptionEngine {
 
     this._timer = null;
     this._inFlightGen = 0;
+    this._stopGen = 0;
     this._activeTaskChecker = null;
     this.statsData = {
       observations: 0,
@@ -475,6 +476,37 @@ class SemanticPerceptionEngine {
     this.statsData.hotplugInvalidations++;
   }
 
+  _wipeCaches() {
+    this.lastLumaGrid = null;
+    this.lastElements = [];
+    this.ring.length = 0;
+    this.invalidatedTargetKeys.clear();
+    this.ocrCache = { stateId: "", spans: [], text: "", at: 0 };
+  }
+
+  _buildShieldedState({ ts, displays, topology, pointer, pointerDisplay, reason }) {
+    this._wipeCaches();
+    return {
+      version: ++this.version,
+      displayEpoch: this.displayEpoch,
+      stateId: `shielded_${this.version}`,
+      capturedAt: ts,
+      shielded: true,
+      shieldReason: reason || "Privacy Shield active",
+      displays,
+      topology,
+      pointer: { x: pointer.x, y: pointer.y, displayId: pointerDisplay ? pointerDisplay.id : null },
+      foreground: null,
+      windows: [],
+      uiaElements: [],
+      domElements: [],
+      ocrSpans: [],
+      diff: { visual: null, ui: null, unchanged: false },
+      relocatedTargets: [],
+      cadence: this.cadence.status(),
+    };
+  }
+
   /**
    * Capture and unify one compact, versioned local DesktopPerceptionState.
    */
@@ -485,6 +517,7 @@ class SemanticPerceptionEngine {
     includeWindows = false,
   } = {}) {
     const gen = ++this._inFlightGen;
+    const startStopGen = this._stopGen;
     const ts = this.now();
     const displays = this.getDisplays() || [];
     const topology = computeDesktopTopology(displays);
@@ -499,29 +532,14 @@ class SemanticPerceptionEngine {
 
     // Fail-closed on Privacy Shield / Incognito Shield: return redacted state immediately without reading or storing controls/pixels.
     if (preShield && preShield.shielded) {
-      this.lastLumaGrid = null;
-      this.lastElements = [];
-      this.ring.length = 0;
-      const state = {
-        version: ++this.version,
-        displayEpoch: this.displayEpoch,
-        stateId: `shielded_${this.version}`,
-        capturedAt: ts,
-        shielded: true,
-        shieldReason: preShield.reason || "Privacy Shield active",
+      return this._buildShieldedState({
+        ts,
         displays,
         topology,
-        pointer: { x: pointer.x, y: pointer.y, displayId: pointerDisplay ? pointerDisplay.id : null },
-        foreground: null,
-        windows: [],
-        uiaElements: [],
-        domElements: [],
-        ocrSpans: [],
-        diff: { visual: null, ui: null, unchanged: false },
-        relocatedTargets: [],
-        cadence: this.cadence.status(),
-      };
-      return state;
+        pointer,
+        pointerDisplay,
+        reason: preShield.reason,
+      });
     }
 
     const [uiaSnap, winList, domSnap] = await Promise.all([
@@ -530,35 +548,21 @@ class SemanticPerceptionEngine {
       includeDom && this.fetchDomSnapshot ? Promise.resolve(this.fetchDomSnapshot()).catch(() => null) : Promise.resolve(null),
     ]);
 
-    // Drop stale observation if a newer observe() superseded this one or session was stopped/shielded mid-flight.
-    if (gen < this._inFlightGen) {
+    // Drop late observation if session stopped or a newer observe() superseded this one.
+    if (startStopGen !== this._stopGen || gen < this._inFlightGen) {
       this.statsData.staleDropped++;
-      return this.newest() || null;
+      return startStopGen !== this._stopGen ? null : this.newest() || null;
     }
     const postShield = this.getShieldState ? this.getShieldState() : { shielded: false, reason: null };
     if (postShield && postShield.shielded) {
-      this.lastLumaGrid = null;
-      this.lastElements = [];
-      this.ring.length = 0;
-      return {
-        version: ++this.version,
-        displayEpoch: this.displayEpoch,
-        stateId: `shielded_${this.version}`,
-        capturedAt: this.now(),
-        shielded: true,
-        shieldReason: postShield.reason || "Privacy Shield active",
+      return this._buildShieldedState({
+        ts: this.now(),
         displays,
         topology,
-        pointer: { x: pointer.x, y: pointer.y, displayId: pointerDisplay ? pointerDisplay.id : null },
-        foreground: null,
-        windows: [],
-        uiaElements: [],
-        domElements: [],
-        ocrSpans: [],
-        diff: { visual: null, ui: null, unchanged: false },
-        relocatedTargets: [],
-        cadence: this.cadence.status(),
-      };
+        pointer,
+        pointerDisplay,
+        reason: postShield.reason,
+      });
     }
 
     const uiaElements = Array.isArray(uiaSnap && uiaSnap.elements)
@@ -568,37 +572,30 @@ class SemanticPerceptionEngine {
     const activeRect = (uiaSnap && uiaSnap.frame) || null;
     const activeDisplay = pickDisplayForRect(displays, activeRect) || pointerDisplay || displays[0] || null;
 
-    const uiDiff = diffUiElements(this.lastElements, uiaElements);
-    if (uiDiff.relocatedTargets.length) {
-      this.statsData.relocationsDetected += uiDiff.relocatedTargets.length;
-      for (const rel of uiDiff.relocatedTargets) {
-        this.invalidatedTargetKeys.add(rel.key);
-        if (rel.id) this.invalidatedTargetKeys.add(`id:${rel.id}`);
-      }
-    }
-    // Clear invalidation markers for controls that remained stationary on this fresh walk.
-    const movedSet = new Set(uiDiff.relocatedTargets.map((r) => r.key));
-    for (const el of uiaElements) {
-      const k = elementStableKey(el);
-      if (k && !movedSet.has(k)) {
-        this.invalidatedTargetKeys.delete(k);
-        if (el.id) this.invalidatedTargetKeys.delete(`id:${el.id}`);
-      }
-    }
-    this.lastElements = uiaElements;
-
     let visualDiff = null;
+    let nextLumaGrid = this.lastLumaGrid;
     if (includeVisualGrid && this.captureNativeGrid && activeDisplay) {
       const gridRes = await Promise.resolve(
         this.captureNativeGrid({ display: activeDisplay, passwordRects })
       ).catch(() => null);
-      if (gen < this._inFlightGen) {
+      if (startStopGen !== this._stopGen || gen < this._inFlightGen) {
         this.statsData.staleDropped++;
-        return this.newest() || null;
+        return startStopGen !== this._stopGen ? null : this.newest() || null;
       }
-      if (gridRes && gridRes.ok && gridRes.lumaGrid) {
+      const gridShield = this.getShieldState ? this.getShieldState() : { shielded: false, reason: null };
+      if (gridShield && gridShield.shielded) {
+        return this._buildShieldedState({
+          ts: this.now(),
+          displays,
+          topology,
+          pointer,
+          pointerDisplay,
+          reason: gridShield.reason,
+        });
+      }
+      if (gridRes && gridRes.ok && !gridRes.shielded && gridRes.lumaGrid) {
         visualDiff = diffLumaGrids(this.lastLumaGrid, gridRes.lumaGrid, activeDisplay);
-        this.lastLumaGrid = gridRes.lumaGrid;
+        nextLumaGrid = gridRes.lumaGrid;
       }
     }
 
@@ -626,11 +623,29 @@ class SemanticPerceptionEngine {
     const stateId = crypto.createHash("sha256").update(canonicalFingerprint).digest("hex").slice(0, 16);
 
     let ocrSpans = [];
+    let fetchedFreshOcr = false;
     if (includeOcr && this.fetchOcr && activeDisplay) {
-      if (this.ocrCache.stateId === stateId && (!visualDiff || visualDiff.unchanged)) {
+      if (this.ocrCache.stateId === stateId && this.ocrCache.spans.length > 0 && (!visualDiff || visualDiff.unchanged)) {
         ocrSpans = this.ocrCache.spans;
       } else {
         const ocrRes = await Promise.resolve(this.fetchOcr({ display: activeDisplay })).catch(() => null);
+        // CRITICAL (Upgrades 01 & 23): Recheck stop generation, in-flight generation, and Privacy Shield
+        // AFTER awaited OCR before writing ocrCache or repopulating the observation ring!
+        if (startStopGen !== this._stopGen || gen < this._inFlightGen) {
+          this.statsData.staleDropped++;
+          return startStopGen !== this._stopGen ? null : this.newest() || null;
+        }
+        const ocrShield = this.getShieldState ? this.getShieldState() : { shielded: false, reason: null };
+        if (ocrShield && ocrShield.shielded) {
+          return this._buildShieldedState({
+            ts: this.now(),
+            displays,
+            topology,
+            pointer,
+            pointerDisplay,
+            reason: ocrShield.reason,
+          });
+        }
         if (ocrRes && ocrRes.ok && !ocrRes.shielded) {
           ocrSpans = Array.isArray(ocrRes.lines)
             ? ocrRes.lines
@@ -638,11 +653,37 @@ class SemanticPerceptionEngine {
               ? ocrRes.matches
               : [];
           this.ocrCache = { stateId, spans: ocrSpans, text: String(ocrRes.text || ""), at: this.now() };
+          fetchedFreshOcr = true;
         }
       }
     } else if (this.ocrCache.stateId === stateId) {
       ocrSpans = this.ocrCache.spans;
     }
+
+    // Commit UI diff & lumaGrid only AFTER all awaits and stop/privacy rechecks succeeded!
+    const uiDiff = diffUiElements(this.lastElements, uiaElements);
+    if (uiDiff.relocatedTargets.length) {
+      this.statsData.relocationsDetected += uiDiff.relocatedTargets.length;
+      for (const rel of uiDiff.relocatedTargets) {
+        this.invalidatedTargetKeys.add(rel.key);
+        if (rel.id) this.invalidatedTargetKeys.add(`id:${rel.id}`);
+        if (rel.role || rel.title) {
+          this.invalidatedTargetKeys.add(
+            `uia:${String(rel.role || "").trim().toLowerCase()}:${String(rel.title || "").trim().toLowerCase()}`
+          );
+        }
+      }
+    }
+    const movedSet = new Set(uiDiff.relocatedTargets.map((r) => r.key));
+    for (const el of uiaElements) {
+      const k = elementStableKey(el);
+      if (k && !movedSet.has(k)) {
+        this.invalidatedTargetKeys.delete(k);
+        if (el.id) this.invalidatedTargetKeys.delete(`id:${el.id}`);
+      }
+    }
+    this.lastElements = uiaElements;
+    this.lastLumaGrid = nextLumaGrid;
 
     const prevObs = this.newest();
     const unchanged = Boolean(
@@ -660,12 +701,27 @@ class SemanticPerceptionEngine {
     const awaitingTask = Boolean(this._activeTaskChecker && this._activeTaskChecker());
     this.cadence.recordObservation({ changed: !unchanged, awaitingTask });
 
-    // Deduplicate unchanged observations by updating `lastVerifiedAt` in place rather than bloating the ring.
+    // Deduplicate unchanged observations while merging newly requested OCR, window, or DOM evidence!
     if (unchanged && prevObs) {
       prevObs.lastVerifiedAt = ts;
       prevObs.pointer = { x: pointer.x, y: pointer.y, displayId: pointerDisplay ? pointerDisplay.id : null };
       prevObs.cadence = this.cadence.status();
       prevObs.diff = { visual: visualDiff, ui: uiDiff, unchanged: true };
+      prevObs.passwordRectsCount = passwordRects.length;
+      prevObs._passwordRects = passwordRects;
+      if (includeOcr && (fetchedFreshOcr || ((prevObs.ocrSpans || []).length === 0 && ocrSpans.length > 0))) {
+        prevObs.ocrSpans = ocrSpans.slice(0, 80);
+      }
+      if (includeWindows && Array.isArray(winList) && (winList.length > 0 || !Array.isArray(prevObs.windows))) {
+        prevObs.windows = winList;
+      }
+      if (includeDom && domElements.length > 0 && (!prevObs.domElements || prevObs.domElements.length === 0)) {
+        prevObs.domElements = domElements.slice(0, 80);
+        prevObs.domPage =
+          domSnap && domSnap.ok
+            ? { stateId: domSnap.stateId || "", title: domSnap.title || "", url: domSnap.url || "" }
+            : prevObs.domPage;
+      }
       return prevObs;
     }
 
@@ -683,6 +739,7 @@ class SemanticPerceptionEngine {
       foreground,
       windows: Array.isArray(winList) ? winList : [],
       passwordRectsCount: passwordRects.length,
+      _passwordRects: passwordRects,
       uiaElements: uiaElements.slice(0, 96),
       domElements: domElements.slice(0, 80),
       domPage: domSnap && domSnap.ok ? { stateId: domSnap.stateId || "", title: domSnap.title || "", url: domSnap.url || "" } : null,
@@ -848,8 +905,10 @@ class SemanticPerceptionEngine {
    * Never captures a full monitor when a target crop suffices; fails closed when shielded.
    */
   async captureTargetRoi(targetRect, { padding = 48, quality = 75, passwordRects = null } = {}) {
+    const startStopGen = this._stopGen;
     const shield = this.getShieldState ? this.getShieldState() : { shielded: false, reason: null };
     if (shield && shield.shielded) {
+      this._wipeCaches();
       return { ok: false, shielded: true, reason: shield.reason || "Privacy Shield active", jpegBase64: null };
     }
     if (!this.captureNativeRoi) {
@@ -876,8 +935,12 @@ class SemanticPerceptionEngine {
       quality,
       passwordRects: pwdRects,
     });
+    if (startStopGen !== this._stopGen) {
+      return { ok: false, cancelled: true, error: "session_stopped", jpegBase64: null };
+    }
     const postShield = this.getShieldState ? this.getShieldState() : { shielded: false, reason: null };
     if (postShield && postShield.shielded) {
+      this._wipeCaches();
       return { ok: false, shielded: true, reason: postShield.reason || "Privacy Shield active", jpegBase64: null };
     }
     if (res && res.ok) {
@@ -897,9 +960,16 @@ class SemanticPerceptionEngine {
   }
 
   /**
-   * Start session-scoped continuous local observation (0 cloud requests, adaptive cadence).
+   * Start session-scoped continuous local observation ONLY for an authorized active task
+   * (0 cloud requests, adaptive cadence, immediate stop once task finishes or shield activates).
    */
   startSession({ isActiveTask = () => true, includeVisualGrid = true } = {}) {
+    const shield = this.getShieldState ? this.getShieldState() : { shielded: false, reason: null };
+    const activeNow = typeof isActiveTask === "function" ? Boolean(isActiveTask()) : Boolean(isActiveTask);
+    if (!activeNow || (shield && shield.shielded)) {
+      this.stopSession();
+      return this.status();
+    }
     this._activeTaskChecker = isActiveTask;
     this.cadence.notifySessionStart();
     this._scheduleNext(includeVisualGrid);
@@ -907,6 +977,10 @@ class SemanticPerceptionEngine {
   }
 
   notifyActionVerification({ includeVisualGrid = true } = {}) {
+    if (this._activeTaskChecker && !this._activeTaskChecker()) {
+      this.stopSession();
+      return;
+    }
     this.cadence.notifyActionAwaitingVerify(3);
     if (this._timer) {
       clearTimeout(this._timer);
@@ -920,15 +994,33 @@ class SemanticPerceptionEngine {
       clearTimeout(this._timer);
       this._timer = null;
     }
+    if (this._activeTaskChecker && !this._activeTaskChecker()) {
+      this.stopSession();
+      return;
+    }
     const ms = this.cadence.currentIntervalMs();
     if (ms <= 0) return;
     this._timer = setTimeout(async () => {
       this._timer = null;
       if (!this.cadence.sessionActive) return;
+      if (this._activeTaskChecker && !this._activeTaskChecker()) {
+        this.stopSession();
+        return;
+      }
+      const shield = this.getShieldState ? this.getShieldState() : null;
+      if (shield && shield.shielded) {
+        this.stopSession();
+        return;
+      }
       try {
         await this.observe({ includeVisualGrid, includeDom: true, includeOcr: false });
       } catch {}
-      if (this.cadence.sessionActive && this.cadence.currentIntervalMs() > 0) {
+      if (!this.cadence.sessionActive) return;
+      if (this._activeTaskChecker && !this._activeTaskChecker()) {
+        this.stopSession();
+        return;
+      }
+      if (this.cadence.currentIntervalMs() > 0) {
         this._scheduleNext(includeVisualGrid);
       }
     }, ms);
@@ -936,9 +1028,10 @@ class SemanticPerceptionEngine {
   }
 
   /**
-   * Deterministically stop local observation and release all frame/grid/session buffers.
+   * Deterministically stop local observation and release all timers, frame/grid, UIA, DOM, OCR, and target buffers.
    */
   stopSession() {
+    this._stopGen++;
     this._inFlightGen++;
     this.cadence.suspend();
     if (this._timer) {
@@ -946,8 +1039,7 @@ class SemanticPerceptionEngine {
       this._timer = null;
     }
     this._activeTaskChecker = null;
-    this.lastLumaGrid = null;
-    this.ring.length = 0;
+    this._wipeCaches();
   }
 
   status() {

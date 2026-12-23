@@ -21,6 +21,7 @@ const {
   globalShortcut,
   ipcMain,
   nativeImage,
+  powerMonitor,
   screen,
   session,
   shell,
@@ -863,6 +864,7 @@ async function refreshUiaSnapshotRaw() {
       if (privacyShieldState.shielded) {
         snap.elements = [];
         snap.windowTitle = "";
+        if (perceptionEngine) perceptionEngine.stopSession();
       }
       lastUiaSnapshot = snap;
       activeDisplay = resolveCurrentDisplay();
@@ -2584,6 +2586,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
     isBusy = false;
     brainTaskActive = false;
     if (l4CapturePump) l4CapturePump.stop();
+    if (perceptionEngine) perceptionEngine.stopSession();
     if (visionBudget) visionBudget.endTask();
     finalizePendingL4Metric(false, (info && info.reason) || "disconnected");
     sessionTargetApp = null;
@@ -2636,6 +2639,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       isBusy = false;
       brainTaskActive = false;
       if (l4CapturePump) l4CapturePump.stop();
+      if (perceptionEngine) perceptionEngine.stopSession();
       if (visionBudget) visionBudget.endTask();
       finalizePendingL4Metric(true);
       sendOverlay({ kind: "cursor", state: "done" });
@@ -2643,6 +2647,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       isBusy = false;
       brainTaskActive = false;
       if (l4CapturePump) l4CapturePump.stop();
+      if (perceptionEngine) perceptionEngine.stopSession();
       if (visionBudget) visionBudget.endTask();
       finalizePendingL4Metric(false, data.error || data.reason || data.state);
       sendOverlay({ kind: "cursor", state: data.state === "failed" || data.state === "error" ? "error" : "paused" });
@@ -5739,6 +5744,17 @@ app.whenReady().then(async () => {
   screen.on("display-added", handleDisplayHotplug);
   screen.on("display-removed", handleDisplayHotplug);
   screen.on("display-metrics-changed", handleDisplayHotplug);
+
+  if (powerMonitor && typeof powerMonitor.on === "function") {
+    powerMonitor.on("suspend", () => {
+      if (perceptionEngine) perceptionEngine.stopSession();
+      if (l4CapturePump) l4CapturePump.stop();
+    });
+    powerMonitor.on("lock-screen", () => {
+      if (perceptionEngine) perceptionEngine.stopSession();
+      if (l4CapturePump) l4CapturePump.stop();
+    });
+  }
 
   try {
     globalShortcut.register(store.getAll().hotkey || "Control+Space", () => toggleBarVisibility());

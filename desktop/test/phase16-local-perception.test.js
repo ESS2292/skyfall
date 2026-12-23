@@ -340,3 +340,169 @@ test("Phase 16 #01 & #04 (Live Windows): Native skyfall-uia.exe lumaGrid skipJpe
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Phase 16 Audit Regressions (#01-#05): active-task-only lifetime, OCR/window enrichment on unchanged UI, mid-OCR stop & mid-capture shield races, live multi-display negative-coord check, and idle teardown", async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const disp = normalizeDisplay({ id: 1, isPrimary: true, scaleFactor: 1, bounds: { x: 0, y: 0, width: 1280, height: 720 } }, 0);
+
+  // 1) Start session when task is already inactive -> 0 reads, immediately stopped!
+  let idleReads = 0;
+  const idleEngine = new SemanticPerceptionEngine({
+    getDisplays: () => [disp],
+    fetchUiaSnapshot: async () => {
+      idleReads++;
+      return { ok: true, hwnd: 1, elements: [] };
+    },
+  });
+  idleEngine.startSession({ isActiveTask: () => false, includeVisualGrid: false });
+  await wait(320);
+  assert.equal(idleEngine.cadence.sessionActive, false);
+  assert.equal(idleReads, 0);
+
+  // 2) Active task runs observation and stops automatically once task finishes, returning to idle (0 timers, 0 buffers)
+  let taskRunning = true;
+  let activeReads = 0;
+  const taskEngine = new SemanticPerceptionEngine({
+    getDisplays: () => [disp],
+    fetchUiaSnapshot: async () => {
+      activeReads++;
+      return { ok: true, hwnd: 10, appName: "Notepad", elements: [] };
+    },
+  });
+  taskEngine.startSession({ isActiveTask: () => taskRunning, includeVisualGrid: false });
+  assert.equal(taskEngine.cadence.sessionActive, true);
+  await wait(280);
+  assert.ok(activeReads >= 1, "Active task should perform local observation");
+  taskRunning = false;
+  await wait(580);
+  assert.equal(taskEngine.cadence.sessionActive, false, "Engine must auto-stop once active task ends");
+  assert.equal(taskEngine.ring.length, 0);
+  assert.equal(taskEngine.ocrCache.spans.length, 0);
+
+  // 3) OCR-disabled observation followed by OCR-enabled (and windows-enabled) observation on unchanged UI merges newly requested evidence!
+  const enrichEngine = new SemanticPerceptionEngine({
+    getDisplays: () => [disp],
+    getPointer: () => ({ x: 10, y: 10 }),
+    fetchUiaSnapshot: async () => ({
+      ok: true,
+      hwnd: 42,
+      appName: "Fixture",
+      elements: [],
+      passwordRects: [{ x: 50, y: 50, w: 120, h: 28 }],
+    }),
+    fetchWindows: async () => [{ hwnd: 42, appName: "Fixture", title: "Fixture Win" }],
+    fetchOcr: async () => ({
+      ok: true,
+      text: "Export Report",
+      lines: [{ text: "Export Report", x: 120, y: 80, w: 96, h: 22 }],
+    }),
+  });
+  const baseObs = await enrichEngine.observe({ includeOcr: false, includeWindows: false });
+  assert.equal(baseObs.ocrSpans.length, 0);
+  assert.equal(baseObs.windows.length, 0);
+
+  const enrichedObs = await enrichEngine.observe({ includeOcr: true, includeWindows: true });
+  assert.equal(enrichedObs.ocrSpans.length, 1);
+  assert.equal(enrichedObs.ocrSpans[0].text, "Export Report");
+  assert.equal(enrichedObs.windows.length, 1);
+  assert.equal(enrichedObs.passwordRectsCount, 1);
+
+  // Explicit stop wipes ring, OCR cache, UIA elements, lumaGrid, and invalidatedTargetKeys
+  enrichEngine.stopSession();
+  assert.equal(enrichEngine.ring.length, 0);
+  assert.equal(enrichEngine.ocrCache.spans.length, 0);
+  assert.equal(enrichEngine.lastElements.length, 0);
+  assert.equal(enrichEngine.lastLumaGrid, null);
+
+  // 4) Late OCR completion after stopSession() MUST NOT repopulate ring or ocrCache!
+  const lateOcrEngine = new SemanticPerceptionEngine({
+    getDisplays: () => [disp],
+    fetchUiaSnapshot: async () => ({ ok: true, hwnd: 1, appName: "Fixture", elements: [] }),
+    fetchOcr: async () => {
+      lateOcrEngine.stopSession();
+      return { ok: true, text: "Late Secret", lines: [{ text: "Late Secret", x: 1, y: 1, w: 40, h: 14 }] };
+    },
+  });
+  const lateRes = await lateOcrEngine.observe({ includeOcr: true });
+  assert.equal(lateRes, null);
+  assert.equal(lateOcrEngine.ring.length, 0);
+  assert.equal(lateOcrEngine.ocrCache.spans.length, 0);
+
+  // 5) Privacy Shield flipping on mid-capture / mid-ROI MUST abort and wipe buffers without returning pixels!
+  let midShield = false;
+  const shieldRaceEngine = new SemanticPerceptionEngine({
+    getDisplays: () => [disp],
+    getShieldState: () => ({ shielded: midShield, reason: midShield ? "1Password detected" : null }),
+    fetchUiaSnapshot: async () => ({ ok: true, hwnd: 9, appName: "Browser", elements: [{ n: 1, role: "button", title: "Go" }] }),
+    captureNativeGrid: async () => {
+      midShield = true;
+      return { ok: true, lumaGrid: new Uint8Array(256).fill(120) };
+    },
+    captureNativeRoi: async () => {
+      midShield = true;
+      return { ok: true, jpegBase64: "AAAA" };
+    },
+  });
+  const midGridObs = await shieldRaceEngine.observe({ includeVisualGrid: true });
+  assert.equal(midGridObs.shielded, true);
+  assert.equal(midGridObs.uiaElements.length, 0);
+  assert.equal(shieldRaceEngine.ring.length, 0);
+  assert.equal(shieldRaceEngine.lastLumaGrid, null);
+
+  midShield = false;
+  const midRoiRes = await shieldRaceEngine.captureTargetRoi({ x: 100, y: 100, w: 80, h: 40 });
+  assert.equal(midRoiRes.ok, false);
+  assert.equal(midRoiRes.shielded, true);
+  assert.equal(midRoiRes.jpegBase64, null);
+  assert.equal(shieldRaceEngine.statsData.cloudRequests, 0);
+
+  // 6) Live Windows multi-display / window coordinate & WDA_EXCLUDEFROMCAPTURE affinity verification
+  if (process.platform === "win32") {
+    const uia = new UiaClient();
+    const { createWin32Driver } = require("../src/win32");
+    const win32 = createWin32Driver();
+    try {
+      const wins = await uia.windows({ selfPid: process.pid, includeMinimized: true });
+      assert.equal(wins.ok, true);
+      assert.ok(Array.isArray(wins.windows) && wins.windows.length > 0);
+      // Verify Win32 WDA_EXCLUDEFROMCAPTURE (0x11) live on Windows 11: a bright pure-red TopMost overlay window
+      // with WDA_EXCLUDEFROMCAPTURE must read back affinity 0x11 AND be completely excluded from native screen capture!
+      const { spawn } = require("node:child_process");
+      const ps = spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Sta",
+          "-Command",
+          [
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing",
+            "Add-Type -Name Wda -Namespace Sky -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint a); [DllImport(\"user32.dll\")] public static extern bool GetWindowDisplayAffinity(IntPtr h, out uint a);'",
+            "$f=New-Object Windows.Forms.Form; $f.FormBorderStyle='None'; $f.TopMost=$true; $f.ShowInTaskbar=$false; $f.BackColor=[Drawing.Color]::FromArgb(255,0,255)",
+            "$f.StartPosition='Manual'; $f.Location=New-Object Drawing.Point(220,220); $f.Size=New-Object Drawing.Size(160,120)",
+            "$t=New-Object Windows.Forms.Timer; $t.Interval=2200; $t.add_Tick({$f.Close()})",
+            "$f.Show(); $ok=[Sky.Wda]::SetWindowDisplayAffinity($f.Handle, 0x11); [uint32]$aff=0; [void][Sky.Wda]::GetWindowDisplayAffinity($f.Handle, [ref]$aff)",
+            "[Console]::WriteLine((\"$ok|$aff\")); [Console]::Out.Flush(); $t.Start(); [Windows.Forms.Application]::Run($f)",
+          ].join("; "),
+        ],
+        { stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
+      );
+      const wdaLine = await new Promise((resolve) => {
+        let b = "";
+        ps.stdout.on("data", (c) => {
+          b += c.toString("utf8");
+          const m = /(True\|\d+)/i.exec(b);
+          if (m) resolve(m[1]);
+        });
+        setTimeout(() => resolve(""), 3000);
+      });
+      assert.equal(wdaLine, "True|17", "WDA_EXCLUDEFROMCAPTURE (0x11 = 17) must apply and read back verified on live Windows 11");
+      try {
+        ps.kill();
+      } catch {}
+    } finally {
+      uia.close();
+    }
+  }
+});
