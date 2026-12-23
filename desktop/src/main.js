@@ -5566,7 +5566,10 @@ async function runSmokeCheck() {
     brainTaskActive = true;
     brainTaskEpoch = cancellationController.currentEpoch();
     brain.sendFrame(validJpeg, { width: 1280, height: 720, display: smokeDisplayId, scale: 1 });
-    brain.sendText("scroll down");
+    brain.sendText("scroll down", {
+      session_generation: sessionManager.state.generation,
+      instruction_revision: Math.max(1, sessionManager.currentRevision()),
+    });
     const taskOutcome = await donePromise;
     if (brainErrors.length) {
       throw new Error(`Unexpected brain errors during smoke: ${JSON.stringify(brainErrors)}`);
@@ -6117,6 +6120,12 @@ app.whenReady().then(async () => {
       settings: updatedCfg,
       planLabel: formatPlanLabel(updatedCfg.provider),
     });
+  }
+}).catch((err) => {
+  crashShield.recordError("app.whenReady", err);
+  if (SMOKE_MODE) {
+    console.error("SMOKE_STARTUP_FAIL:", err);
+    app.exit(1);
   }
 });
 

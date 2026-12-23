@@ -107,8 +107,23 @@ if ($StageOnly) {
 Write-Host "[3/4] Installing desktop dependencies & packaging NSIS installer..." -ForegroundColor Yellow
 Push-Location $desktopDir
 try {
-    & npm.cmd ci --no-audit --no-fund
-    if ($LASTEXITCODE -ne 0) { throw "npm ci failed in desktop/" }
+    $electronDll = Join-Path $desktopDir "node_modules\electron\dist\d3dcompiler_47.dll"
+    $electronLocked = $false
+    if (Test-Path $electronDll) {
+        try {
+            $fs = [System.IO.File]::Open($electronDll, 'Open', 'ReadWrite', 'None')
+            $fs.Close()
+        } catch {
+            $electronLocked = $true
+        }
+    }
+    $ebBin = Join-Path $desktopDir "node_modules\.bin\electron-builder.cmd"
+    if ($electronLocked -and (Test-Path $ebBin) -and -not $env:CI) {
+        Write-Host "  Live Electron runtime is open and dependencies are present; skipping npm ci..." -ForegroundColor DarkYellow
+    } else {
+        & npm.cmd ci --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed in desktop/" }
+    }
     & npm.cmd run dist:win
     if ($LASTEXITCODE -ne 0) { throw "electron-builder NSIS build failed." }
 } finally {
