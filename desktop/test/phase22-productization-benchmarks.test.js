@@ -11,6 +11,7 @@ const DESKTOP_ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, "..");
 
 const { SettingsStore } = require("../src/secrets");
+const { BrainClient } = require("../src/brain-client");
 const {
   ensureAntigravityPluginInstalled,
   resolveExtensionDir,
@@ -103,16 +104,30 @@ test("Upgrade 29: Native x64 Windows helpers, embedded/venv Python runtime, Elec
     assert.equal(hdr.toString("ascii"), "MZ", `${label} must be a valid Windows PE executable`);
   }
 
-  // Verify Python runtime imports freefall & freefall.mcp cleanly
+  // Verify Python runtime imports freefall & freefall.mcp cleanly (cold + warm bounded readiness checks with timing diagnostics)
   const pyExe = resolvePythonExe();
   assert.ok(fs.existsSync(pyExe), `Python runtime must exist at ${pyExe}`);
-  const pyCheck = spawnSync(pyExe, ["-c", "import freefall, freefall.mcp; print('PY_OK')"], {
+  const tCold0 = performance.now();
+  const pyCold = spawnSync(pyExe, ["-c", "import freefall, freefall.mcp; print('PY_OK')"], {
     cwd: path.join(REPO_ROOT, "brain"),
     encoding: "utf8",
-    timeout: 8000,
+    timeout: 20000,
   });
-  assert.equal(pyCheck.status, 0, `Python freefall.mcp import failed: ${pyCheck.stderr}`);
-  assert.match(pyCheck.stdout, /PY_OK/);
+  const coldMs = Math.round(performance.now() - tCold0);
+  assert.equal(pyCold.error, undefined, `Cold freefall.mcp import timed out/errored after ${coldMs}ms: ${pyCold.error && pyCold.error.message}`);
+  assert.equal(pyCold.status, 0, `Cold freefall.mcp import failed (${coldMs}ms): ${pyCold.stderr}`);
+  assert.match(pyCold.stdout, /PY_OK/);
+
+  const tWarm0 = performance.now();
+  const pyWarm = spawnSync(pyExe, ["-c", "import freefall, freefall.mcp; print('PY_WARM_OK')"], {
+    cwd: path.join(REPO_ROOT, "brain"),
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  const warmMs = Math.round(performance.now() - tWarm0);
+  assert.equal(pyWarm.error, undefined, `Warm freefall.mcp import timed out (${warmMs}ms > 5000ms): ${pyWarm.stderr}`);
+  assert.equal(pyWarm.status, 0, `Warm freefall.mcp import failed (${warmMs}ms): ${pyWarm.stderr}`);
+  assert.match(pyWarm.stdout, /PY_WARM_OK/);
 
   // Verify Electron NSIS x64 packaging config & extraResources mapping
   const builderCfg = createConfig({});
@@ -219,6 +234,27 @@ test("Upgrade 29: Mixed-DPI (100% / 125% / 150%), negative coordinates, and rota
   assert.equal(rightWin.target.appName, "Chrome");
 });
 
+test("Upgrade 29: BrainClient startBrain + connectSession TCP readiness probe prevents ECONNREFUSED across repeated rapid cycles and packaged app.asar cwd layout", async () => {
+  const validPython = new BrainClient().pythonExe;
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const client =
+      cycle === 2
+        ? new BrainClient({
+            brainDir: "C:\\__nonexistent_packaged__\\resources\\app.asar\\..\\..\\brain",
+            pythonExe: validPython,
+          })
+        : new BrainClient();
+    try {
+      await client.startBrain({ provider: "fake:demo", decider: "local", stt: "off" });
+      const info = await client.connectSession({ mode: "dry-run" });
+      assert.equal(client.verified, true, `Brain cycle ${cycle + 1} must verify mutual HMAC owner proof`);
+      assert.ok(info && info.session, `Brain cycle ${cycle + 1} must establish session`);
+    } finally {
+      await client.stop();
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Upgrade 30 & Section 5: Performance & Everyday Capability Benchmark Gates
 // ---------------------------------------------------------------------------
@@ -240,9 +276,10 @@ test("Upgrade 30: Reproducible benchmark suite meets Section 5 latency gates, 0 
   assert.ok(summary.latencies.multiResourceQueue.p50 <= 1, `Queue p50 must be <= 1 ms (got ${summary.latencies.multiResourceQueue.p50} ms)`);
   assert.ok(summary.latencies.browserDomLocal.p50 < 20, `Browser local DOM p50 must be < 20 ms (got ${summary.latencies.browserDomLocal.p50} ms)`);
   assert.ok(summary.latencies.uiaWindowEnum.p50 < 40, `Native UIA window enum p50 must be < 40 ms (got ${summary.latencies.uiaWindowEnum.p50} ms)`);
-  assert.ok(summary.latencies.targetRoiCapture.p50 < 100, `Local ROI observation p50 must be < 100 ms (got ${summary.latencies.targetRoiCapture.p50} ms)`);
+  assert.ok(summary.latencies.targetRoiCapture.p50 < 60, `Local ROI observation p50 must be < 60 ms (got ${summary.latencies.targetRoiCapture.p50} ms)`);
   assert.ok(summary.latencies.raceFreeCancellation.p95 < 100, `Cancellation p95 must be < 100 ms (got ${summary.latencies.raceFreeCancellation.p95} ms)`);
   assert.ok(summary.latencies.preinvokeHookE2E.p50 < 500, `Hook-to-action p50 must be < 500 ms (got ${summary.latencies.preinvokeHookE2E.p50} ms)`);
+  assert.ok(summary.latencies.preinvokeHookE2E.callbacksVerified >= 12, `Hook benchmark must record >=12 real verified bridge callbacks`);
 
   // Section 5 >= 95% zero-model-request coverage on the published everyday corpus
   assert.ok(

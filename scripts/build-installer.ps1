@@ -80,7 +80,6 @@ try {
         --python-version $targetPyMinor `
         --platform win_amd64 `
         --only-binary=:all: `
-        --no-compile `
         --upgrade `
         $freefallWheel
     if ($LASTEXITCODE -ne 0) { throw "Failed installing freefall into embedded Python site-packages." }
@@ -88,8 +87,11 @@ try {
     if (Test-Path $wheelTmp) { Remove-Item -Recurse -Force $wheelTmp -ErrorAction SilentlyContinue }
 }
 
-# Smoke-test the self-contained embedded Python imports freefall.mcp cleanly!
+# Precompile .pyc bytecode inside embedded Python so first cold MCP launch never stalls compiling hundreds of modules
 $embedPyExe = Join-Path $stagePy "python.exe"
+& $embedPyExe -m compileall -q $sitePackages | Out-Null
+
+# Smoke-test the self-contained embedded Python imports freefall.mcp cleanly!
 $smokeOut = & $embedPyExe -c "import freefall, freefall.mcp; print('EMBED_OK', freefall.__file__)"
 if ($LASTEXITCODE -ne 0 -or $smokeOut -notmatch 'EMBED_OK') {
     throw "Embedded Python smoke check failed: $smokeOut"

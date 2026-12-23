@@ -10,6 +10,7 @@ const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
+const os = require("node:os");
 const path = require("node:path");
 const { resolvePythonExe } = require("./runtime-paths");
 const WebSocket = require("ws");
@@ -59,6 +60,36 @@ function findFreePort() {
   });
 }
 
+function waitForTcpListen(host, port, proc, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const probe = () => {
+      if (proc && proc.exitCode !== null) {
+        reject(new Error(`Brain process exited (${proc.exitCode}) before TCP port ${port} accepted connections`));
+        return;
+      }
+      const sock = net.createConnection({ host, port });
+      let done = false;
+      sock.once("connect", () => {
+        done = true;
+        sock.destroy();
+        resolve();
+      });
+      sock.once("error", (err) => {
+        if (done) return;
+        done = true;
+        sock.destroy();
+        if (Date.now() >= deadline) {
+          reject(err);
+        } else {
+          setTimeout(probe, 35);
+        }
+      });
+    };
+    probe();
+  });
+}
+
 class BrainClient extends EventEmitter {
   constructor({ brainDir, pythonExe, port = 0 } = {}) {
     super();
@@ -78,6 +109,7 @@ class BrainClient extends EventEmitter {
     this.startedAt = Date.now();
     this.brainInfo = null;
     this._stoppingIntentionally = false;
+    this._recentLogs = "";
   }
 
   clockNow() {
@@ -120,8 +152,15 @@ class BrainClient extends EventEmitter {
       args.push("--stt", stt);
     }
 
+    const spawnCwd =
+      this.brainDir && !String(this.brainDir).includes(".asar") && fs.existsSync(this.brainDir)
+        ? this.brainDir
+        : fs.existsSync(path.dirname(this.pythonExe))
+          ? path.dirname(this.pythonExe)
+          : os.tmpdir();
+
     this.proc = spawn(this.pythonExe, args, {
-      cwd: this.brainDir,
+      cwd: spawnCwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -140,6 +179,7 @@ class BrainClient extends EventEmitter {
       const checkReady = (chunk) => {
         const text = chunk.toString("utf8");
         logs += text;
+        this._recentLogs = (this._recentLogs + text).slice(-1200);
         this.emit("log", text);
         if (!settled && (text.includes("listening") || text.includes(`127.0.0.1:${this.port}`))) {
           settled = true;
@@ -148,6 +188,13 @@ class BrainClient extends EventEmitter {
         }
       };
 
+      this.proc.once("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Brain failed to spawn (${this.pythonExe} in ${spawnCwd}): ${err && err.message ? err.message : err}`));
+        }
+      });
       this.proc.stdout.on("data", checkReady);
       this.proc.stderr.on("data", checkReady);
       this.proc.once("exit", (code) => {
@@ -160,6 +207,7 @@ class BrainClient extends EventEmitter {
       });
     });
 
+    await waitForTcpListen("127.0.0.1", this.port, this.proc, 4000);
     return { port: this.port, url: `ws://127.0.0.1:${this.port}/v1/session` };
   }
 
@@ -202,96 +250,119 @@ class BrainClient extends EventEmitter {
       createData.owner_proof = appProof;
     }
 
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const ws = new WebSocket(wsUrl);
-      this.ws = ws;
+    const attemptOnce = () =>
+      new Promise((resolve, reject) => {
+        let settled = false;
+        const ws = new WebSocket(wsUrl);
+        this.ws = ws;
 
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try {
-            ws.close();
-          } catch {}
-          reject(new Error("Timed out waiting for session.created"));
-        }
-      }, 8000);
-
-      ws.on("open", () => {
-        ws.send(JSON.stringify({ type: "session.create", ts: this.clockNow(), data: createData }));
-      });
-
-      ws.on("message", (raw, isBinary) => {
-        if (isBinary) {
-          if (!this.verified) return;
-          const media = decodeMediaFrame(raw);
-          if (media && media.kind === MEDIA_KIND_VOICE_OUT) {
-            this.emit("voiceOut", media);
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try {
+              ws.close();
+            } catch {}
+            reject(new Error(`Timed out waiting for session.created (${wsUrl}). Recent brain log: ${this._recentLogs.slice(-300)}`));
           }
-          return;
-        }
-        let env;
-        try {
-          env = JSON.parse(raw.toString("utf8"));
-        } catch {
-          return;
-        }
-        if (env.type === "session.created") {
-          const data = env.data || {};
-          if (this.expectedBrainProof) {
-            const got = String(data.owner_proof || "");
-            const a = Buffer.from(this.expectedBrainProof, "utf8");
-            const b = Buffer.from(got, "utf8");
-            if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-              clearTimeout(timer);
-              ws.close(1008, "brain owner proof mismatch");
-              if (!settled) {
-                settled = true;
-                reject(new Error("Mutual HMAC owner proof verification failed!"));
-              }
-              return;
+        }, 8000);
+
+        ws.on("open", () => {
+          ws.send(JSON.stringify({ type: "session.create", ts: this.clockNow(), data: createData }));
+        });
+
+        ws.on("message", (raw, isBinary) => {
+          if (isBinary) {
+            if (!this.verified) return;
+            const media = decodeMediaFrame(raw);
+            if (media && media.kind === MEDIA_KIND_VOICE_OUT) {
+              this.emit("voiceOut", media);
             }
+            return;
           }
-          this.verified = true;
-          this.sessionId = data.session || env.session || null;
-          this.brainInfo = { ...data, mode: data.mode || mode };
+          let env;
+          try {
+            env = JSON.parse(raw.toString("utf8"));
+          } catch {
+            return;
+          }
+          if (env.type === "session.created") {
+            const data = env.data || {};
+            if (this.expectedBrainProof) {
+              const got = String(data.owner_proof || "");
+              const a = Buffer.from(this.expectedBrainProof, "utf8");
+              const b = Buffer.from(got, "utf8");
+              if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+                clearTimeout(timer);
+                ws.close(1008, "brain owner proof mismatch");
+                if (!settled) {
+                  settled = true;
+                  reject(new Error("Mutual HMAC owner proof verification failed!"));
+                }
+                return;
+              }
+            }
+            this.verified = true;
+            this.sessionId = data.session || env.session || null;
+            this.brainInfo = { ...data, mode: data.mode || mode };
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(data);
+            }
+            this.emit("connected", data);
+            return;
+          }
+
+          if (!this.verified) return;
+          this.emit("event", env);
+          this.emit(`msg:${env.type}`, env.data || {}, env);
+        });
+
+        ws.on("error", (err) => {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            resolve(data);
+            reject(err);
+          } else {
+            this.emit("wsError", err);
           }
-          this.emit("connected", data);
-          return;
-        }
+        });
 
-        if (!this.verified) return;
-        this.emit("event", env);
-        this.emit(`msg:${env.type}`, env.data || {}, env);
+        ws.on("close", (code, reason) => {
+          this.verified = false;
+          const msg = reason ? reason.toString("utf8") : "";
+          const intentional = Boolean(this._stoppingIntentionally);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`WebSocket closed before session.created (${code}: ${msg})`));
+          } else {
+            this.emit("disconnected", { code, reason: msg, intentional });
+          }
+        });
       });
 
-      ws.on("error", (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        } else {
-          this.emit("wsError", err);
+    const retryDeadline = Date.now() + 4500;
+    const backoffs = [40, 80, 140, 220, 300];
+    let attempt = 0;
+    while (true) {
+      try {
+        return await attemptOnce();
+      } catch (err) {
+        const msg = String((err && err.message) || err);
+        const retryable = Boolean(
+          (err && err.code === "ECONNREFUSED") ||
+            /ECONNREFUSED|closed before session\.created \(1006/i.test(msg)
+        );
+        const procAlive = !this.proc || this.proc.exitCode === null;
+        if (!retryable || !procAlive || Date.now() >= retryDeadline || this._stoppingIntentionally) {
+          throw err;
         }
-      });
-
-      ws.on("close", (code, reason) => {
-        this.verified = false;
-        const msg = reason ? reason.toString("utf8") : "";
-        const intentional = Boolean(this._stoppingIntentionally);
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`WebSocket closed before session.created (${code}: ${msg})`));
-        } else {
-          this.emit("disconnected", { code, reason: msg, intentional });
-        }
-      });
-    });
+        const delayMs = backoffs[Math.min(attempt, backoffs.length - 1)];
+        attempt++;
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
   }
 
   sendEvent(type, data = {}) {

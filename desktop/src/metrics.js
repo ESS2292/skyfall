@@ -58,6 +58,7 @@ class MetricsTracker {
     this.measuredOutputTokens = 0;
     this.estimatedInputTokens = 0;
     this.estimatedOutputTokens = 0;
+    this.unavailableUsageRequests = 0;
     this.providerReportedCostUsd = 0;
     this.hasProviderReportedCost = false;
   }
@@ -72,6 +73,7 @@ class MetricsTracker {
     inputTokens = null,
     outputTokens = null,
     usageMeasured = false,
+    usageUnavailable = false,
     modelRequests = null,
     decisionRequests = null,
     providerCostUsd = null,
@@ -106,8 +108,11 @@ class MetricsTracker {
     let stepEstIn = 0;
     let stepEstOut = 0;
     let isMeasured = Boolean(usageMeasured);
+    let isUnavailable = Boolean(usageUnavailable && !isMeasured);
 
-    if (typeof inputTokens === "number" || typeof outputTokens === "number") {
+    if (isUnavailable) {
+      this.unavailableUsageRequests += Math.max(1, modReqs + decReqs);
+    } else if (typeof inputTokens === "number" || typeof outputTokens === "number") {
       const inTok = Math.max(0, Math.round(Number(inputTokens) || 0));
       const outTok = Math.max(0, Math.round(Number(outputTokens) || 0));
       if (isMeasured) {
@@ -179,9 +184,9 @@ class MetricsTracker {
         measuredTokens: isMeasured && stepMeasuredTotal > 0 ? stepMeasuredTotal : null,
       }),
       tokens: stepTokens,
-      tokenSource: stepTokens === 0 ? "zero_local" : isMeasured ? "measured" : "estimated",
-      inputTokens: isMeasured ? stepMeasuredIn : stepEstIn,
-      outputTokens: isMeasured ? stepMeasuredOut : stepEstOut,
+      tokenSource: isUnavailable ? "unavailable" : stepTokens === 0 ? "zero_local" : isMeasured ? "measured" : "estimated",
+      inputTokens: isUnavailable ? null : isMeasured ? stepMeasuredIn : stepEstIn,
+      outputTokens: isUnavailable ? null : isMeasured ? stepMeasuredOut : stepEstOut,
       modelRequests: modReqs,
       decisionRequests: decReqs,
       detail: safeDetail,
@@ -234,6 +239,7 @@ class MetricsTracker {
         output: this.estimatedOutputTokens,
         total: estimatedTotal,
       },
+      unavailableUsageRequests: this.unavailableUsageRequests,
       providerReportedCostUsd: this.hasProviderReportedCost
         ? Number(this.providerReportedCostUsd.toFixed(6))
         : null,

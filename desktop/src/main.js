@@ -222,9 +222,13 @@ let brainTaskEpoch = 0;
 let takeoverProbeInFlight = false;
 let coachSession = null;
 
-function finalizePendingL4Metric(ok, detailOverride = "") {
+function finalizePendingL4Metric(ok, detailOverride = "", usageData = null) {
   if (!pendingL4Metric || pendingL4Metric.recorded) return;
   pendingL4Metric.recorded = true;
+  const u = (usageData && typeof usageData === "object" ? usageData : pendingL4Metric.usage) || null;
+  const hasMeasuredPair =
+    u && (typeof u.inputTokens === "number" || typeof u.input_tokens === "number" || typeof u.outputTokens === "number" || typeof u.output_tokens === "number");
+  const isSubscriptionCli = /^(?:claude-cli|codex-cli|gemini-cli|chatgpt):/i.test(String(pendingL4Metric.provider || ""));
   recordAndPushMetric({
     lane: "L4",
     action: pendingL4Metric.action,
@@ -232,6 +236,16 @@ function finalizePendingL4Metric(ok, detailOverride = "") {
     ok: Boolean(ok),
     elapsedMs: Math.max(1, Date.now() - pendingL4Metric.startedAt),
     detail: detailOverride || pendingL4Metric.provider || "vision",
+    inputTokens: hasMeasuredPair ? Number(u.inputTokens ?? u.input_tokens ?? 0) : null,
+    outputTokens: hasMeasuredPair ? Number(u.outputTokens ?? u.output_tokens ?? 0) : null,
+    tokensUsed: u && typeof u.tokensUsed === "number" ? u.tokensUsed : null,
+    usageMeasured: Boolean(u && (u.measured === true || u.usageMeasured === true || hasMeasuredPair)),
+    usageUnavailable: Boolean(
+      (u && u.unavailable === true) || (!hasMeasuredPair && (!ok || isSubscriptionCli))
+    ),
+    modelRequests: u && typeof u.modelRequests === "number" ? u.modelRequests : null,
+    decisionRequests: u && typeof u.decisionRequests === "number" ? u.decisionRequests : null,
+    providerCostUsd: u && typeof u.providerCostUsd === "number" ? u.providerCostUsd : null,
   });
 }
 let sessionTargetApp = null;
@@ -2566,7 +2580,7 @@ async function connectBrainFromSettings(opts = {}) {
 
 async function _connectBrainFromSettingsImpl(opts = {}) {
   const cfg = store.getAll();
-  activeMode = cfg.mode || "background";
+  activeMode = opts.modeOverride || cfg.mode || "background";
   isBusy = false;
   brainTaskActive = false;
   if (l4CapturePump) l4CapturePump.stop();
@@ -2634,6 +2648,9 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   brain.on("msg:task.updated", (data) => {
     if (brain !== currentBrain) return;
     if (pendingL4Metric && data.turboIntent === true) pendingL4Metric.turboIntent = true;
+    if (pendingL4Metric && data.usage && typeof data.usage === "object") {
+      pendingL4Metric.usage = data.usage;
+    }
     activeTask = data;
     if (data.state === "done") {
       isBusy = false;
@@ -2641,7 +2658,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       if (l4CapturePump) l4CapturePump.stop();
       if (perceptionEngine) perceptionEngine.stopSession();
       if (visionBudget) visionBudget.endTask();
-      finalizePendingL4Metric(true);
+      finalizePendingL4Metric(true, "", data.usage || null);
       sendOverlay({ kind: "cursor", state: "done" });
     } else if (data.state === "stopped" || data.state === "failed" || data.state === "cancelled" || data.state === "error") {
       isBusy = false;
@@ -2649,7 +2666,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       if (l4CapturePump) l4CapturePump.stop();
       if (perceptionEngine) perceptionEngine.stopSession();
       if (visionBudget) visionBudget.endTask();
-      finalizePendingL4Metric(false, data.error || data.reason || data.state);
+      finalizePendingL4Metric(false, data.error || data.reason || data.state, data.usage || null);
       sendOverlay({ kind: "cursor", state: data.state === "failed" || data.state === "error" ? "error" : "paused" });
     }
     sendBar({ type: "task", task: data });
@@ -4243,14 +4260,27 @@ function ensureCoachSession() {
       };
     },
     readOcrHas: async (needle) => Boolean(await ocrFirstMatch(needle)),
+    resolveTargetRect: async (targetQuery) => {
+      if (!targetQuery) return null;
+      const r = await getUiaSnapshotFast(250).catch(() => null);
+      return findOnScreenTarget(r && r.snapshot, targetQuery) || (await ocrFirstMatch(targetQuery));
+    },
     render: async (view) => {
       const d = activeDisplay || resolveCurrentDisplay();
       const cardX = (d && d.originX ? d.originX : 0) + 48;
       const cardY = (d && d.originY ? d.originY : 0) + 84;
-      let rect = null;
-      if (view.step.target) {
+      let rect = view.targetRect || null;
+      if (!rect && view.step.target) {
         const r = await getUiaSnapshotFast(250).catch(() => null);
         rect = findOnScreenTarget(r && r.snapshot, view.step.target) || (await ocrFirstMatch(view.step.target));
+      }
+      if (rect && rect.w > 0 && rect.h > 0) {
+        sendOverlay({
+          kind: "target_box",
+          rect,
+          label: view.step.target ? `Step ${view.number}: ${view.step.target}` : `Step ${view.number}`,
+          ttlMs: 3000,
+        });
       }
       for (const cmd of buildCoachStepCommands(view, rect, { cardX, cardY })) {
         sendOverlay(cmd);
@@ -5514,6 +5544,8 @@ async function runSmokeCheck() {
       "base64"
     );
     const smokeDisplayId = (Number(activeDisplay && activeDisplay.id) >>> 0) || 1;
+    brainTaskActive = true;
+    brainTaskEpoch = cancellationController.currentEpoch();
     brain.sendFrame(validJpeg, { width: 1280, height: 720, display: smokeDisplayId, scale: 1 });
     brain.sendText("scroll down");
     const taskOutcome = await donePromise;
@@ -5525,7 +5557,7 @@ async function runSmokeCheck() {
     console.log(
       JSON.stringify({
         smoke: "PASS",
-        version: "2.0-apex",
+        version: app.getVersion(),
         displaysCount: overlayWindows.size,
         overlayProtection,
         approvalExcludedFromCapture: approvalProtected,
@@ -5582,7 +5614,7 @@ if (connectArgIdx !== -1) {
     pythonExe: resolvePythonExe(),
     pluginSrcDir: resolvePluginSrcDir(),
     brainSrcDir: app.isPackaged
-      ? path.join(process.resourcesPath, "brain", "src")
+      ? null
       : path.resolve(__dirname, "..", "..", "brain", "src"),
   };
   let out;

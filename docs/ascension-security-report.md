@@ -1,8 +1,8 @@
 # Skyfall — Project Ascension Security, Privacy & Reliability Report
 
-**Branch:** `feat/project-ascension`  
-**Scope:** Phases 16–22 Real-Time Computer Use Upgrades (01–30)  
-**Test Suite:** `desktop/test/phase20-adversarial-safety.test.js` + `desktop/test/phase14-power-ups.test.js` + `brain/tests/test_acting_lock.py`
+**Branch:** `fix/ascension-reaudit`  
+**Scope:** Phases 16–22 Real-Time Computer Use Upgrades (01–30) & Independent Re-Audit Hardening  
+**Test Suite:** `desktop/test/phase16-22-reaudit-regressions.test.js` + `desktop/test/phase20-adversarial-safety.test.js` + `desktop/test/phase14-power-ups.test.js` + `brain/tests/test_acting_lock.py`
 
 ---
 
@@ -20,25 +20,25 @@ Skyfall increases local autonomy while enforcing strict defense-in-depth boundar
      5. `external_submission` (public posting, email/message send, production deploy, OAuth grant).
      6. `security_settings` (disabling firewall/Defender/BitLocker/Privacy Shield, registry editing, root certificates).
    - **Hidden/BiDi Unicode Protection:** `revealHiddenChars()` surfaces zero-width and BiDi override characters (`U+202E`, `ZWSP`, etc.) and escalates to a mandatory hard gate.
-   - **Untrusted Content Isolation:** `approvalFromPage` and `trapFlagged` inputs are hard-blocked; a webpage, DOM attribute, shadow root, or OCR string can never approve an action.
+   - **Untrusted & Model Consent Isolation:** `approvalFromPage` and `trapFlagged` inputs are hard-blocked (`injected_or_fake_approval`), and `approvalFromModel` forces explicit user approval even when YOLO Mode is active (`confirmationsEnabled: false`) — neither a webpage, DOM attribute, OCR string, nor AI model can ever supply user consent.
+   - **Global Typed-Text & Secret Redaction (`redactActionSummary`):** Typed, dictated, replaced, and DOM-filled payloads plus secret patterns are redacted across session snapshots, history, follow-up memory (`replayCommand` cleared), metrics timelines, receipts, and `~/.freefall/audit.jsonl`.
 
-2. **7-Attribute Stale-Observation Protection (`ObservationBindingGuard` — Upgrade 22):**
-   - Binds pre-dispatch targets to `sessionGeneration`, `instructionRevision`, `appIdentity` (`appName`, `hwnd`, `windowId`), `tabIdentity` (`tabId`, URL origin/path), `uiStateVersion` (`stateId`), `observationTimestampMs` (TTL), and `targetFingerprint` (`role`, `label`, `bounds` with `18 px` max coordinate drift).
-   - Revalidates immediately before dispatch so moved buttons, sudden popups, expired screenshots, or focus shifts abort safely instead of misclicking.
+2. **Fail-Closed 7-Attribute Stale-Observation Protection (`ObservationBindingGuard` — Upgrade 22):**
+   - Binds pre-dispatch targets to `sessionGeneration`, monotonic `instructionRevision` (never bounded history array length), `appIdentity` (`appName`, `pid`, `hwnd`, `windowId`), `tabIdentity` (`tabId`, URL origin/path), `uiStateVersion` (`stateId`), `observationTimestampMs` (TTL), and `targetFingerprint` (`role`, `label`, `bounds` with `18 px` max coordinate drift).
+   - Fails closed on missing window/tab/target evidence and aborts on any replacement window (`foreground_hwnd_changed` / `window_identity_changed`), requiring fresh approval if a same-window control shifted position (`target_moved`).
 
-3. **Race-Free Monotonic Cancellation (`CancellationController` — Upgrade 23):**
-   - `Esc × 2`, `/v1/stop`, voice `"Wait, stop"`, and human takeover advance a monotonic `cancelEpoch` and abort the active `AbortSignal`.
-   - Atomically invalidates pending AI responses (`msg:computer.commands` epoch check), pending Approval Cards, queued tasks (`AppTaskQueue.cancelQueued()`), delayed timers, active retries, and streaming sessions (`InstructionStreamProcessor.invalidateAll()`).
-   - Measured cancellation latency: `< 5 ms` (well below the `< 100 ms` p95 target), with `0` resurrected late callbacks.
+3. **Race-Free Monotonic Cancellation & Lock Retention (`CancellationController` & `AppTaskQueue` — Upgrades 13 & 23):**
+   - `Esc × 2`, `/v1/stop`, voice `"Wait, stop"`, and human takeover advance a monotonic `cancelEpoch` and abort the active `AbortSignal` (`< 0.02 ms` teardown).
+   - Cancellation and Privacy Shield state are rechecked after every awaited observation, UIA read, GDI capture, and WinRT OCR pass so late completions never dispatch commands or repopulate stopped caches.
+   - `AppTaskQueue` retains conflicting resource locks when a task times out while an uncooperative writer is still running, preventing concurrent resource corruption until the prior worker settles or is isolated.
 
-4. **Cheapest-Signal Local Verification & Safe Retry (`LocalResultVerifier` — Upgrade 24):**
-   - Verifies outcomes via `1. Browser DOM -> 2. Native UIA -> 3. Window Metadata -> 4. WinRT OCR -> 5. Local Pixel Diff`.
-   - Rejects bare model completion claims (`modelClaimedDone: true`) when no local signal changed (`signal: "unverified_model_assertion"`, `uncertain: true`).
-   - Prohibits automatic retries on consequential actions (`mandatory_hard_gate`, `elevated`) or partially inserted text (`insertedChars > 0`) to guarantee zero duplicate side effects.
+4. **Cheapest-Signal Local Verification & Per-Chunk Input Guard (`LocalResultVerifier` & `TextComposer` — Upgrades 18, 19 & 24):**
+   - Verifies outcomes via `1. Browser DOM -> 2. Native UIA -> 3. Window Metadata -> 4. WinRT OCR -> 5. Local Pixel Diff`, separating `verified`, `acknowledged`, `failed`, `cancelled`, and `unknown` (e.g. unchanged Notepad after `Open Calculator` fails verification).
+   - `TextComposer` and `CommandExecutor` revalidate destination `hwnd`, app, tab, focused `elementId`, editability, password status, and Privacy Shield before every 24-character chunk, and `CrossAppWorkflowRunner` verifies exact occurrence-count value deltas while preserving newer user clipboard edits.
 
-5. **Active Human Takeover & Single-Agent Acting Lock (`HumanTakeoverDetector` & `acting.py` — Upgrade 25):**
-   - Distinguishes `SKYF`-tagged synthetic input (`0x534B5946`) and tracked agent cursor coordinates from real physical user keystrokes, mouse clicks, and mouse movement (`> 32 px` deflection) even while `isBusy === true`.
-   - Immediately calls `unpinCursor()` + `releaseAll()` + `triggerHardStop("human_takeover")` in `< 40 ms`.
+5. **Low-Level OS Physical Human Takeover & Single-Agent Acting Lock (`SkyfallUia.cs`, `HumanTakeoverDetector` & `acting.py` — Upgrade 25):**
+   - `skyfall-uia.exe` runs a dedicated background `WH_KEYBOARD_LL` + `WH_MOUSE_LL` monitor thread (storing `0` keycodes) that distinguishes `SKYF`-signed synthetic `SendInput` (`0x534B5946`, `LLKHF_INJECTED`, `LLMHF_INJECTED`) from genuine physical hardware key taps, modifier holds, clicks, wheel scrolls, and pointer deflection (`> 26–32 px`) across both `drive` and `background` modes.
+   - Immediately calls `unpinCursor()` + `releaseAll()` + `triggerHardStop("human_takeover")` (`< 1 ms` measured input release).
    - Overlays remain click-through (`setIgnoreMouseEvents(true, { forward: true })`) and excluded from capture (`WDA_EXCLUDEFROMCAPTURE = 0x11`). The isolated Approval Card enforces a `450 ms` anti-clickjack settle delay.
    - `brain/src/freefall/safety/acting.py` enforces an exclusive per-user `~/.freefall/acting.lock` across processes so two live agents can never fight over pointer/keyboard input.
 

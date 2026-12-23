@@ -124,11 +124,21 @@ class CoachSession {
    * @param {(needle:string)=>Promise<boolean>} [deps.readOcrHas] OCR fallback for doneWhen text
    * @param {(event:object)=>void} [deps.onEvent]              progress events (for chat/bar)
    */
-  constructor({ render, clear, readSignal, readOcrHas = null, onEvent = null, intervalMs = DEFAULT_INTERVAL_MS, timers = null } = {}) {
+  constructor({
+    render,
+    clear,
+    readSignal,
+    readOcrHas = null,
+    resolveTargetRect = null,
+    onEvent = null,
+    intervalMs = DEFAULT_INTERVAL_MS,
+    timers = null,
+  } = {}) {
     this.render = render || (() => {});
     this.clear = clear || (() => {});
     this.readSignal = readSignal || (async () => null);
     this.readOcrHas = readOcrHas;
+    this.resolveTargetRect = resolveTargetRect;
     this.onEvent = onEvent || (() => {});
     this.intervalMs = Math.max(250, Number(intervalMs) || DEFAULT_INTERVAL_MS);
     this.timers = timers || { set: (fn, ms) => setInterval(fn, ms), clear: (h) => clearInterval(h) };
@@ -145,6 +155,7 @@ class CoachSession {
     this.pendingCount = 0;
     this.tickCount = 0;
     this.ticking = false;
+    this.lastTargetRect = null;
     if (this.timer) this.timers.clear(this.timer);
     this.timer = null;
   }
@@ -173,6 +184,10 @@ class CoachSession {
     this.baseline = signalKey(sig);
     this.pendingKey = "";
     this.pendingCount = 0;
+    this.lastTargetRect =
+      step.target && typeof this.resolveTargetRect === "function"
+        ? await Promise.resolve(this.resolveTargetRect(step.target)).catch(() => null)
+        : null;
     await this.render({
       title: this.title,
       step,
@@ -180,6 +195,7 @@ class CoachSession {
       number: this.index + 1,
       total: this.steps.length,
       waitingFor: step.doneWhen,
+      targetRect: this.lastTargetRect,
     });
   }
 
@@ -261,6 +277,34 @@ class CoachSession {
       if (done && this.active) {
         await this.next({ auto: true });
         return true;
+      }
+      // Live target tracking while waiting (0 model tokens): if the targeted control moves or newly appears, re-anchor overlay!
+      if (!done && this.active && step.target && typeof this.resolveTargetRect === "function") {
+        const liveRect = await Promise.resolve(this.resolveTargetRect(step.target)).catch(() => null);
+        if (liveRect && liveRect.w > 0 && liveRect.h > 0) {
+          const prev = this.lastTargetRect;
+          const moved =
+            !prev ||
+            Math.hypot((liveRect.x || 0) - (prev.x || 0), (liveRect.y || 0) - (prev.y || 0)) >= 4 ||
+            Math.abs((liveRect.w || 0) - (prev.w || 0)) >= 4 ||
+            Math.abs((liveRect.h || 0) - (prev.h || 0)) >= 4;
+          if (moved && this.active) {
+            this.lastTargetRect = { ...liveRect };
+            await this.render({
+              title: this.title,
+              step,
+              index: this.index,
+              number: this.index + 1,
+              total: this.steps.length,
+              waitingFor: step.doneWhen,
+              targetRect: this.lastTargetRect,
+              relocated: Boolean(prev),
+            });
+            if (prev) {
+              this.onEvent({ type: "coach.target_relocated", target: step.target, from: prev, to: this.lastTargetRect });
+            }
+          }
+        }
       }
       return false;
     } finally {

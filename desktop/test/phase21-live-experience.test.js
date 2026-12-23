@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const { MetricsTracker, formatReceipt } = require("../src/metrics");
+const { normalizeDisplay, physicalToOverlayCss } = require("../src/displays");
 const {
   CoachSession,
   buildCoachStepCommands,
@@ -35,10 +36,22 @@ test("Upgrade 26: overlay HTML/JS support target tracking, progress track, trans
   assert.match(overlayHtml, /html,\s*body\s*\{[^}]*pointer-events:\s*none/s);
 
   // Required command handlers in overlay.js
-  for (const cmdKind of ['cmd.kind === "target_box"', 'cmd.kind === "progress"', 'cmd.kind === "receipt"', 'cmd.kind === "cancelled"']) {
+  for (const cmdKind of ['cmd.kind === "target_box"', 'cmd.kind === "progress"', 'cmd.kind === "receipt"', 'cmd.kind === "cancelled"', 'cmd.kind === "human_override"']) {
     assert.ok(overlayJs.includes(cmdKind), `overlay.js must handle ${cmdKind}`);
   }
   assert.ok(overlayJs.includes('cmd.op === "stroke"'), "overlay.js must render freeform stroke paths");
+
+  // Verify per-monitor physical-to-CSS coordinate translation on negative-origin & mixed-DPI displays
+  const leftDisp = normalizeDisplay(
+    { id: 1, bounds: { x: -1920, y: -120, width: 1920, height: 1080 }, scaleFactor: 1.0, rotation: 0 },
+    0
+  );
+  const hiDpiDisp = normalizeDisplay(
+    { id: 2, bounds: { x: 0, y: 0, width: 2560, height: 1440 }, scaleFactor: 1.5, rotation: 0, isPrimary: true },
+    1
+  );
+  assert.deepEqual(physicalToOverlayCss(-1000, 180, leftDisp), { x: 920, y: 300 });
+  assert.deepEqual(physicalToOverlayCss(1500, 900, hiDpiDisp), { x: 1000, y: 600 });
 });
 
 // ---------------------------------------------------------------------------
@@ -160,6 +173,39 @@ test("Upgrade 27: Built-in walkthroughs and watch-and-wait CoachSession consume 
   await session.tick();
   assert.equal(session.active, false, "Second stable change tick finishes walkthrough at 0 model calls");
   assert.equal(modelCallsDuringWait, 0);
+
+  // Live target relocation tracking during waiting (0 model tokens): moving control re-anchors overlay automatically!
+  let liveBtnRect = { x: 300, y: 200, w: 110, h: 36 };
+  const renderedRects = [];
+  const relocationEvents = [];
+  const trackingSession = new CoachSession({
+    timers: manualTimers,
+    readSignal: async () => ({ hwnd: 55, title: "Settings", texts: ["System"] }),
+    resolveTargetRect: async () => ({ ...liveBtnRect }),
+    render: async (v) => renderedRects.push(v.targetRect),
+    onEvent: (ev) => {
+      if (ev.type === "coach.target_relocated") relocationEvents.push(ev);
+    },
+  });
+  await trackingSession.start({
+    title: "Relocation Demo",
+    steps: [{ text: "Click Bluetooth", target: "Bluetooth", shape: "circle", doneWhen: "Add device" }],
+  });
+  assert.equal(renderedRects.length, 1);
+  assert.deepEqual(renderedRects[0], { x: 300, y: 200, w: 110, h: 36 });
+
+  // Stationary tick -> does NOT redundantly redraw
+  await trackingSession.tick();
+  assert.equal(renderedRects.length, 1);
+
+  // Control moves (window scrolled/dragged) -> automatically re-anchors overlay at new coordinates!
+  liveBtnRect = { x: 460, y: 340, w: 110, h: 36 };
+  await trackingSession.tick();
+  assert.equal(renderedRects.length, 2);
+  assert.deepEqual(renderedRects[1], { x: 460, y: 340, w: 110, h: 36 });
+  assert.equal(relocationEvents.length, 1);
+  assert.deepEqual(relocationEvents[0].to, { x: 460, y: 340, w: 110, h: 36 });
+  trackingSession.stop("done", { silent: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -203,18 +249,31 @@ test("Upgrade 28: MetricsTracker separates model requests, decision requests, me
     tokenMode: "eco",
   });
 
+  // 5. Subscription CLI / aborted provider call where exact token counts are unavailable -> counted separately, NOT faked!
+  const unavailEntry = tracker.record({
+    lane: "L4",
+    action: "subscription cli fallback",
+    ok: true,
+    elapsedMs: 740,
+    usageUnavailable: true,
+  });
+  assert.equal(unavailEntry.tokenSource, "unavailable");
+  assert.equal(unavailEntry.inputTokens, null);
+  assert.equal(unavailEntry.outputTokens, null);
+
   const snap = tracker.snapshot(10);
   assert.equal(snap.telemetryBoundary, "skyfall_side_only");
   assert.match(snap.hostBoundaryNote, /Antigravity/i);
-  assert.equal(snap.totalActions, 4);
-  assert.equal(snap.modelRequests, 2);
+  assert.equal(snap.totalActions, 5);
+  assert.equal(snap.modelRequests, 3);
   assert.equal(snap.decisionRequests, 1);
+  assert.equal(snap.unavailableUsageRequests, 1);
   assert.deepEqual(snap.measuredTokens, { input: 940, output: 65, total: 1005 });
   assert.ok(snap.estimatedTokens.input >= 320 + 900);
   assert.ok(snap.estimatedTokens.total > snap.estimatedTokens.input);
   assert.equal(snap.providerReportedCostUsd, 0.0019);
-  // Only 1 of 4 actions had 0 model/decision requests -> 25%
-  assert.equal(snap.zeroModelRequestPct, 25);
+  // Only 1 of 5 actions had 0 model/decision requests -> 20%
+  assert.equal(snap.zeroModelRequestPct, 20);
 });
 
 test("Upgrade 28: Bundled single-file MCP Control Panel includes Zero-Cloud switch, 6-cell telemetry strip, approval banner, and SEP-1865 handshake", () => {

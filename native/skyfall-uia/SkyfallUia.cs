@@ -2084,7 +2084,7 @@ namespace SkyfallUia
                     stream.Seek(0);
 
                     var decoder = AwaitWinRt(BitmapDecoder.CreateAsync(stream));
-                    using (var bmp = AwaitWinRt(decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Gray8, BitmapAlphaMode.Ignore)))
+                    using (var bmp = AwaitWinRt(decoder.GetSoftwareBitmapAsync()))
                     {
                         double imgW = Math.Max(1, bmp.PixelWidth);
                         double imgH = Math.Max(1, bmp.PixelHeight);

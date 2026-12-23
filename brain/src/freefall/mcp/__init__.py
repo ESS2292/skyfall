@@ -18,9 +18,22 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 from pydantic import BaseModel, Field
 from starlette.responses import Response
 
-from ..cdp import act_element as _cdp_act, discover_targets as _cdp_discover, inspect_page as _cdp_inspect
 from ..config import load_config
-from ..server import Session, socket_path
+
+
+def socket_path(port):
+    directory = Path.home() / ".freefall"
+    if sys.platform == "win32":
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"control-{port}.json"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.stat()
+    if info.st_uid == os.getuid() and info.st_mode & 0o077 and not info.st_mode & 0o022:
+        directory.chmod(0o700)
+        info = directory.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("~/.freefall must be private (0700)")
+    return directory / f"control-{port}.sock"
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 TabAction = Literal["list", "close_active", "close_except_first", "close_index", "close_query", "select"]
@@ -632,6 +645,8 @@ class Bridge:
                 await self.close()
                 return response["value"]
         if not self.local:
+            from ..server.session import Session
+
             self.local = Session(load_config())
         return await self.local.call(op, **args)
 
@@ -1476,11 +1491,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def skyfall_cdp_tabs(port: int = 9222) -> list[dict]:
         """List local Chromium/Edge/Brave browser tabs exposed on loopback CDP (127.0.0.1)."""
+        from ..cdp import discover_targets as _cdp_discover
+
         return [t.to_dict() for t in await _cdp_discover(port=port)]
 
     @m.tool()
     async def skyfall_cdp_inspect(ws_url: str, max_elements: int = 100) -> dict:
         """Inspect interactive DOM elements (excluding password values) and password bounding rects on a local tab."""
+        from ..cdp import inspect_page as _cdp_inspect
+
         return await _cdp_inspect(ws_url, max_elements=max_elements)
 
     @m.tool()
@@ -1491,6 +1510,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         text: str | None = None,
     ) -> dict:
         """Execute a verified DOM click, focus, or fill (refusing password fields) on a previously inspected element."""
+        from ..cdp import act_element as _cdp_act
+
         return await _cdp_act(ws_url, action, target_id, text=text)
 
     return m

@@ -72,13 +72,16 @@ function removeManagedBlock(existing, startMarker, endMarker) {
 
 function buildMcpEntry({ pythonExe, brainSrcDir } = {}) {
   const py = pythonExe || resolvePythonExe();
-  const brainSrc = brainSrcDir || path.resolve(__dirname, "..", "..", "brain", "src");
+  const defaultBrainSrc = path.resolve(__dirname, "..", "..", "brain", "src");
+  const brainSrc = brainSrcDir !== undefined ? brainSrcDir : defaultBrainSrc;
+  const env = { PYTHONUNBUFFERED: "1" };
+  if (brainSrc && !String(brainSrc).includes(".asar") && (brainSrcDir !== undefined || fs.existsSync(brainSrc))) {
+    env.PYTHONPATH = brainSrc;
+  }
   return {
     command: py,
     args: ["-m", "freefall", "mcp"],
-    env: {
-      PYTHONPATH: brainSrc,
-    },
+    env,
   };
 }
 

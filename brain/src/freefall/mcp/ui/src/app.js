@@ -884,8 +884,10 @@ function renderTelemetry() {
   if (teleToks) {
     const measTot = Number(tok.measuredTokens?.total ?? act.measuredTokens?.total ?? 0) || 0;
     const estTot = Number(tok.estimatedTokens?.total ?? act.estimatedTokens?.total ?? 0) || 0;
+    const unavail = Number(tok.unavailableUsageRequests ?? act.unavailableUsageRequests ?? 0) || 0;
+    const unavailPart = unavail > 0 ? ` · ${unavail} unavail` : "";
     const cost = typeof tok.providerReportedCostUsd === "number" ? ` · $${tok.providerReportedCostUsd.toFixed(4)}` : "";
-    teleToks.textContent = `${measTot} measured · ${estTot} est${cost}`;
+    teleToks.textContent = `${measTot} measured · ${estTot} est${unavailPart}${cost}`;
   }
 
   if (telePerms) {
