@@ -10,6 +10,12 @@
  */
 
 const { NON_DOMAIN_FILE_EXT_RX, resolveOpenTarget } = require("./customer-intents");
+const {
+  analyzeInstructionBoundary,
+  classifyCorrectionCommand,
+  decomposeCompoundInstruction,
+  inspectClauseSafety,
+} = require("./instruction-stream");
 const { classifyCommand } = require("./router");
 const { isReadOnlyRoute } = require("./snapshot-cache");
 
@@ -165,9 +171,22 @@ function isSafeInstantRoute(rawCandidate, route, { shortcutDirs = null } = {}) {
     return !route.risky;
   }
 
+  if (kind === "correction_stop" || kind === "correction_undo") {
+    return true;
+  }
+
+  if (kind === "correction_replace") {
+    const rep = String(route.replacementCommand || "").trim();
+    if (!rep) return false;
+    const subRoute = classifyCommand(rep);
+    return Boolean(subRoute && isSafeInstantRoute(rep, subRoute, { shortcutDirs }));
+  }
+
   const ALLOWED_KINDS = new Set([
     "focus_app",
     "spatial_window",
+    "monitor_window_move",
+    "monitor_window_focus",
     "browser_tabs_list",
     "browser_tabs_close",
     "browser_tabs_select",
@@ -216,9 +235,25 @@ function selectPreInvokeCommand(
   const candidates = extractPreInvokeCandidates(lastUserInput);
   for (const cand of candidates) {
     const raw = String(cand || "").trim();
-    if (!raw || raw.length > 180 || raw.includes("\n") || raw.includes("`")) continue;
-    if (raw.endsWith("-")) break; // Clipped talker cutoff
+    if (!raw || raw.length > 220 || raw.includes("\n") || raw.includes("`")) continue;
+    const boundary = analyzeInstructionBoundary(raw, { status: "final" });
+    if (boundary.clipped || boundary.unclosedQuote) break;
+
+    // Allow explicit live corrections ("Actually, open Edge instead", "No, click the other button", "Wait, stop typing")
+    const correction = classifyCorrectionCommand(raw);
+    if (correction) {
+      if (readOnly && correction.kind !== "correction_stop") continue;
+      if (isSafeInstantRoute(raw, correction, { shortcutDirs })) {
+        return { command: raw, route: correction };
+      }
+      continue;
+    }
+
     if (CANCEL_OR_META_RX.test(raw)) break;
+    if (!boundary.stable) break;
+
+    const safety = inspectClauseSafety(raw, { classify, status: "final" });
+    if (!safety.ok && !/[;,]|\b(?:then|and)\b/i.test(raw)) break;
 
     if (!readOnly && typeof matchWorkflow === "function") {
       try {
@@ -227,7 +262,24 @@ function selectPreInvokeCommand(
       } catch {}
     }
 
-    const route = classify(raw);
+    // Compound deterministic commands ("Open Chrome, then switch to my coding workspace.")
+    const decomposed = decomposeCompoundInstruction(raw, { classify, status: "final" });
+    if (decomposed.isCompound) {
+      const allSafe = decomposed.clauses.every((c) => {
+        if (!c.safety.ok || !c.route) return false;
+        if (readOnly && !isReadOnlyRoute(c.route)) return false;
+        return isSafeInstantRoute(c.text, c.route, { shortcutDirs });
+      });
+      if (allSafe) {
+        return {
+          command: raw,
+          route: { lane: "L0", kind: "compound", clauses: decomposed.clauses.map((c) => c.text) },
+        };
+      }
+      continue;
+    }
+
+    const route = safety.route || classify(raw);
     if (!route) continue;
     if (readOnly && !isReadOnlyRoute(route)) continue;
     if (isSafeInstantRoute(raw, route, { shortcutDirs })) {
@@ -266,6 +318,7 @@ class PreInvokeCoordinator {
       shortcutDirs = null,
       readOnly = false,
       shieldPaused = false,
+      streamProcessor = null,
     } = {}
   ) {
     const t0 = performance.now();
@@ -290,7 +343,7 @@ class PreInvokeCoordinator {
 
     let res;
     try {
-      res = await executeDo({ command: selected.command });
+      res = await executeDo({ command: selected.command, fromHook: true });
     } catch {
       return {};
     }
@@ -298,6 +351,23 @@ class PreInvokeCoordinator {
 
     // If a named UIA click missed locally and fell through to L4 Vision, let the normal agent flow handle it cleanly.
     if (res.lane === "L4" && !res.ok) return {};
+
+    if (streamProcessor && typeof streamProcessor.recordDispatch === "function" && res.ok) {
+      streamProcessor.recordDispatch({
+        command: selected.command,
+        source: "antigravity_hook",
+        result: res,
+      });
+      if (selected.route && Array.isArray(selected.route.clauses)) {
+        for (const subCmd of selected.route.clauses) {
+          streamProcessor.recordDispatch({
+            command: subCmd,
+            source: "antigravity_hook",
+            result: res,
+          });
+        }
+      }
+    }
 
     const totalMs = Math.max(1, Math.round(performance.now() - t0));
     const ok = Boolean(res.ok);

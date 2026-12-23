@@ -17,6 +17,7 @@ const {
   classifySearchIntent,
 } = require("./customer-intents");
 const { classifyPowerUpCommand } = require("./power-up-intents");
+const { classifyCorrectionCommand } = require("./instruction-stream");
 
 const RISKY_BUTTON_RX = /\b(send|post|publish|tweet|delete|remove|trash|erase|pay|buy|purchase|checkout|order|confirm|submit|transfer|approve|sign out|log out|uninstall|format|wipe|overwrite)\b/i;
 
@@ -356,6 +357,10 @@ function classifyCommand(rawInput) {
     return { lane: "L3", kind: "shell", command: rawShellMatch[1].trim() };
   }
 
+  // Live Corrections & Redirection ("Actually, open Edge instead", "No, click the other button", "Wait, stop typing", "Undo that")
+  const correctionRoute = classifyCorrectionCommand(raw);
+  if (correctionRoute) return correctionRoute;
+
   const text = normalizeCustomerSpeech(raw);
   if (!text) return null;
   const low = text.toLowerCase();
@@ -449,13 +454,17 @@ function classifyCommand(rawInput) {
   if (/^(?:list|show)\s+workspaces?$/i.test(text)) {
     return { lane: "L0", kind: "workspace_list" };
   }
-  const wsSave = /^save\s+workspace\s+(.+)$/i.exec(text);
+  const wsSave = /^save\s+(?:(?:my|the)\s+)?workspace\s+(.+)$/i.exec(text);
   if (wsSave) {
     return { lane: "L0", kind: "workspace_save", name: wsSave[1].trim() };
   }
-  const wsApply = /^(?:apply\s+workspace|load\s+workspace|workspace|layout)\s+(.+)$/i.exec(text);
+  const wsApply =
+    /^(?:(?:apply|load|open|switch\s+to|go\s+to|activate)\s+(?:my\s+|the\s+)?(.+?)\s+workspace|(?:apply\s+workspace|load\s+workspace|workspace|layout)\s+(.+))$/i.exec(
+      text
+    );
   if (wsApply) {
-    return { lane: "L0", kind: "workspace_apply", name: wsApply[1].trim() };
+    const wsName = (wsApply[1] || wsApply[2] || "").replace(/^(?:my|the)\s+/i, "").trim();
+    if (wsName) return { lane: "L0", kind: "workspace_apply", name: wsName };
   }
 
   // Lane 0: Windows Audio Output, Mic & Volume (`switch audio to speakers`, `switch mic to razer`, `set volume 50`, `mute audio`)

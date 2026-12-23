@@ -56,6 +56,11 @@ const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shie
 const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
 const { PreInvokeCoordinator } = require("./preinvoke-fast");
+const {
+  HOST_INPUT_CAPABILITIES,
+  InstructionStreamProcessor,
+  decomposeCompoundInstruction,
+} = require("./instruction-stream");
 const { classifyCommand, isRiskyControlName } = require("./router");
 const { YoloMode, resolveDecider, turboStatus } = require("./run-modes");
 const { shieldResult } = require("./injection-shield");
@@ -180,6 +185,7 @@ let brainTaskActive = false;
 let stopGeneration = 0;
 let pendingL4Metric = null;
 const preInvokeCoordinator = new PreInvokeCoordinator();
+const instructionStream = new InstructionStreamProcessor();
 // YOLO lives in memory only: every Skyfall launch starts back in Safety Mode.
 const yoloMode = new YoloMode();
 let coachSession = null;
@@ -671,6 +677,7 @@ function triggerHardStop(source = "escape") {
   stopGeneration++;
   const released = executor ? executor.abort() : [];
   const cancelledQueued = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
+  if (instructionStream) instructionStream.invalidateAll(source);
   isBusy = false;
   brainTaskActive = false;
   if (l4CapturePump) l4CapturePump.stop();
@@ -895,15 +902,27 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
   const t0 = Date.now();
   const cfg = store.getAll();
 
-  // Compound command automatic parallel fan-out (`mute youtube tab; workspace coding; set volume 60`)
+  // Compound command automatic decomposition & sequential/parallel fan-out
   if (!fromWorkflow && !isBatchChild) {
-    const parts = splitCompoundCommand(clean);
-    if (parts.length > 1) {
+    const decomposed = decomposeCompoundInstruction(clean, { classify: classifyCommand, status: "final" });
+    if (decomposed.isCompound) {
+      const parts = decomposed.clauses.map((c) => c.text).filter(Boolean);
       const batchRes = await runParallelBatch(parts, {
         classify: classifyCommand,
-        executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true }),
+        executeOne: async (cmd, stepOpts = {}) => {
+          // If a sequential chain just opened or switched to an app before typing/clicking, allow brief focus settle.
+          if (stepOpts && stepOpts.sequentialStep) {
+            const subRoute = classifyCommand(cmd);
+            if (subRoute && (subRoute.kind === "type_text" || subRoute.kind === "chord" || subRoute.kind === "uia_click_named")) {
+              await new Promise((r) => setTimeout(r, 60));
+              await refreshUiaSnapshot().catch(() => null);
+            }
+          }
+          return dispatchUserCommand(cmd, { isBatchChild: true });
+        },
         taskQueue: appTaskQueue,
         activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+        forceSequential: decomposed.hasSequentialDependency,
       });
       sendBar({ type: "say", text: batchRes.reply });
       recordAndPushMetric({
@@ -969,6 +988,60 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       return { ...res, lane: "L0" };
     }
     if (route.kind === "showcase_demo") return runShowcaseDemo();
+
+    // Live Corrections & Redirection (Phase 17 Upgrade 10)
+    if (route.kind === "correction_stop") {
+      const qBefore = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0, activeCount: 0 };
+      const wasActive = Boolean(isBusy || brainTaskActive || qBefore.activeCount > 0 || qBefore.queuedCount > 0);
+      const released = triggerHardStop("voice-correction");
+      const lastEntry = followUpMemory ? followUpMemory.latestActionable({ maxAgeMs: 12000 }) : null;
+      const msg =
+        route.scope === "typing"
+          ? `Stopped typing immediately${qBefore.queuedCount ? ` and cancelled ${qBefore.queuedCount} queued step(s)` : ""}.`
+          : wasActive
+            ? `Stopped active task and cancelled ${qBefore.queuedCount} queued command(s).`
+            : lastEntry && lastEntry.reversibility === "irreversible"
+              ? `Nothing pending to cancel — "${lastEntry.command}" already finished.`
+              : "Stopped.";
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: "correction_stop" });
+      return {
+        ok: true,
+        lane: "L0",
+        cancelledPending: qBefore.queuedCount,
+        interruptedActive: wasActive,
+        releasedKeys: released,
+        lastCompletedStatus: lastEntry ? lastEntry.reversibility : "none",
+        reply: msg,
+      };
+    }
+
+    if (route.kind === "correction_undo") {
+      const undoRes = await executeLiveUndo();
+      sendBar({ type: "say", text: undoRes.reply });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(undoRes.ok), elapsedMs: Date.now() - t0, detail: undoRes.status });
+      return { ...undoRes, lane: "L0" };
+    }
+
+    if (route.kind === "correction_replace") {
+      const qBefore = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0 };
+      const cancelledPending = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
+      if (isBusy || brainTaskActive) {
+        triggerHardStop("voice-redirection");
+      }
+      const repRes = await dispatchUserCommand(route.replacementCommand, { fromWorkflow: true });
+      const prefix = cancelledPending > 0 ? `Cancelled ${cancelledPending} pending step(s) and ran replacement: ` : "";
+      const msg = `${prefix}${(repRes && repRes.reply) || route.replacementCommand}`;
+      sendBar({ type: "say", text: msg });
+      return {
+        ...(repRes || { ok: false }),
+        lane: (repRes && repRes.lane) || "L0",
+        redirected: true,
+        cancelledPending: Math.max(cancelledPending, qBefore.queuedCount),
+        replacementCommand: route.replacementCommand,
+        reply: msg,
+      };
+    }
 
     // Power-ups: Turbo/YOLO modes, Desktop & Downloads cleaner, coach controls, screen notes (0 tokens)
     if (
@@ -2352,10 +2425,109 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   return info;
 }
 
-async function handleBridgeDo({ command, mode }) {
+async function executeLiveUndo({ onlyIfRecentMs = 0 } = {}) {
+  const entry = followUpMemory ? followUpMemory.latestActionable({ maxAgeMs: onlyIfRecentMs }) : null;
+  if (!entry) {
+    return {
+      ok: false,
+      status: "nothing_to_undo",
+      error: "nothing_to_undo",
+      reply: "No recent action in short-term memory to undo.",
+    };
+  }
+  if (entry.reversibility !== "reversible") {
+    return {
+      ok: false,
+      status: "completed_irreversible",
+      error: "irreversible_action",
+      entry,
+      reply: `"${entry.command}" already completed and cannot be undone automatically.`,
+    };
+  }
+  if (entry.kind === "organize_folder" || (entry.undoSpec && entry.undoSpec.type === "organize_undo")) {
+    const res = await handleBridgeOrganize({ action: "undo" });
+    if (res && res.ok) followUpMemory.markUndone(entry.id);
+    return {
+      ok: Boolean(res && res.ok),
+      status: res && res.ok ? "undone_reversible" : "undo_failed",
+      entry,
+      reply: (res && res.reply) || `Reverted "${entry.command}".`,
+    };
+  }
+  if (entry.kind === "type_text") {
+    if (entry.hwnd && uia) {
+      await uia.focusApp({ hwnd: entry.hwnd, selfPid: process.pid }).catch(() => {});
+    }
+    const res = executor
+      ? await executor.executeOne({ cmd_id: `undo_${Date.now()}`, line: "press ctrl+z" }, activeMode)
+      : { ok: false, error: "executor_unavailable" };
+    if (res && res.ok) followUpMemory.markUndone(entry.id);
+    return {
+      ok: Boolean(res && res.ok),
+      status: res && res.ok ? "undone_reversible" : "undo_failed",
+      entry,
+      reply: res && res.ok ? `Undid typing from "${entry.command}".` : `Couldn't undo typing: ${(res && res.error) || "failed"}`,
+    };
+  }
+  if (entry.kind === "audio_mute" && entry.undoSpec && typeof entry.undoSpec.previousMuted === "boolean") {
+    const res = await handleBridgeAudio({ action: "mute", muted: entry.undoSpec.previousMuted });
+    if (res && res.ok) followUpMemory.markUndone(entry.id);
+    return {
+      ok: Boolean(res && res.ok),
+      status: res && res.ok ? "undone_reversible" : "undo_failed",
+      entry,
+      reply: (res && res.reply) || `Restored audio mute state.`,
+    };
+  }
+  if (entry.undoSpec && entry.undoSpec.type === "focus_previous" && entry.undoSpec.hwnd && uia) {
+    const res = await uia.focusApp({ hwnd: entry.undoSpec.hwnd, selfPid: process.pid });
+    if (res && res.ok) followUpMemory.markUndone(entry.id);
+    return {
+      ok: Boolean(res && res.ok),
+      status: res && res.ok ? "undone_reversible" : "undo_failed",
+      entry,
+      reply: res && res.ok ? `Returned to previous window (${res.appName || "window"}).` : "Previous window is no longer open.",
+    };
+  }
+  // Fallback for focus/window switches using previous memory entry
+  const list = followUpMemory.list({ newestFirst: true });
+  const prevWin = list.find((e) => e.id !== entry.id && e.hwnd && e.hwnd !== entry.hwnd);
+  if (prevWin && uia) {
+    const res = await uia.focusApp({ hwnd: prevWin.hwnd, selfPid: process.pid });
+    if (res && res.ok) {
+      followUpMemory.markUndone(entry.id);
+      return {
+        ok: true,
+        status: "undone_reversible",
+        entry,
+        reply: `Switched back to ${res.appName || prevWin.appName}.`,
+      };
+    }
+  }
+  return {
+    ok: false,
+    status: "undo_unavailable",
+    error: "undo_unavailable",
+    entry,
+    reply: `No automatic undo path is available for "${entry.command}".`,
+  };
+}
+
+async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate = false }) {
   const t0 = Date.now();
   const cfg = store.getAll();
   const route = classifyCommand(command);
+  if (!fromHook && !allowDuplicate && instructionStream && !(route && route.kind === "followup_repeat")) {
+    const hookHit = instructionStream.findRecentHookDispatch(command);
+    if (hookHit && hookHit.result && hookHit.result.ok) {
+      return {
+        ...hookHit.result,
+        deduplicated: true,
+        deduplicatedFrom: "antigravity_hook",
+        elapsedMs: Date.now() - t0,
+      };
+    }
+  }
   if (manualShieldPaused && !(route && (route.kind === "browser_tabs_list" || route.kind === "followup_list"))) {
     return {
       ok: false,
@@ -2521,7 +2693,11 @@ async function handleBridgeDo({ command, mode }) {
           });
         }
         // Record any general command that didn't already push a richer record with alternatives.
-        const isMetaFollowUp = Boolean(route && route.kind && route.kind.startsWith("followup_"));
+        const isMetaFollowUp = Boolean(
+          route &&
+            route.kind &&
+            (route.kind.startsWith("followup_") || route.kind.startsWith("correction_"))
+        );
         if (followUpMemory && !isMetaFollowUp && res && res.ok) {
           const latest = followUpMemory.latest();
           if (!latest || latest.command !== command || Date.now() - Date.parse(latest.timestamp) > 1500) {
@@ -2630,6 +2806,7 @@ function handleBridgeStatus() {
     runModes: runModesStatus(cfg),
     coach: coachSession ? coachSession.status() : { active: false },
     perception: perceptionEngine ? perceptionEngine.status() : null,
+    inputCapabilities: HOST_INPUT_CAPABILITIES,
     displayTopology: computeDesktopTopology(getNormalizedDisplays()),
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
     resilience: crashShield.stats(),
@@ -2886,6 +3063,52 @@ async function handleBridgePreInvoke(body = {}) {
     matchWorkflow: workflows ? (cmd) => workflows.match(cmd) : null,
     readOnly: Boolean(readOnlyScope),
     shieldPaused: Boolean(manualShieldPaused),
+    streamProcessor: instructionStream,
+  });
+}
+
+async function handleBridgeIngest(body = {}) {
+  if (body.method === "GET" || body.action === "capabilities") {
+    return {
+      ok: true,
+      capabilities: HOST_INPUT_CAPABILITIES,
+      activeSessions: instructionStream ? instructionStream.requests.size : 0,
+    };
+  }
+  if (manualShieldPaused) {
+    return {
+      ok: false,
+      error: "privacy_shield_paused",
+      reply: "Skyfall is paused by Privacy Shield. Resume Privacy Shield to process instructions.",
+    };
+  }
+  if (readOnlyScope) {
+    const rawText = String(body.text ?? body.command ?? "").trim();
+    const decomposed = decomposeCompoundInstruction(rawText, { classify: classifyCommand, status: "final" });
+    const hasMutating = decomposed.clauses.some(
+      (c) =>
+        c.safety.ok &&
+        (!c.route || (!isReadOnlyRoute(c.route) && c.route.kind !== "correction_stop"))
+    );
+    if (hasMutating) {
+      return {
+        ok: false,
+        error: "read_only_scope",
+        readOnly: true,
+        reply: "Skyfall is in Read-Only Scope. Turn off Read-Only to execute mutating instructions.",
+      };
+    }
+  }
+  return instructionStream.ingest(body, {
+    classify: classifyCommand,
+    executeCommand: (cmd) => handleBridgeDo({ command: cmd, mode: body.mode || null, allowDuplicate: true }),
+    onCancelPending: async () => {
+      const q = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0 };
+      const cancelledPending = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
+      if (isBusy || brainTaskActive) triggerHardStop("stream-correction");
+      return { cancelledPending: Math.max(cancelledPending, q.queuedCount) };
+    },
+    onUndoReversible: (opts) => executeLiveUndo(opts),
   });
 }
 
@@ -4953,6 +5176,7 @@ app.whenReady().then(async () => {
     onOrganize: handleBridgeOrganize,
     onCoach: handleBridgeCoach,
     onPerception: handleBridgePerception,
+    onIngest: handleBridgeIngest,
   });
   try {
     await desktopBridge.start();

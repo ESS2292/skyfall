@@ -12,7 +12,10 @@
   - Native `skyfall-uia.exe` upgraded with 16×16 pre-JPEG `LockBits` spatial luminance grid (`skipJpeg` sub-10ms local diff probe + masked ROI sub-rect capture).
   - `displays.js` & `spatial-windows.js` upgraded with mixed-DPI/negative-coord/rotation topology, monitor adjacency, monitor-targeted window move/focus, and hotplug coordinate invalidation.
   - Added `local-perception.js` (`AdaptiveCadenceController`, regional tile & UIA relocation diffing, versioned `SemanticPerceptionEngine`, `/v1/perception`) + `phase16-local-perception.test.js` (all gates passing, 0 cloud calls).
-- [ ] **Phase 17 — Real-Time Instruction Processing (Upgrades 06–10)**
+- [x] **Phase 17 — Real-Time Instruction Processing (Upgrades 06–10)**
+  - Added `desktop/src/instruction-stream.js` (`normalizeInstructionEvent`, `HOST_INPUT_CAPABILITIES`, `analyzeInstructionBoundary`, `decomposeCompoundInstruction`, `inspectClauseSafety`, `isEarlyExecutableClause`, `classifyCorrectionCommand`, `InstructionStreamProcessor`).
+  - Upgraded `parallel-runner.js` (quote-aware multi-clause splitter + sequential prerequisite failure abort), `followup-memory.js` (`reversibility` & `markUndone`), `router.js` (`switch to <name> workspace` + live corrections), `preinvoke-fast.js` (compound & correction fast dispatch + Hook<->MCP cross-source dedup), `desktop-bridge.js` (`/v1/ingest`), and `main.js` (`executeLiveUndo`, `handleBridgeIngest`).
+  - Verified with `phase17-realtime-instructions.test.js` + regression suites (49/49 passing, 0 model requests, 0 microphone contention).
 - [ ] **Phase 18 — Persistent Real-Time Agent Runtime (Upgrades 11–15)**
 - [ ] **Phase 19 — Advanced Native Windows Control (Upgrades 16–20)**
 - [ ] **Phase 20 — Real-Time Safety and Reliability (Upgrades 21–25)**

@@ -20,6 +20,8 @@ class FollowUpMemory {
 
   /**
    * Record a completed command into the in-memory ring buffer.
+   * Tracks reversibility ("reversible" | "irreversible" | "read_only") and optional undoSpec
+   * so live corrections ("Undo that", "Actually, open Edge instead") distinguish recallable vs. irreversible actions.
    */
   record({
     command = "",
@@ -34,6 +36,9 @@ class FollowUpMemory {
     target = "",
     alternatives = [],
     selectedIndex = 0,
+    reversibility = "",
+    undoSpec = null,
+    undone = false,
     meta = false,
   } = {}) {
     const cleanCmd = String(command || "").trim();
@@ -43,9 +48,24 @@ class FollowUpMemory {
       ? alternatives.slice(0, 6).map((a) => ({ ...a }))
       : [];
 
+    const inferredRev =
+      reversibility ||
+      (undoSpec
+        ? "reversible"
+        : /^(?:browser_tabs_list|cdp_tabs|cdp_inspect|cdp_read|clean_read|audio_list|workspace_list|followup_list|followup_check|show_numbers|clear_overlay|uia_point)$/.test(
+              String(kind || "")
+            )
+          ? "read_only"
+          : /^(?:type_text|organize_folder|audio_mute|audio_volume|focus_app|spatial_window|monitor_window_move)$/.test(
+                String(kind || "")
+              )
+            ? "reversible"
+            : "irreversible");
+
     const entry = {
       id: this.nextId++,
       timestamp: new Date().toISOString(),
+      timestampMs: Date.now(),
       command: cleanCmd,
       lane: String(lane || ""),
       kind: String(kind || ""),
@@ -58,6 +78,9 @@ class FollowUpMemory {
       target: String(target || "").slice(0, 140),
       alternatives: cleanAlts,
       selectedIndex: Math.max(0, Number(selectedIndex) || 0),
+      reversibility: inferredRev,
+      undoSpec: undoSpec && typeof undoSpec === "object" ? { ...undoSpec } : null,
+      undone: Boolean(undone),
     };
 
     this.entries.push(entry);
@@ -65,6 +88,28 @@ class FollowUpMemory {
       this.entries.shift();
     }
     return entry;
+  }
+
+  /**
+   * Locate the latest completed entry for undo/redirection inspection.
+   */
+  latestActionable({ maxAgeMs = 0 } = {}) {
+    const now = Date.now();
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const e = this.entries[i];
+      if (!e.ok || e.undone || e.reversibility === "read_only") continue;
+      if (maxAgeMs > 0 && now - (e.timestampMs || Date.parse(e.timestamp)) > maxAgeMs) {
+        return null;
+      }
+      return e;
+    }
+    return null;
+  }
+
+  markUndone(entryId) {
+    const hit = this.entries.find((e) => e.id === entryId);
+    if (hit) hit.undone = true;
+    return Boolean(hit);
   }
 
   /**

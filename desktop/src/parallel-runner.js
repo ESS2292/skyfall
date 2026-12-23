@@ -13,6 +13,7 @@
  */
 
 const { AppTaskQueue, resolveLockKey } = require("./task-queue");
+const { decomposeCompoundInstruction } = require("./instruction-stream");
 
 const PARALLEL_SAFE_KINDS = new Set([
   "browser_tabs_list",
@@ -39,36 +40,15 @@ const PARALLEL_SAFE_KINDS = new Set([
   "clear_overlay",
 ]);
 
-function splitCompoundCommand(rawText) {
+function splitCompoundCommand(rawText, { classify = null } = {}) {
   const text = String(rawText || "").trim();
   if (!text) return [];
   // Do NOT split shell commands (`shell ...` or `! ...`) which legitimately use `;`
   if (/^(?:shell|ps|powershell|run\s+command|!)\b/i.test(text)) return [text];
-  // Split on `;` or explicit ` and also ` / ` then ` outside double quotes
-  const parts = [];
-  let cur = "";
-  let inQuotes = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '"') {
-      inQuotes = !inQuotes;
-      cur += ch;
-      continue;
-    }
-    if (!inQuotes && ch === ";") {
-      if (cur.trim()) parts.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) parts.push(cur.trim());
-  if (parts.length > 1) return parts;
 
-  // Also check explicit natural separators outside quotes: " and also " or " then "
-  if (!text.includes('"')) {
-    const nat = text.split(/\s+(?:and\s+also|then)\s+/i).map((s) => s.trim()).filter(Boolean);
-    if (nat.length > 1) return nat;
+  const decomposed = decomposeCompoundInstruction(text, { classify, status: "final" });
+  if (decomposed.isCompound) {
+    return decomposed.clauses.map((c) => c.text).filter(Boolean);
   }
   return [text];
 }
@@ -77,7 +57,18 @@ function isParallelSafeRoute(route) {
   return Boolean(route && PARALLEL_SAFE_KINDS.has(route.kind));
 }
 
-async function runParallelBatch(commands, { classify, executeOne, mode = null, maxCommands = 12, taskQueue = null, activeApp = "" } = {}) {
+async function runParallelBatch(
+  commands,
+  {
+    classify,
+    executeOne,
+    mode = null,
+    maxCommands = 12,
+    taskQueue = null,
+    activeApp = "",
+    forceSequential = false,
+  } = {}
+) {
   const t0 = Date.now();
   const list = (Array.isArray(commands) ? commands : [])
     .map((c) => String(c || "").trim())
@@ -91,7 +82,13 @@ async function runParallelBatch(commands, { classify, executeOne, mode = null, m
   const annotated = list.map((command, index) => {
     const route = typeof classify === "function" ? classify(command) : null;
     const lockKey = resolveLockKey(route, { activeApp, command });
-    return { index, command, route, lockKey, parallel: isParallelSafeRoute(route) };
+    return {
+      index,
+      command,
+      route,
+      lockKey,
+      parallel: !forceSequential && isParallelSafeRoute(route),
+    };
   });
 
   const parallelItems = annotated.filter((x) => x.parallel);
@@ -112,14 +109,31 @@ async function runParallelBatch(commands, { classify, executeOne, mode = null, m
   );
 
   const serialTask = (async () => {
+    let abortRemaining = false;
     for (const item of serialItems) {
+      if (abortRemaining) {
+        results[item.index] = {
+          index: item.index,
+          command: item.command,
+          lockKey: item.lockKey,
+          parallel: false,
+          ok: false,
+          skipped: true,
+          error: "prerequisite_failed",
+          reply: `Skipped "${item.command}" because the preceding step did not succeed.`,
+        };
+        continue;
+      }
       try {
         const res = await queue.enqueue({
-          lockKey: "foreground",
+          lockKey: forceSequential ? item.lockKey : "foreground",
           command: item.command,
-          fn: () => executeOne(item.command, { mode, isBatchChild: true }),
+          fn: () => executeOne(item.command, { mode, isBatchChild: true, sequentialStep: forceSequential }),
         });
         results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, parallel: false, ...res };
+        if (forceSequential && (!res || !res.ok)) {
+          abortRemaining = true;
+        }
       } catch (err) {
         results[item.index] = {
           index: item.index,
@@ -129,6 +143,7 @@ async function runParallelBatch(commands, { classify, executeOne, mode = null, m
           ok: false,
           error: String((err && err.message) || err),
         };
+        if (forceSequential) abortRemaining = true;
       }
     }
   })();

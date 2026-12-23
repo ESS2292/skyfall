@@ -110,6 +110,7 @@ class DesktopBridge {
     onOrganize,
     onCoach,
     onPerception,
+    onIngest,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -157,6 +158,7 @@ class DesktopBridge {
       onOrganize,
       onCoach,
       onPerception,
+      onIngest,
     };
   }
 
@@ -242,7 +244,7 @@ class DesktopBridge {
 
       // Optional Read-Only Scope enforcement (off by default; blocks all mutating routes cleanly when enabled)
       if (method === "POST" && this.handlers.onGetScope) {
-        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr", "/v1/doctor", "/v1/preinvoke"]);
+        const readOnlyAllowedPost = new Set(["/v1/stop", "/v1/shield", "/v1/scope", "/v1/ocr", "/v1/doctor", "/v1/preinvoke", "/v1/ingest"]);
         if (!readOnlyAllowedPost.has(pathname)) {
           const actionLow = String(body.action || "").toLowerCase();
           const isReadOnlySubAction =
@@ -555,6 +557,13 @@ class DesktopBridge {
             ? await this.handlers.onPerception({ method, ...body })
             : { ok: false, error: "unhandled" };
           return send(200, out);
+        }
+        if (pathname === "/v1/ingest") {
+          const out = this.handlers.onIngest
+            ? await this.handlers.onIngest({ method, ...body })
+            : { ok: false, error: "unhandled" };
+          const status = out && out.error === "read_only_scope" ? 403 : 200;
+          return send(status, out);
         }
         return send(404, { ok: false, error: "not_found" });
       } catch (err) {
