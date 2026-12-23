@@ -202,7 +202,8 @@ class _FastBridgeClient:
                 payload = await reader.readexactly(length) if length > 0 else b""
                 return status, headers, payload
 
-            status, headers, payload = await asyncio.wait_for(_read_response(), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                status, headers, payload = await _read_response()
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
             try:
                 writer.close()
