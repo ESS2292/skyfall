@@ -34,7 +34,8 @@ const SENSITIVE_TITLE_PATTERNS = [
   /\brecovery (?:phrase|key|codes)\b/i,
 ];
 
-const PRIVATE_BROWSER_RX = /\b(?:incognito|inprivate|private\s+(?:browsing|window|session)|tor\s+browser)\b/i;
+// Some browsers only mark a private window with "(Private)" or "[Private]" at the end of the title.
+const PRIVATE_BROWSER_RX = /\b(?:incognito|inprivate|private\s+(?:browsing|window|session)|tor\s+browser)\b|[(\[]\s*private\s*[)\]]\s*$/i;
 
 function evaluatePrivacyShield({ appName = "", windowTitle = "", shieldEnabled = true, incognitoShield = true, customBlockedApps = [] } = {}) {
   const proc = String(appName || "").trim().toLowerCase().replace(/\.exe$/i, "");

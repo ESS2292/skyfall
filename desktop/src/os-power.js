@@ -14,6 +14,7 @@
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const { readJsonSafe, writeJsonSafe } = require("./safe-json");
 
 const SECRET_CLIPBOARD_RX = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|skyfall-pair:\d+:[a-f0-9]+|atlas_live_[a-f0-9]{16,}|(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{20,}|(?:password|api[_-]?key|secret|token)\s*[:=]\s*['"]?[^\s'"]{10,})/i;
 const SENSITIVE_QUERY_KEYS = new Set(["token", "access_token", "id_token", "code", "secret", "api_key", "apikey", "key", "password", "auth", "sig", "signature", "session"]);
@@ -87,15 +88,11 @@ class WorkspaceManager {
   }
 
   _load() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      if (Array.isArray(parsed)) return parsed;
-    } catch {}
-    return [];
+    return readJsonSafe(this.filePath, { isValid: Array.isArray, fallback: () => [] });
   }
 
   _save() {
-    fs.writeFileSync(this.filePath, JSON.stringify(this.custom, null, 2), { mode: 0o600 });
+    writeJsonSafe(this.filePath, this.custom);
   }
 
   list() {
@@ -736,15 +733,11 @@ class RoutineScheduler {
   }
 
   _load() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      if (Array.isArray(parsed)) return parsed;
-    } catch {}
-    return [];
+    return readJsonSafe(this.filePath, { isValid: Array.isArray, fallback: () => [] });
   }
 
   _save() {
-    fs.writeFileSync(this.filePath, JSON.stringify(this.routines, null, 2), { mode: 0o600 });
+    writeJsonSafe(this.filePath, this.routines);
   }
 
   start() {

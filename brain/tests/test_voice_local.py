@@ -636,7 +636,7 @@ def test_live_mode_is_refused_while_voice_stays_on_the_mac():
 
     async def run():
         s = Session(Config(stt="whisper-local", live_provider="gemini-live:gemini-4-live"), ws=WS())
-        with pytest.raises(ValueError, match="voice stays on this Mac"):
+        with pytest.raises(ValueError, match="voice stays on this computer"):
             await s.live_start()
         assert s.live is None
         return WS.sent
@@ -691,12 +691,14 @@ def test_instant_commands_never_open_live_while_voice_stays_local():
         assert task and s.job is not None
         await s.job  # no frame here, so it stops with a plain error; it never reaches a model
         assert s.live is None
-        with pytest.raises(ValueError, match="voice stays on this Mac"):
-            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+        # On the wire a refusal is an event, not an error, so the session stays open.
+        await s.receive(json.dumps({"type": "live.start", "data": {}}))
         assert s.live is None
         return WS.sent
 
     sent = asyncio.run(run())
+    refused = [e["data"] for e in sent if e["type"] == "live.state"][-1]
+    assert refused["on"] is False and "Voice stays on this Mac is on" in refused["error"]
     assert not any(e["type"] == "live.state" and e["data"].get("on") for e in sent)
     assert [e for e in sent if e["type"] == "live.state"][-1]["data"]["on"] is False
 

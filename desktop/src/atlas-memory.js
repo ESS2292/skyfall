@@ -16,6 +16,7 @@ const http = require("node:http");
 const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
+const { writeJsonSafe } = require("./safe-json");
 
 const DEFAULT_PROJECT = "skyfall";
 const DEFAULT_MCP_CONFIG = path.join(os.homedir(), ".gemini", "config", "mcp_config.json");
@@ -207,7 +208,7 @@ class AtlasMemoryClient {
 
   _saveUiMemory() {
     try {
-      fs.writeFileSync(this.uiMemoryFile, JSON.stringify(this.uiMemory, null, 2), { mode: 0o600 });
+      writeJsonSafe(this.uiMemoryFile, this.uiMemory, { durable: false }); // Learned hints; rebuilt with use.
     } catch {}
   }
 

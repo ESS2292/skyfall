@@ -52,16 +52,48 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_elements.py::test_planner_gets_the_table_and_acts_by_id": TMP_PATH,
     "tests/test_elements.py::test_stale_element_result_replans_on_a_newer_frame": TMP_PATH,
     "tests/test_elements.py::test_tables_only_from_a_target_app_client": TMP_PATH,
-    # tests/test_safety_tasks_capture.py
-    "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
 }
+
+# The brain comes from an upstream project whose other parts (its own macOS, Linux
+# and Rust clients, website and CI scripts) are not in this repository. These tests
+# read those files. Each is skipped only while the file it needs is absent.
+# Keys are a whole test file or one test in it.
+NEEDS_UPSTREAM_FILE: dict[str, str] = {
+    "tests/test_first_model.py::test_the_app_bundle_carries_the_picks_file": "app/scripts/bundle.sh",
+    "tests/test_first_model.py::test_the_app_uses_the_same_static_defaults_and_hints": "app/Sources",
+    "tests/test_gate_never_laxer.py::test_the_deny_check_is_never_laxer_than_mains_reading": "clients/brain/gate",
+    "tests/test_gate_never_laxer.py::test_the_windows_check_is_never_laxer_than_mains_except_reviewed": "clients/brain/gate",
+    "tests/test_gate_parity_fixture.py": "clients/brain/gate",
+    "tests/test_gate_rust_dialog.py": "clients/core/fixtures/dialog_elements.json",
+    "tests/test_hosted_services_disclosed_1250.py::test_the_linux_appimage_starts_its_brain_with_only_named_hosted": "clients/linux/packaging/AppRun",
+    "tests/test_lines_parity_fixture.py": "clients/brain/lines",
+    "tests/test_linux_appimage_pipewire.py": "clients/linux/packaging",
+    "tests/test_linux_appimage_signals.py": "clients/linux/packaging/AppRun",
+    "tests/test_msi_wix.py": "clients/windows/packaging/build-msi.ps1",
+    "tests/test_ptt_overlay_fits.py::test_overlay_limit_matches_the_app": "app/Sources",
+    "tests/test_site_facts.py": "docs/index.html",
+    "tests/test_version.py::test_the_client_crates_and_their_lock_entries_carry_it": "clients/Cargo.toml",
+    "tests/test_version.py::test_the_msi_build_defaults_to_it": "clients/windows/packaging/build-msi.ps1",
+    "tests/test_version.py::test_the_msi_check_example_names_it": "clients/windows/packaging/check-msi.ps1",
+    "tests/test_version.py::test_the_release_workflow_refuses_a_tag_for_another_version": ".github/workflows/release.yml",
+    "tests/test_windows_drive_type_pacing.py::test_the_cap_is_1000_characters_and_fits_the_30_s_wait_at_15_ms": "clients/windows/src/keys.rs",
+}
+CI_GATE = "tests/test_ci_gate.py"
+CI_GATE_RUNS_HERE = f"{CI_GATE}::test_windows_skip_list_names_only_tests_that_exist"
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    if sys.platform != "win32":
-        return
     for item in items:
-        reason = WINDOWS_KNOWN_FAILURES.get(item.nodeid.split("[", 1)[0].replace("\\", "/"))
+        test = item.nodeid.split("[", 1)[0].replace("\\", "/")
+        file = test.split("::", 1)[0]
+        needs = NEEDS_UPSTREAM_FILE.get(test) or NEEDS_UPSTREAM_FILE.get(file)
+        if file == CI_GATE and test != CI_GATE_RUNS_HERE:
+            needs = "scripts/ci"
+        if needs and not (config.rootpath / needs).exists():
+            item.add_marker(pytest.mark.skip(reason=f"needs the upstream file {needs}, which is not in this repository"))
+        if sys.platform != "win32":
+            continue
+        reason = WINDOWS_KNOWN_FAILURES.get(test)
         if reason:
             item.add_marker(pytest.mark.skip(reason=f"Windows: {reason} ({ISSUE})"))
 

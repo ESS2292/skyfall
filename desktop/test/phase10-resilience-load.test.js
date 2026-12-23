@@ -39,6 +39,10 @@ function httpJson(port, token, method, reqPath, body = null) {
   });
 }
 
+// Skyfall's own timers never keep a program open by themselves. Stand in for the running app.
+const appRunning = setInterval(() => {}, 1000);
+test.after(() => clearInterval(appRunning));
+
 test("Phase 10 #1: Heavy multitasking load test (120 concurrent tasks across 6 lanes + per-app FIFO integrity)", async () => {
   const queue = new AppTaskQueue({ maxQueuePerLock: 32, taskTimeoutMs: 5000 });
   const locks = ["app:chrome", "app:claude", "app:code", "lane:audio", "lane:clipboard", "browser:chrome:tab:docs"];

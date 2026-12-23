@@ -56,7 +56,7 @@ flowchart LR
 - **Incognito Shield** starts on. Skyfall skips page reads, screen captures and text recognition when it detects a private window. The browser helper also checks private tabs before it reads them. Change the switch under **Pro → Visuals** or say “turn off incognito shield.” Password protection stays in place.
 - **Direct video playback** accepts “play rain sounds video by River” or “play River’s latest video.” Skyfall looks up public results without cookies or redirects. It opens a validated video link or falls back to search if the match is unclear or the four-second limit expires. Plain searches skip the lookup. Neither path uses AI tokens.
 - **Trap Shield** checks disguised instructions, fake approvals and attempts to bypass review. It scans hidden text and labels inside open shadow roots. The browser helper checks changes while the tab is visible and reports suspected traps on the next read or inspection. Reload the helper after updating.
-- **Turbo Decision** checks the target, external effects, suspicious instructions, the previous step and match clarity together before a vision click. A suspected trap blocks the click. Risky clicks require approval and unclear matches go back to the planner. With a key configured, Turbo can spend up to 2.2 seconds identifying a missed scroll, zoom or tab request. The Control Panel shows a one-line timing receipt in the notification and Activity.
+- **Turbo Decision** checks the target, external effects, suspicious instructions, the previous step and match clarity together before a vision click. A suspected trap blocks the click. Risky clicks require approval and unclear matches go back to the planner. With a key configured, Turbo can spend up to 2.2 seconds identifying a missed scroll, page, zoom, tab, back or forward request. Back and forward still run only in a browser. The Control Panel shows a one-line timing receipt in the notification and Activity.
 - **Shortcut suggestions** appear after a second successful local command or sequence in the session. Say “save shortcut morning” to save the suggested steps, then “morning” to run them. Skyfall skips existing shortcuts, typed secrets and simple commands like “copy.” Suggestions stay in memory until you choose to save one.
 
 ## Key Capabilities
@@ -95,6 +95,8 @@ irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 |
 
 Or download **`Skyfall-Setup-3.1.0-x64.exe`** directly from [GitHub Releases](https://github.com/ESS2292/skyfall/releases/latest).  
 It bundles everything (Electron + embedded Python 3.12 + native x64 UIA/OCR, fast native capture & Native Messaging `.exe`s) and auto-wires the Antigravity plugin on first launch.
+
+**Updates:** The installed app checks for a new version once a day and downloads it quietly. It installs when you ask or when you quit Skyfall, never during a task. Use the tray icon, or tell Skyfall *"check for skyfall updates"*, *"update skyfall"* or *"turn off skyfall updates"*. Version 3.1.0 and older can't update themselves, so install the next version once by hand.
 
 ### Connect Other AI Clients *(Optional — Non-Destructive)*
 Skyfall auto-connects to **Google Antigravity** (flagship experience with native side-pane Control Panel and live Voice Calls). You can also wire Skyfall's `skyfall-desktop` MCP server + rules into other AI tools with one command without changing existing providers or keys:
@@ -147,13 +149,13 @@ agy plugin install .\plugin
 ## Running Tests & Building the Installer Locally
 
 ```powershell
-# Desktop unit, load, resilience & speed-budget tests (90 tests, including native UIA + WinRT OCR + GDI capture + Native Host .exe)
+# All desktop tests (including native UIA + WinRT OCR + GDI capture + Native Host .exe)
 cd desktop
 node --test test\*.test.js
 
-# Python MCP & Brain tests (including keep-alive fast bridge tests)
+# All Python MCP & Brain tests
 cd ..\brain
-.\.venv\Scripts\pytest.exe tests\test_mcp_fast_bridge.py tests\test_mcp_phase7.py tests\test_mcp_phase6.py tests\test_mcp_observe_fallback.py tests\test_mcp_tool_errors.py tests\test_mcp_decide_label.py tests\test_mcp_task_outcome.py tests\test_server.py -q
+.\.venv\Scripts\pytest.exe tests -q
 
 # Build standalone Skyfall-Setup-3.1.0-x64.exe locally
 cd ..
@@ -164,5 +166,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 - **Privacy Policy:** [PRIVACY.md](./PRIVACY.md) (100% local-first, zero cloud telemetry)
 - **Security Architecture & Reporting:** [SECURITY.md](./SECURITY.md)
+- **Code Signing:** [docs/code-signing.md](./docs/code-signing.md)
 - **Chrome Web Store Kit:** [docs/chrome-web-store.md](./docs/chrome-web-store.md)
 - **License & Third-Party Notices:** [MIT License](./LICENSE) · [NOTICE.md](./NOTICE.md)

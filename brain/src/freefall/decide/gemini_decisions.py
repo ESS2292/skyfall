@@ -48,11 +48,18 @@ _KEY = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MIN_CONFIDENCE = 0.70
 INTENT_TIMEOUT_S = 2.2
 
-# Only a fixed navigation phrase can reach the local command parser.
+# Only a fixed navigation phrase can reach the local command parser. Each cue
+# word picks one group of safe instant commands; back and forward still run
+# only in a known browser (instant.BROWSER_ONLY).
+_SCROLL = ("scroll up", "scroll down", "page up", "page down")
+_HISTORY = ("go back", "go forward")
 _NAVIGATION = {
-    "scroll": ("scroll up", "scroll down"),
+    "scroll": _SCROLL,
+    "page": _SCROLL,
     "zoom": ("zoom in", "zoom out"),
     "tab": ("next tab", "previous tab"),
+    "back": _HISTORY,
+    "forward": _HISTORY,
 }
 
 
@@ -63,8 +70,8 @@ def navigation_options(text: str) -> tuple[str, ...]:
     words = set(re.findall(r"[a-z']+", text.lower()))
     if words.intersection({"and", "then", "or", "don't", "not", "never", "password", "secret", "token"}):
         return ()
-    groups = [options for cue, options in _NAVIGATION.items() if cue in words]
-    return groups[0] if len(groups) == 1 else ()
+    groups = {options for cue, options in _NAVIGATION.items() if cue in words}
+    return groups.pop() if len(groups) == 1 else ()
 
 
 @dataclass(frozen=True)

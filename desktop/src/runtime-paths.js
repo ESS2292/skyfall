@@ -90,13 +90,15 @@ function resolvePluginSrcDir({ resourcesPath = process.resourcesPath } = {}) {
  * Idempotent zero-config Antigravity plugin bootstrapper.
  * Copies plugin files to `~/.gemini/config/plugins/skyfall` and points `mcp_config.json`
  * to Skyfall's live Python runtime ONLY when the plugin is missing or its configured python
- * executable does not exist on disk (never clobbers a working local dev install).
+ * executable does not exist on disk (never clobbers a working local dev install), or when an
+ * installed (bundled) copy was updated and its plugin still has the previous version's rules.
  */
 function ensureAntigravityPluginInstalled({
   homeDir = os.homedir(),
   pluginSrcDir = resolvePluginSrcDir(),
   pythonExe = resolvePythonExe(),
   force = false,
+  bundled = Boolean(getResourcesRoot()),
 } = {}) {
   const pluginDst = path.join(homeDir, ".gemini", "config", "plugins", "skyfall");
   const mcpPath = path.join(pluginDst, "mcp_config.json");
@@ -121,7 +123,10 @@ function ensureAntigravityPluginInstalled({
     try {
       const existing = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
       const cmd = existing?.mcpServers?.["skyfall-desktop"]?.command || "";
+      const versionOf = (dir) => JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8")).version;
       if (!cmd || (path.isAbsolute(cmd) && !fs.existsSync(cmd))) {
+        needsInstall = true;
+      } else if (bundled && cmd === pythonExe && versionOf(pluginDst) !== versionOf(pluginSrcDir)) {
         needsInstall = true;
       }
     } catch {

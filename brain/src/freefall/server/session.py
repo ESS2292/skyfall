@@ -1246,7 +1246,10 @@ class Session:
                     phrase = await classifier.classify_navigation(t.title)
                     if self.stopping or self.guard_tripped():
                         raise asyncio.CancelledError
-                    intent = instant.match(phrase, platform=self.platform) if phrase else None
+                    # Browser-only shortcuts (back, forward) still need a known browser.
+                    front = self.state.get("frontmost_app")
+                    app = self.target_app or (front if isinstance(front, str) else None)
+                    intent = instant.match(phrase, platform=self.platform, app=app) if phrase else None
                     if intent and intent.kind in ("scroll", "press"):
                         self.turbo_intent_id = t.id
                         return await self.run_instant(t, intent)

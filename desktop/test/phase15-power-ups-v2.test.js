@@ -34,6 +34,11 @@ test("Private titles are protected by default, independently of credential prote
     assert.equal(evaluatePrivacyShield({ windowTitle, incognitoShield: false }).shielded, false);
   }
   assert.equal(evaluatePrivacyShield({ windowTitle: "Private account" }).shielded, false);
+  for (const windowTitle of ["New Tab - Browser (Private)", "Docs - Browser [Private]"]) {
+    assert.equal(evaluatePrivacyShield({ windowTitle }).shielded, true);
+    assert.equal(evaluatePrivacyShield({ windowTitle, incognitoShield: false }).shielded, false);
+  }
+  assert.equal(evaluatePrivacyShield({ windowTitle: "Private (draft) notes" }).shielded, false);
   for (const settings of [
     { windowTitle: "Password Manager" }, { windowTitle: "Enter your password" },
     { appName: "credentialuibroker.exe" }, { appName: "vault", customBlockedApps: ["vault"] },
@@ -189,10 +194,11 @@ function desktopHarness(t) {
       },
     };
     Object.assign(state, {
-      status: handleBridgeStatus, modes: handleBridgeModes, read: handleBridgeBrowser,
+      settings: () => store.getAll(), status: handleBridgeStatus, modes: handleBridgeModes, read: handleBridgeBrowser,
       screenshot: handleBridgeScreenshot, ocr: handleBridgeOcr, do: handleBridgeDo,
       batch: handleBridgeBatch, metrics, workflows, stop: triggerHardStop,
       attachBrain: (client) => { brain = client; },
+      attachUpdater: (u) => { updater = u; },
     });
   `, sandbox, { filename });
   return state;
@@ -238,6 +244,24 @@ test("Live commands use direct playback, skip lookups on preview and suggest onl
   assert.equal(desktop.calls.at(-1), classifyCommand(search).target);
   assert.equal(desktop.calls.filter(c => c === "lookup").length, 2);
   assert.match(desktop.metrics.snapshot().timeline[0].receipt, /0 tokens/);
+});
+
+test("“Update skyfall” installs a ready update, but a preview never does", async t => {
+  const desktop = desktopHarness(t);
+  let installs = 0;
+  desktop.attachUpdater({
+    status: () => ({ auto: true, version: "3.1.0", state: "ready", newVersion: "3.2.0" }),
+    check: async () => ({ ok: true, reply: "ready" }),
+    install: () => (installs++, { ok: true, reply: "Installing" }),
+    settingChanged() {},
+  });
+  assert.equal(desktop.status().appUpdate.newVersion, "3.2.0");
+  await desktop.do({ command: "update skyfall", mode: "dry-run" });
+  assert.equal(installs, 0);
+  assert.equal((await desktop.do({ command: "update skyfall", mode: "background" })).reply, "Installing");
+  assert.equal(installs, 1);
+  await desktop.do({ command: "turn off skyfall updates" });
+  assert.equal(desktop.settings().autoUpdate, false);
 });
 
 test("Private background tabs are checked before the page helper runs", async () => {

@@ -17,6 +17,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { readJsonSafe, writeJsonSafe } = require("./safe-json");
 
 const CATEGORIES = [
   { folder: "Images", exts: ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "tif", "tiff", "ico", "avif", "raw", "cr2", "nef", "psd"] },
@@ -135,18 +136,16 @@ function describeGroups(groups) {
 }
 
 function readJournal(journalDir) {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(journalDir, JOURNAL_FILE), "utf8"));
-    return Array.isArray(raw && raw.runs) ? raw : { runs: [] };
-  } catch {
-    return { runs: [] };
-  }
+  return readJsonSafe(path.join(journalDir, JOURNAL_FILE), {
+    isValid: (journal) => Array.isArray(journal?.runs),
+    fallback: () => ({ runs: [] }),
+  });
 }
 
 function writeJournal(journalDir, journal) {
   fs.mkdirSync(journalDir, { recursive: true });
   const trimmed = { runs: journal.runs.slice(-MAX_JOURNAL_RUNS) };
-  fs.writeFileSync(path.join(journalDir, JOURNAL_FILE), JSON.stringify(trimmed, null, 2), { mode: 0o600 });
+  writeJsonSafe(path.join(journalDir, JOURNAL_FILE), trimmed);
 }
 
 /**

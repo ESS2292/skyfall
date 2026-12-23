@@ -48,10 +48,7 @@ describe("Skyfall Subscription Discovery & Friendly Labels", () => {
     assert.equal(isSubscriptionSpec("fake:demo"), false);
   });
 
-  it("detects installed subscriptions safely and connects Google Gemini via Antigravity CLI", async () => {
-    const agyBin = findAgyBin();
-    assert.ok(agyBin && agyBin.toLowerCase().endsWith("agy.exe"), `Expected agy.exe on this machine, got: ${agyBin}`);
-
+  it("detects installed subscriptions safely and never exposes paths, tokens or emails", async () => {
     const res = await detectAllSubscriptions();
     assert.ok(Array.isArray(res.plans));
     assert.equal(res.plans.length, 5);
@@ -68,7 +65,12 @@ describe("Skyfall Subscription Discovery & Friendly Labels", () => {
       assert.equal(/sk-ant-|sk-proj-|gho_|ghu_|ya29\./.test(serialized), false);
       assert.equal(/@gmail\.com/i.test(serialized), false);
     }
+  });
 
+  const agyMissing = !findAgyBin() && "needs the Antigravity CLI installed and signed in";
+  it("connects Google Gemini via Antigravity CLI", { skip: agyMissing }, async () => {
+    assert.ok(findAgyBin().toLowerCase().endsWith("agy.exe"));
+    const res = await detectAllSubscriptions();
     const gemini = res.plans.find((p) => p.id === "gemini");
     assert.equal(gemini.installed, true);
     assert.equal(gemini.signedIn, true);

@@ -9,9 +9,10 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "smoke": "node scripts/smoke-e2e.js",
-    "dist:win": "electron-builder --win nsis --x64"
+    "dist:win": "electron-builder --config scripts/builder-config.js --win nsis --x64 --publish never"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "koffi": "^3.5.0",
     "ws": "^8.23.2"
   },
