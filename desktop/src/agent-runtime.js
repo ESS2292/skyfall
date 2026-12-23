@@ -17,7 +17,8 @@
  */
 
 const { decomposeCompoundInstruction } = require("./instruction-stream");
-const { computeStateId, verifyActionOutcome } = require("./phase7-guard");
+const { computeStateId } = require("./phase7-guard");
+const { LocalResultVerifier, redactActionSummary } = require("./safety-engine");
 const { resolveResourceLocks } = require("./task-queue");
 
 const INTELLIGENCE_TIERS = Object.freeze({
@@ -520,6 +521,7 @@ class InteractiveSessionManager {
     this.state = {
       sessionId: String(sessionId || "default"),
       generation: this.generation,
+      instructionRevision: 0,
       active: false,
       startedAt: null,
       updatedAt: null,
@@ -544,6 +546,10 @@ class InteractiveSessionManager {
     };
   }
 
+  currentRevision() {
+    return Math.max(1, Number(this.state.instructionRevision) || 1);
+  }
+
   startSession({
     sessionId = `sess_${this.now().toString(36)}`,
     goal = "",
@@ -554,24 +560,31 @@ class InteractiveSessionManager {
     this.generation += 1;
     this._initEmptyState(sessionId);
     const ts = this.now();
+    const safeGoal = redactActionSummary(goal).slice(0, 300);
     this.state.active = true;
     this.state.startedAt = ts;
     this.state.updatedAt = ts;
-    this.state.goal = String(goal || "").slice(0, 300);
+    this.state.goal = safeGoal;
+    if (safeGoal) {
+      this.state.instructionRevision = 1;
+    }
     this.guard.reset({ tokenMode, zeroCloudMode, overrides: budgetOverrides });
     return this.snapshot();
   }
 
-  updateGoal(goal, { requestId = "", revision = 1, status = "final" } = {}) {
+  updateGoal(goal, { requestId = "", revision = null, status = "final" } = {}) {
     if (!this.state.active) {
-      this.startSession({ goal });
+      this.startSession({ goal: "" });
     }
-    const cleanGoal = String(goal || "").slice(0, 300);
+    const cleanGoal = redactActionSummary(goal).slice(0, 300);
     this.state.goal = cleanGoal;
     this.state.updatedAt = this.now();
+    this.state.instructionRevision += 1;
+    const monoRev = this.state.instructionRevision;
     this.state.instructionRevisions.push({
-      requestId: String(requestId || `req_${this.state.instructionRevisions.length + 1}`),
-      revision: Math.max(1, Number(revision) || 1),
+      revisionId: monoRev,
+      requestId: String(requestId || `req_${monoRev}`),
+      revision: revision !== null && revision !== undefined ? Math.max(1, Number(revision) || 1) : monoRev,
       status: status === "partial" ? "partial" : "final",
       summary: cleanGoal.slice(0, 120),
       at: this.state.updatedAt,
@@ -622,7 +635,7 @@ class InteractiveSessionManager {
     }
     this.state.pendingActions.push({
       actionId: id,
-      command: String(command || "").slice(0, 160),
+      command: redactActionSummary(command).slice(0, 160),
       lockKeys: Array.isArray(lockKeys) ? [...lockKeys] : [],
       enqueuedAt: this.now(),
     });
@@ -637,6 +650,7 @@ class InteractiveSessionManager {
     ok = true,
     elapsedMs = 0,
     verified = null,
+    verifyStatus = null,
     verifySignal = "local",
     verifyDetail = "",
   } = {}) {
@@ -645,30 +659,37 @@ class InteractiveSessionManager {
     if (actionId) {
       this.state.pendingActions = this.state.pendingActions.filter((p) => p.actionId !== actionId);
     }
+    const isVerified = verified === null ? false : Boolean(verified);
+    const statusLabel =
+      verifyStatus ||
+      (isVerified ? "verified" : ok ? "acknowledged" : "failed");
+    const safeCmd = redactActionSummary(command).slice(0, 160);
+    const safeDetail = redactActionSummary(verifyDetail).slice(0, 120);
+
     this.state.completedActions.push({
       actionId: String(actionId || `act_${this.state.completedActions.length + 1}`),
-      command: String(command || "").slice(0, 160),
+      command: safeCmd,
       lane: String(lane || "L0"),
       ok: Boolean(ok),
       elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0)),
-      verified: verified === null ? Boolean(ok) : Boolean(verified),
+      verified: isVerified,
+      verifyStatus: statusLabel,
       completedAt: ts,
     });
     while (this.state.completedActions.length > this.maxCompletedActions) {
       this.state.completedActions.shift();
     }
 
-    if (verified !== null) {
-      this.state.verificationResults.push({
-        actionId: String(actionId || ""),
-        verified: Boolean(verified),
-        signal: String(verifySignal || "local"),
-        detail: String(verifyDetail || "").slice(0, 120),
-        at: ts,
-      });
-      while (this.state.verificationResults.length > this.maxVerifications) {
-        this.state.verificationResults.shift();
-      }
+    this.state.verificationResults.push({
+      actionId: String(actionId || ""),
+      verified: isVerified,
+      status: statusLabel,
+      signal: String(verifySignal || "local"),
+      detail: safeDetail,
+      at: ts,
+    });
+    while (this.state.verificationResults.length > this.maxVerifications) {
+      this.state.verificationResults.shift();
     }
   }
 
@@ -697,6 +718,7 @@ class InteractiveSessionManager {
     return {
       sessionId: this.state.sessionId,
       generation: this.state.generation,
+      instructionRevision: this.state.instructionRevision,
       active: this.state.active,
       startedAt: this.state.startedAt,
       updatedAt: this.state.updatedAt,
@@ -717,13 +739,14 @@ class InteractiveSessionManager {
 /**
  * Upgrade 14: Local Multi-Step Planner & Mechanical Step Executor.
  * Decomposes compound commands deterministically, executes & verifies mechanically
- * with 0 model requests, and triggers replanning ONLY on an actual mismatch or unknown step.
+ * with 0 model requests, and supports bounded fresh-state replanning on mismatch.
  */
 class LocalMultiStepPlanner {
-  constructor({ classify, workflows = null, sessionManager = null } = {}) {
+  constructor({ classify, workflows = null, sessionManager = null, verifier = null } = {}) {
     this.classify = classify;
     this.workflows = workflows;
     this.sessionManager = sessionManager;
+    this.verifier = verifier || new LocalResultVerifier();
   }
 
   createPlan(rawGoal, { activeApp = "" } = {}) {
@@ -803,6 +826,9 @@ class LocalMultiStepPlanner {
     {
       executeStep,
       readState = null,
+      replan = null,
+      replanIsModel = false,
+      maxReplans = 2,
       token = null,
       zeroCloudMode = false,
       tokenMode = "eco",
@@ -843,32 +869,83 @@ class LocalMultiStepPlanner {
         zeroCloudMode,
         budgetOverrides,
       });
+    } else if (zeroCloudMode && !session.guard.zeroCloudMode) {
+      session.guard.reset({ tokenMode, zeroCloudMode, overrides: budgetOverrides });
     }
 
     const expectedGeneration = session.state.generation;
+    const isInterrupted = () =>
+      Boolean((token && token.cancelled) || session.state.generation !== expectedGeneration);
+
+    const abortCancelled = (reason = "cancelled", stepResults = []) => {
+      session.cancelPendingActions(reason);
+      return {
+        ok: false,
+        error: session.state.generation !== expectedGeneration ? "session_generation_invalidated" : "cancelled",
+        cancelled: true,
+        stepsCompleted: stepResults.filter((r) => r.ok).length,
+        modelRequests: session.guard.modelRequestsUsed,
+        budget: session.guard.status(),
+        results: stepResults,
+      };
+    };
+
+    if (isInterrupted()) {
+      return abortCancelled((token && token.reason) || "cancelled", []);
+    }
+
     const stepResults = [];
     let needsReplan = false;
     let replanReason = null;
+    let replansUsed = 0;
+    let pendingQueue = [...plan.steps];
 
-    for (const step of plan.steps) {
-      if (token && token.cancelled) {
-        session.guard.recordOutcome({ interrupted: true, detail: token.reason || "cancelled" });
-        break;
-      }
-      if (session.state.generation !== expectedGeneration) {
-        return {
-          ok: false,
-          error: "session_generation_invalidated",
-          cancelled: true,
-          stepsCompleted: stepResults.filter((r) => r.ok).length,
-          modelRequests: session.guard.modelRequestsUsed,
-          results: stepResults,
-        };
+    while (pendingQueue.length > 0) {
+      const step = pendingQueue.shift();
+
+      if (isInterrupted()) {
+        return abortCancelled((token && token.reason) || "cancelled", stepResults);
       }
 
       if (!step.deterministic) {
         needsReplan = true;
-        replanReason = `Step ${step.stepIndex + 1} ("${step.command}") requires visual planning`;
+        replanReason = `Step ${step.stepIndex + 1} ("${redactActionSummary(step.command)}") requires visual planning`;
+        if (typeof replan === "function" && replansUsed < maxReplans && !session.guard.stopped) {
+          const freshForReplan = typeof readState === "function" ? await readState().catch(() => null) : null;
+          if (isInterrupted()) return abortCancelled("cancelled_during_replan_read", stepResults);
+          if (freshForReplan) session.updateObservation(freshForReplan);
+          if (replanIsModel) {
+            const modCharge = session.guard.consumeModelRequest({ tokens: 0, images: freshForReplan ? 1 : 0, isRemote: true });
+            if (!modCharge.allowed) {
+              return {
+                ok: false,
+                error: modCharge.code,
+                budgetStopped: true,
+                stopReason: modCharge.reason,
+                stepsCompleted: stepResults.filter((r) => r.ok).length,
+                modelRequests: session.guard.modelRequestsUsed,
+                budget: session.guard.status(),
+                results: stepResults,
+                reply: modCharge.reason,
+              };
+            }
+          }
+          replansUsed++;
+          const replacement = await replan({
+            failedStep: step,
+            freshState: freshForReplan,
+            completedSteps: [...stepResults],
+            attempt: replansUsed,
+          });
+          if (isInterrupted()) return abortCancelled("cancelled_during_replan", stepResults);
+          const nextPlan = typeof replacement === "string" ? this.createPlan(replacement) : replacement;
+          if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
+            needsReplan = false;
+            replanReason = null;
+            pendingQueue = [...nextPlan.steps];
+            continue;
+          }
+        }
         break;
       }
 
@@ -881,6 +958,7 @@ class LocalMultiStepPlanner {
           stopReason: budgetCheck.reason,
           stepsCompleted: stepResults.filter((r) => r.ok).length,
           modelRequests: session.guard.modelRequestsUsed,
+          budget: session.guard.status(),
           results: stepResults,
           reply: budgetCheck.reason,
         };
@@ -892,76 +970,148 @@ class LocalMultiStepPlanner {
       });
 
       const beforeState = typeof readState === "function" ? await readState().catch(() => null) : null;
+      // CRITICAL (Upgrade 23): Recheck cancellation & session generation immediately AFTER pre-action state read!
+      if (isInterrupted()) {
+        return abortCancelled("cancelled_during_observation", stepResults);
+      }
       if (beforeState) session.updateObservation(beforeState);
 
       const t0 = Date.now();
       const res = await executeStep(step, { actionId, token, beforeState });
       const elapsedMs = Date.now() - t0;
 
-      // Re-check cancellation right after async execution so interrupted tasks cannot continue
-      if ((token && token.cancelled) || session.state.generation !== expectedGeneration) {
-        session.cancelPendingActions("interrupted_mid_plan");
-        return {
-          ok: false,
-          error: "cancelled",
-          cancelled: true,
-          stepsCompleted: stepResults.filter((r) => r.ok).length,
-          modelRequests: session.guard.modelRequestsUsed,
-          results: stepResults,
-        };
+      // Charge any model/image usage incurred by nested execution at the point of consumption
+      if (res && typeof res.modelRequests === "number" && res.modelRequests > 0) {
+        for (let m = 0; m < res.modelRequests; m++) {
+          const mc = session.guard.consumeModelRequest({
+            tokens: m === 0 ? Number(res.tokensUsed || 0) : 0,
+            images: m === 0 ? Number(res.imagesSent || 0) : 0,
+            isRemote: res.isLocalModel !== true,
+          });
+          if (!mc.allowed) break;
+        }
+      } else if (res && typeof res.imagesSent === "number" && res.imagesSent > 0) {
+        session.guard.consumeImageEgress(res.imagesSent, { isRemote: res.isLocalModel !== true });
+      }
+
+      if (isInterrupted() || (res && res.cancelled)) {
+        return abortCancelled("interrupted_mid_plan", stepResults);
       }
 
       const afterState = typeof readState === "function" ? await readState().catch(() => null) : null;
+      if (isInterrupted()) {
+        return abortCancelled("cancelled_during_post_observation", stepResults);
+      }
       if (afterState) session.updateObservation(afterState);
 
-      let verified = Boolean(res && res.ok);
-      if (verified && step.route && beforeState && afterState) {
-        if (step.route.kind === "focus_app") {
-          verified = verifyActionOutcome("switch_window", beforeState, afterState, { query: step.route.query }).verified;
-        } else if (step.route.kind === "browser_tabs_select") {
-          verified = verifyActionOutcome("select_tab", beforeState, afterState, step.route).verified;
-        }
+      // Connect LocalResultVerifier to verify the requested effect
+      let verification;
+      if (typeof readState === "function" || (res && (res.uncertain || res.verified !== undefined || res.ok === false))) {
+        verification = this.verifier.verify({
+          route: step.route,
+          res,
+          before: beforeState,
+          after: afterState,
+          expected: step.route ? { query: step.route.query || step.route.target || "" } : {},
+        });
+      } else {
+        // Synthetic unit step without state reader: honor res.ok unless uncertain/failed
+        const okNoUncertain = Boolean(res && res.ok && !res.uncertain);
+        verification = {
+          verified: okNoUncertain,
+          status: okNoUncertain ? "acknowledged" : res && res.uncertain ? "unknown" : "failed",
+          uncertain: Boolean(res && res.uncertain),
+          signal: "executor_ack",
+          detail: (res && (res.reply || res.error)) || "",
+        };
       }
+
+      const isUncertain = Boolean((res && res.uncertain) || (verification && verification.status === "unknown"));
+      const verified = Boolean(res && res.ok && !isUncertain && verification.verified);
+      const stepOk = Boolean(
+        res &&
+          res.ok &&
+          !isUncertain &&
+          (verification.verified || verification.status === "acknowledged")
+      );
 
       session.completeAction({
         actionId,
         command: step.command,
         lane: (res && res.lane) || (step.route && step.route.lane) || "L0",
-        ok: Boolean(res && res.ok),
+        ok: stepOk,
         elapsedMs,
         verified,
-        verifySignal: afterState ? "state_diff" : "executor_ack",
-        verifyDetail: (res && (res.reply || res.error)) || "",
+        verifyStatus: verification.status,
+        verifySignal: verification.signal,
+        verifyDetail: verification.detail || (res && (res.reply || res.error)) || "",
       });
 
       const outcomeCheck = session.guard.recordOutcome({
-        ok: Boolean(res && res.ok && verified),
-        uncertain: Boolean(res && res.uncertain),
-        lostPermission: Boolean(res && (res.error === "privacy_shielded" || res.error === "privacy_shield_paused")),
+        ok: stepOk,
+        uncertain: isUncertain,
+        lostPermission: Boolean(res && (res.error === "privacy_shielded" || res.error === "privacy_shield_paused" || res.error === "read_only_scope")),
         unexpectedEffect: Boolean(res && res.unexpectedEffect),
+        detail: verification.detail,
       });
 
       stepResults.push({
         stepIndex: step.stepIndex,
-        command: step.command,
+        command: redactActionSummary(step.command),
         lane: (res && res.lane) || (step.route && step.route.lane) || "L0",
-        ok: Boolean(res && res.ok && verified),
+        ok: stepOk,
         verified,
+        verifyStatus: verification.status,
+        uncertain: isUncertain,
         elapsedMs,
         result: res,
       });
 
-      if (!res || !res.ok || !verified) {
-        needsReplan = !outcomeCheck.allowed ? false : true;
-        replanReason = (res && (res.error || res.reply)) || "local_verification_mismatch";
+      if (!stepOk) {
+        if (
+          typeof replan === "function" &&
+          replansUsed < maxReplans &&
+          outcomeCheck.allowed &&
+          !session.guard.stopped &&
+          !isUncertain
+        ) {
+          if (replanIsModel) {
+            const modCharge = session.guard.consumeModelRequest({ tokens: 0, images: afterState ? 1 : 0, isRemote: true });
+            if (!modCharge.allowed) {
+              needsReplan = false;
+              replanReason = modCharge.reason;
+              break;
+            }
+          }
+          replansUsed++;
+          const replacement = await replan({
+            failedStep: step,
+            freshState: afterState,
+            verification,
+            completedSteps: [...stepResults],
+            attempt: replansUsed,
+          });
+          if (isInterrupted()) return abortCancelled("cancelled_during_replan", stepResults);
+          const nextPlan = typeof replacement === "string" ? this.createPlan(replacement) : replacement;
+          if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
+            pendingQueue = [...nextPlan.steps];
+            needsReplan = false;
+            replanReason = null;
+            continue;
+          }
+        }
+        needsReplan = Boolean(outcomeCheck.allowed && !isUncertain);
+        replanReason = verification.detail || (res && (res.error || res.reply)) || "local_verification_mismatch";
         break;
       }
     }
 
     const allSucceeded =
       !needsReplan &&
-      stepResults.length === plan.steps.length &&
-      stepResults.every((r) => r.ok);
+      !session.guard.stopped &&
+      pendingQueue.length === 0 &&
+      stepResults.length >= plan.steps.length &&
+      stepResults.every((r) => r.ok && !r.uncertain);
 
     if (allSucceeded && plan.steps.length >= 2 && this.workflows && typeof this.workflows.noteCompletedCommand === "function") {
       this.workflows.noteCompletedCommand(
@@ -974,14 +1124,17 @@ class LocalMultiStepPlanner {
       ok: allSucceeded,
       needsReplan,
       replanReason,
+      replansUsed,
+      stoppedByGuard: Boolean(session.guard.stopped),
+      stopCode: session.guard.stopCode || undefined,
       stepsCompleted: stepResults.filter((r) => r.ok).length,
       totalSteps: plan.steps.length,
       modelRequests: session.guard.modelRequestsUsed,
       budget: session.guard.status(),
       results: stepResults,
       reply: allSucceeded
-        ? `Completed ${stepResults.length} verified local step(s) (0 model requests).`
-        : replanReason || session.guard.stopReason || "Plan stopped before completion.",
+        ? `Completed ${stepResults.length} verified local step(s) (${session.guard.modelRequestsUsed} model requests).`
+        : session.guard.stopReason || replanReason || "Plan stopped before completion.",
     };
   }
 }

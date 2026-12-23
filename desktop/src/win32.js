@@ -182,6 +182,7 @@ function createWin32Driver(koffiModule) {
   let dragOrigin = null;
   let cursorSpeedMode = "fast"; // "fast" | "deliberate" | "instant"
   let lastAgentCursor = null; // { x, y, at } for distinguishing SKYF agent pointer motion from physical user takeover
+  let activeInjectionCount = 0;
 
   function virtualDesktopBounds() {
     return {
@@ -371,7 +372,9 @@ function createWin32Driver(koffiModule) {
     const base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     dragOrigin = { x: Math.round(x1), y: Math.round(y1) };
     heldMouseButton = button;
+    activeInjectionCount++;
     try {
+      lastAgentCursor = { x: Math.round(x1), y: Math.round(y1), at: Date.now() };
       sendRaw([buildMouseInput(start.nx, start.ny, 0, base | downFlag)]);
       for (let i = 1; i <= steps; i++) {
         if (shouldStop && shouldStop()) {
@@ -382,14 +385,19 @@ function createWin32Driver(koffiModule) {
         const t = i / steps;
         const cx = Math.round(x1 + (x2 - x1) * t);
         const cy = Math.round(y1 + (y2 - y1) * t);
+        lastAgentCursor = { x: cx, y: cy, at: Date.now() };
         const abs = toAbsCoords(cx, cy);
         sendRaw([buildMouseInput(abs.nx, abs.ny, 0, base)]);
         await sleep(stepDelayMs);
       }
+      lastAgentCursor = { x: Math.round(x2), y: Math.round(y2), at: Date.now() };
       const end = toAbsCoords(Math.round(x2), Math.round(y2));
       sendRaw([buildMouseInput(end.nx, end.ny, 0, base | upFlag)]);
+      heldMouseButton = null;
+      dragOrigin = null;
       return { ok: true };
     } finally {
+      activeInjectionCount = Math.max(0, activeInjectionCount - 1);
       if (heldMouseButton) {
         try {
           const [, releaseFlag] = buttonFlags(heldMouseButton);
@@ -514,6 +522,7 @@ function createWin32Driver(koffiModule) {
     let insertedText = "";
     let insertedChars = 0;
 
+    activeInjectionCount++;
     try {
       for (let i = 0; i < str.length; i++) {
         if (shouldStop && shouldStop()) {
@@ -560,6 +569,8 @@ function createWin32Driver(koffiModule) {
     } catch (err) {
       releaseAll();
       throw err;
+    } finally {
+      activeInjectionCount = Math.max(0, activeInjectionCount - 1);
     }
   }
 
@@ -604,12 +615,28 @@ function createWin32Driver(koffiModule) {
     return isKeyDown(0x1b);
   }
 
+  function isAnyUserModifierDown() {
+    const modVks = [0x10, 0x11, 0x12, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5];
+    for (const vk of modVks) {
+      if (isKeyDown(vk) && !heldKeys.has(vk) && !heldKeys.has(0x10) && !heldKeys.has(0x11) && !heldKeys.has(0x12)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function isAnyUserKeyDown() {
-    // Letters, digits, Space, Enter, Backspace, Tab, Arrows (exclude Esc which has dedicated double-tap kill switch)
+    // Letters, digits, Space, Enter, Backspace, Tab, Arrows, F1-F24, OEM punctuation (exclude Esc which has dedicated kill switch)
     for (let vk = 0x08; vk <= 0x0d; vk++) if (isKeyDown(vk) && !heldKeys.has(vk)) return true;
     for (let vk = 0x20; vk <= 0x2e; vk++) if (isKeyDown(vk) && !heldKeys.has(vk)) return true;
     for (let vk = 0x30; vk <= 0x5a; vk++) if (isKeyDown(vk) && !heldKeys.has(vk)) return true;
+    for (let vk = 0x70; vk <= 0x87; vk++) if (isKeyDown(vk) && !heldKeys.has(vk)) return true;
+    for (let vk = 0xba; vk <= 0xde; vk++) if (isKeyDown(vk) && !heldKeys.has(vk)) return true;
     return false;
+  }
+
+  function isInjectingInput() {
+    return Boolean(activeInjectionCount > 0 || heldMouseButton !== null || heldKeys.size > 0);
   }
 
   function isAnyMouseButtonDown() {
@@ -680,7 +707,9 @@ function createWin32Driver(koffiModule) {
     releaseAll,
     isEscapeDown,
     isAnyUserKeyDown,
+    isAnyUserModifierDown,
     isAnyMouseButtonDown,
+    isInjectingInput,
     isAgentMouseDown: () => Boolean(heldMouseButton),
     getLastAgentCursor: () => (lastAgentCursor ? { ...lastAgentCursor } : null),
     clearAgentCursor: () => {

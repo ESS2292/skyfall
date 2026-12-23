@@ -61,6 +61,7 @@ const {
   CancellationController,
   LocalResultVerifier,
   HumanTakeoverDetector,
+  redactActionSummary,
 } = require("./safety-engine");
 const { SemanticTargetResolver } = require("./semantic-targeting");
 const { TextComposer } = require("./text-composer");
@@ -68,6 +69,7 @@ const { CrossAppWorkflowRunner } = require("./cross-app-workflow");
 const {
   InteractiveSessionManager,
   LocalMultiStepPlanner,
+  StreamedProposalAccumulator,
   validateActionEnvelope,
 } = require("./agent-runtime");
 const { PreInvokeCoordinator } = require("./preinvoke-fast");
@@ -214,7 +216,9 @@ const observationGuard = new ObservationBindingGuard();
 const cancellationController = new CancellationController();
 const resultVerifier = new LocalResultVerifier();
 const takeoverDetector = new HumanTakeoverDetector();
+const proposalAccumulator = new StreamedProposalAccumulator();
 let brainTaskEpoch = 0;
+let takeoverProbeInFlight = false;
 let coachSession = null;
 
 function finalizePendingL4Metric(ok, detailOverride = "") {
@@ -724,6 +728,10 @@ function triggerHardStop(source = "escape") {
   if (visionBudget) visionBudget.endTask();
   if (coachSession) coachSession.stop("stopped", { silent: true });
   if (perceptionEngine) perceptionEngine.stopSession();
+  proposalAccumulator.reset();
+  if (uia && typeof uia.takeover === "function") {
+    uia.takeover({ mode: "disarm" }).catch(() => {});
+  }
   sendOverlay({ kind: "draw", op: "clear" });
   sendOverlay({ kind: "numbers", elements: [] });
   sendOverlay({ kind: "cancelled", detail: source === "human_takeover" ? "You took over control" : "Stopped immediately" });
@@ -759,11 +767,40 @@ function startGlobalKeyMonitor() {
 
       const pt = typeof win32.getCursorPos === "function" ? win32.getCursorPos() : null;
 
-      // Upgrade 25: Active human takeover during drive execution (physical keyboard, physical mouse click, or mouse deflection)
-      if ((isBusy || brainTaskActive) && activeMode === "drive") {
+      // Upgrade 25: Active human takeover across ALL modes that inject input ("drive" & "background")
+      const injectingNow = Boolean(
+        win32 && typeof win32.isInjectingInput === "function" && win32.isInjectingInput()
+      );
+      const canInjectInCurrentMode = activeMode === "drive" || activeMode === "background";
+      if ((isBusy || brainTaskActive || injectingNow) && canInjectInCurrentMode) {
+        if (uia && typeof uia.takeover === "function" && !takeoverProbeInFlight) {
+          takeoverProbeInFlight = true;
+          uia
+            .takeover({ mode: "probe" })
+            .then((probe) => {
+              if (!probe || !probe.ok || !(isBusy || brainTaskActive || injectingNow)) return;
+              const hookCheck = takeoverDetector.evaluate({
+                agentActive: true,
+                nativeProbe: probe,
+                currentCursor: pt,
+                lastAgentCursor: typeof win32.getLastAgentCursor === "function" ? win32.getLastAgentCursor() : null,
+              });
+              if (hookCheck.takeover) {
+                aiCursorActiveUntil = 0;
+                triggerHardStop("human_takeover");
+                sendOverlay({ kind: "human_override", detail: hookCheck.detail });
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              takeoverProbeInFlight = false;
+            });
+        }
+
         const check = takeoverDetector.evaluate({
           agentActive: true,
           userKeyDown: win32.isAnyUserKeyDown(),
+          userModifierDown: typeof win32.isAnyUserModifierDown === "function" ? win32.isAnyUserModifierDown() : false,
           anyMouseButtonDown: typeof win32.isAnyMouseButtonDown === "function" ? win32.isAnyMouseButtonDown() : false,
           agentMouseDown: typeof win32.isAgentMouseDown === "function" ? win32.isAgentMouseDown() : false,
           currentCursor: pt,
@@ -1154,12 +1191,14 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
 
     if (route.kind === "followup_repeat") {
       const last = followUpMemory ? followUpMemory.latest() : null;
-      if (!last) {
-        const msg = "Nothing in short-term memory to repeat yet.";
+      if (!last || !last.replayCommand) {
+        const msg = last && !last.replayCommand
+          ? "Refused to automatically replay a redacted text or sensitive command — please state it explicitly."
+          : "Nothing in short-term memory to repeat yet.";
         sendBar({ type: "say", text: msg });
-        return { ok: false, lane: "L0", error: "no_recent_task" };
+        return { ok: false, lane: "L0", error: last ? "sensitive_replay_blocked" : "no_recent_task", reply: msg };
       }
-      return dispatchUserCommand(last.command, { fromWorkflow: true });
+      return dispatchUserCommand(last.replayCommand, { fromWorkflow: true });
     }
 
     if (route.kind === "followup_return" || route.kind === "followup_check") {
@@ -2020,7 +2059,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
         const preBinding = observationGuard.captureBinding({
           sessionGeneration: sessionManager.state.generation,
-          instructionRevision: sessionManager.state.instructionRevisions.length || 1,
+          instructionRevision:
+            typeof sessionManager.currentRevision === "function"
+              ? sessionManager.currentRevision()
+              : sessionManager.state.instructionRevision || 1,
           snapshot: lastUiaSnapshot,
           uiStateVersion: perceptionEngine && perceptionEngine.newest() ? perceptionEngine.newest().version : 1,
           target: top,
@@ -2035,24 +2077,47 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             sendBar({ type: "say", text: `Cancelled clicking "${top.title}".` });
             return { ok: false, error: "denied" };
           }
-          // Upgrade 22: 7-attribute stale-observation check after approval
+          // Upgrade 22: Strict 7-attribute fail-closed stale-observation check after approval.
+          // A replacement window (different HWND/windowId/PID) or changed target NEVER inherits approval!
           await refreshUiaSnapshot();
           const refound = await uia.find({ query: route.query });
           const retop = refound && refound.ok && refound.matches && refound.matches[0];
+          const postRev =
+            typeof sessionManager.currentRevision === "function"
+              ? sessionManager.currentRevision()
+              : sessionManager.state.instructionRevision || 1;
           const reval = observationGuard.revalidateBeforeDispatch(preBinding, {
             sessionGeneration: sessionManager.state.generation,
-            instructionRevision: sessionManager.state.instructionRevisions.length || 1,
+            instructionRevision: postRev,
             snapshot: lastUiaSnapshot,
             liveTarget: retop || null,
-            maxAgeMs: 30000, // allow approval review time while enforcing window/target/generation stability
+            maxAgeMs: 30000,
           });
-          const stateCheck = verifyStateId(preStateId, lastUiaSnapshot);
-          if (stateCheck.stale || !reval.valid || !retop || retop.score < 70) {
-            if (!retop || retop.score < 70 || reval.mismatches.includes("session_generation_changed") || reval.mismatches.includes("foreground_app_changed")) {
-              sendBar({ type: "say", text: `UI changed before clicking "${top.title}" (${reval.mismatches.join(", ") || "stale"}); aborted safely to avoid a misclick.` });
+          if (!reval.valid || !retop || retop.score < 70) {
+            const onlyMovedInSameWindow =
+              Boolean(retop && retop.score >= 70) &&
+              reval.mismatches.length === 1 &&
+              reval.mismatches[0] === "target_moved";
+            if (!onlyMovedInSameWindow) {
+              sendBar({
+                type: "say",
+                text: `UI changed before clicking "${top.title}" (${reval.mismatches.join(", ") || "stale"}); aborted safely to avoid a misclick.`,
+              });
               recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "stale state aborted" });
               return { ok: false, lane: "L1", error: "stale_state", mismatches: reval.mismatches };
             }
+            // Same window + same target identity, but control shifted on screen: require fresh approval at new bounds!
+            const reApproved = await requestLocalApproval({
+              summary: `"${retop.title}" moved on screen — confirm clicking at its new position in ${(lastUiaSnapshot && lastUiaSnapshot.appName) || "this app"}`,
+              appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "Active App",
+              hardGate: Boolean(authDecision.hardGate),
+            });
+            if (!reApproved) {
+              sendBar({ type: "say", text: `Cancelled clicking moved "${retop.title}".` });
+              return { ok: false, lane: "L1", error: "denied" };
+            }
+            top = retop;
+          } else {
             top = retop;
           }
         }
@@ -2064,11 +2129,21 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         } else {
           res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
         }
-        if (!res.ok && warm.cached && /stale/i.test(String(res.error || ""))) {
+        if (!res.ok && warm.cached && /stale/i.test(String(res.error || "")) && !authDecision.requiresApproval) {
           await refreshUiaSnapshot();
           const refound = await uia.find({ query: route.query });
           const retop = refound && refound.ok && refound.matches && refound.matches[0];
-          if (retop && retop.score >= 70) {
+          const retryRev =
+            typeof sessionManager.currentRevision === "function"
+              ? sessionManager.currentRevision()
+              : sessionManager.state.instructionRevision || 1;
+          const retryReval = observationGuard.revalidateBeforeDispatch(preBinding, {
+            sessionGeneration: sessionManager.state.generation,
+            instructionRevision: retryRev,
+            snapshot: lastUiaSnapshot,
+            liveTarget: retop || null,
+          });
+          if (retryReval.valid && retop && retop.score >= 70) {
             top = retop;
             found = refound;
             res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
@@ -2540,6 +2615,39 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
   });
 
   brain.on("msg:computer.commands", async (data) => {
+    // Upgrade 12: Validate streamed/structured action proposal envelopes if supplied on the Brain wire
+    if (data && typeof data.proposalChunk === "string") {
+      const curObs = sessionManager.state.currentObservation;
+      const fed = proposalAccumulator.feed(data.proposalChunk, {
+        now: Date.now(),
+        minInstructionRevision: sessionManager.currentRevision(),
+        currentObservationVersion: curObs ? curObs.version : null,
+      });
+      if (!fed.validProposals.length) {
+        return;
+      }
+    }
+    if (data && Array.isArray(data.envelopes)) {
+      const curObs = sessionManager.state.currentObservation;
+      for (const env of data.envelopes) {
+        const check = validateActionEnvelope(env, {
+          now: Date.now(),
+          minInstructionRevision: sessionManager.currentRevision(),
+          currentObservationVersion: curObs ? curObs.version : null,
+        });
+        if (!check.valid) {
+          brain.sendCommandResults(
+            (Array.isArray(data.cmds) ? data.cmds : []).map((c) => ({
+              cmd_id: c.cmd_id,
+              ok: false,
+              error: `invalid_proposal:${check.reason}`,
+            }))
+          );
+          return;
+        }
+      }
+    }
+
     const cmds = Array.isArray(data.cmds) ? data.cmds : [];
     if (!cmds.length) return;
     // Upgrade 23: Drop late AI responses from a cancelled or superseded epoch (zero resurrection!)
@@ -2548,9 +2656,36 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: "cancelled_epoch" })));
       return;
     }
-    if (readOnlyScope) {
-      brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: "read_only_scope" })));
-      return;
+    const cfg = store.getAll();
+    const shieldNow = getEffectiveShieldState();
+    // Upgrade 21: Shared CentralActionAuthorizer across Brain L4 command batches (model can never self-approve!)
+    for (const c of cmds) {
+      const lineStr = String((c && c.line) || "");
+      const auth = actionAuthorizer.authorize({
+        lane: "L4",
+        command: lineStr,
+        mode: activeMode,
+        driveConsent: Boolean(cfg.driveConsent),
+        confirmationsEnabled: cfg.confirmations !== false,
+        readOnlyScope: Boolean(readOnlyScope),
+        privacyShielded: Boolean(shieldNow && shieldNow.shielded),
+        approvalFromModel: Boolean(c && (c.approved || c.userApproved)),
+      });
+      if (!auth.allowed) {
+        brain.sendCommandResults(cmds.map((x) => ({ cmd_id: x.cmd_id, ok: false, error: auth.category })));
+        return;
+      }
+      if (auth.requiresApproval) {
+        const ok = await requestLocalApproval({
+          summary: `AI Vision Action:\n${redactActionSummary(lineStr)}`,
+          appLabel: (lastUiaSnapshot && lastUiaSnapshot.appName) || "AI Vision",
+          hardGate: Boolean(auth.hardGate),
+        });
+        if (!ok || !brainTaskActive || !cancellationController.isEpochCurrent(brainTaskEpoch)) {
+          brain.sendCommandResults(cmds.map((x) => ({ cmd_id: x.cmd_id, ok: false, error: ok ? "cancelled_epoch" : "denied" })));
+          return;
+        }
+      }
     }
     if (visionBudget) {
       const estTok = (store && store.getAll().tokenMode) === "max" ? 2100 : 1100;
@@ -2747,13 +2882,16 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
   const route = classifyCommand(command);
   if (!fromHook && !allowDuplicate && instructionStream && !(route && route.kind === "followup_repeat")) {
     const hookHit = instructionStream.findRecentHookDispatch(command);
-    if (hookHit && hookHit.result && hookHit.result.ok) {
-      return {
-        ...hookHit.result,
-        deduplicated: true,
-        deduplicatedFrom: "antigravity_hook",
-        elapsedMs: Date.now() - t0,
-      };
+    if (hookHit) {
+      const resolvedHit = hookHit.inFlight && hookHit.promise ? await hookHit.promise : hookHit.result;
+      if (resolvedHit && resolvedHit.ok) {
+        return {
+          ...resolvedHit,
+          deduplicated: true,
+          deduplicatedFrom: "antigravity_hook",
+          elapsedMs: Date.now() - t0,
+        };
+      }
     }
   }
   if (manualShieldPaused && !(route && (route.kind === "browser_tabs_list" || route.kind === "followup_list"))) {
@@ -2876,7 +3014,30 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           });
         };
 
-        const res = await dispatchUserCommand(command, { onBrainStart });
+        const beforeSnap = lastUiaSnapshot ? { ...lastUiaSnapshot } : null;
+        if (beforeSnap) sessionManager.updateObservation(beforeSnap);
+        const startEpoch = cancellationController.currentEpoch();
+        const injectingRoute = Boolean(
+          route &&
+            /^(?:type_text|compose_text|chord|key_hold|mouse_local|scroll|uia_click_named|uia_number|cursor_point)$/.test(
+              route.kind || ""
+            )
+        );
+        if (injectingRoute && uia && typeof uia.takeover === "function") {
+          const armRes = await uia.takeover({ mode: "arm" }).catch(() => null);
+          takeoverDetector.arm(
+            win32 && typeof win32.getCursorPos === "function" ? win32.getCursorPos() : null,
+            armRes && armRes.ok ? armRes.baselineSeq : null
+          );
+        }
+        let res;
+        try {
+          res = await dispatchUserCommand(command, { onBrainStart });
+        } finally {
+          if (injectingRoute && uia && typeof uia.takeover === "function" && !brainTaskActive) {
+            uia.takeover({ mode: "disarm" }).catch(() => {});
+          }
+        }
         if (res && res.ok && res.lane === "L4" && waitForBrainTask) {
           sendOverlay({ kind: "ambient", state: "thinking", label: "Skyfall · Thinking", detail: command.slice(0, 56) });
           const outcome = await waitForBrainTask;
@@ -2947,19 +3108,36 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
             });
           }
         }
+        const afterSnap = lastUiaSnapshot || null;
+        if (afterSnap) sessionManager.updateObservation(afterSnap);
+        const wasCancelled = Boolean(
+          (res && res.cancelled) || !cancellationController.isEpochCurrent(startEpoch)
+        );
+        const verification = wasCancelled
+          ? { verified: false, status: "cancelled", signal: "cancelled", detail: "Cancelled during execution" }
+          : resultVerifier.verify({
+              route,
+              res,
+              before: beforeSnap,
+              after: afterSnap,
+              expected: route ? { query: route.query || route.target || "" } : {},
+            });
         const elapsedMs = Date.now() - t0;
         sessionManager.completeAction({
           actionId: sessionActionId,
           command,
           lane: res?.lane || route?.lane || "L0",
-          ok: Boolean(res && res.ok),
+          ok: Boolean(res && res.ok && !wasCancelled),
           elapsedMs,
-          verified: Boolean(res && res.ok),
-          verifySignal: res?.lane || route?.lane || "L0",
-          verifyDetail: replyText,
+          verified: verification.verified,
+          verifyStatus: verification.status,
+          verifySignal: verification.signal,
+          verifyDetail: verification.detail || replyText,
         });
         return {
           ...res,
+          verified: verification.verified,
+          verifyStatus: verification.status,
           mode: desiredMode,
           elapsedMs,
           receipt: formatReceipt({ lane: res?.lane || route?.lane, elapsedMs }),
@@ -4194,7 +4372,7 @@ async function handleBridgeSession(body = {}) {
         budgetOverrides: body.budget || {},
         readState: async () => {
           const r = await getUiaSnapshotFast(180).catch(() => null);
-          return (r && r.snapshot) || lastUiaSnapshot;
+          return (r && r.snapshot) || (typeof lastUiaSnapshot !== "undefined" ? lastUiaSnapshot : null);
         },
         executeStep: (step) => handleBridgeDo({ command: step.command, mode: body.mode || null, allowDuplicate: true }),
       });

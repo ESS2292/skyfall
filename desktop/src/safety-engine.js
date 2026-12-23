@@ -25,7 +25,38 @@ const { patchMad, revealHiddenChars } = require("./guard");
 const { computeStateId, verifyActionOutcome } = require("./phase7-guard");
 const { isReadOnlyRoute } = require("./snapshot-cache");
 const { containsSensitiveText } = require("./text-composer");
+const { redactErrorText } = require("./resilience");
 const { checkShellCommand } = require("./shell-lane");
+
+/**
+ * Redact literal typed/dictated/replaced/filled payloads and secrets before storing
+ * in session status, history, follow-up memory, metrics, logs, or receipts.
+ */
+function redactActionSummary(rawText) {
+  let s = String(rawText ?? "");
+  if (!s) return "";
+  // Redact explicit replace/fill/type/dictate payloads (even inside compound commands separated by ; or and/then)
+  s = s.replace(
+    /\b(replace)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)\s+with\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;]+)/gi,
+    "$1 [redacted] with [redacted]"
+  );
+  s = s.replace(
+    /\b(dom\s+fill)\s+(@?\d+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)\s+([^;]+)/gi,
+    "$1 $2 [redacted]"
+  );
+  s = s.replace(
+    /(^|(?:;|,|\band\b|\bthen\b)\s*)(type|dictate)\s+([^;]+?)(?=(?:\s+(?:and\s+then|then)\b|;|$))/gi,
+    "$1$2 [redacted]"
+  );
+  s = redactErrorText(s);
+  if (containsSensitiveText(s)) {
+    s = s.replace(
+      /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|-----BEGIN [A-Z ]*PRIVATE KEY-----|skyfall-pair:\d+:[a-f0-9]+|atlas_live_[a-f0-9]{16,}|(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|AKIA|AIza)[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{16,}|\b(?:\d[ -]*?){15,19}\b)/gi,
+      "[redacted-secret]"
+    );
+  }
+  return s.trim();
+}
 
 const RISK_CLASSES = Object.freeze({
   READ_ONLY: "read_only",
@@ -89,17 +120,20 @@ class CentralActionAuthorizer {
     targetLabel = "",
     appLabel = "",
     textPayload = "",
+    mode = "background",
+    driveConsent = true,
     confirmationsEnabled = true,
     readOnlyScope = false,
     privacyShielded = false,
     sourceUntrusted = false,
     trapFlagged = false,
     approvalFromPage = false,
+    approvalFromModel = false,
   } = {}) {
     const rawSummary = [command, targetLabel, appLabel].filter(Boolean).join(" · ");
     const hiddenCheck = revealHiddenChars(rawSummary + (textPayload ? ` ${textPayload}` : ""));
 
-    // 0) An untrusted webpage or OCR string can NEVER approve or self-authorize an action!
+    // 0) An untrusted webpage, OCR string, or model output can NEVER self-approve an action!
     if (approvalFromPage || trapFlagged) {
       return {
         allowed: false,
@@ -112,7 +146,23 @@ class CentralActionAuthorizer {
       };
     }
 
-    const isReadOnly = Boolean(route && isReadOnlyRoute(route));
+    const isReadOnly = Boolean(
+      mode === "dry-run" ||
+        mode === "guide" ||
+        (route && isReadOnlyRoute(route))
+    );
+
+    if (mode === "drive" && driveConsent === false && !isReadOnly) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        autoApproved: false,
+        hardGate: true,
+        riskClass: RISK_CLASSES.HARD_BLOCKED,
+        category: "drive_consent_required",
+        reason: "Full Control (drive) mode is disabled in Privacy & Settings.",
+      };
+    }
 
     // 1) Read-Only Scope blocks all mutating actions across every lane
     if (readOnlyScope && !isReadOnly) {
@@ -226,15 +276,16 @@ class CentralActionAuthorizer {
       };
     }
 
-    // 8) Elevated everyday actions (e.g. generic "Submit", "Delete item", "Sign out", or untrusted source escalation)
+    // 8) Elevated everyday actions (e.g. generic "Submit", "Delete item", "Sign out", or untrusted/model source escalation)
     if (
       sourceUntrusted ||
+      approvalFromModel ||
       (route && route.risky) ||
       ELEVATED_CONTROL_RX.test(`${targetLabel} ${command}`)
     ) {
       const yoloActive = Boolean(this.yoloMode && typeof this.yoloMode.isActive === "function" && this.yoloMode.isActive());
-      // Untrusted source can NEVER auto-approve even in YOLO Mode
-      const canAutoApprove = Boolean(!sourceUntrusted && (yoloActive || confirmationsEnabled === false));
+      // Untrusted or model-supplied consent can NEVER auto-approve even in YOLO Mode
+      const canAutoApprove = Boolean(!sourceUntrusted && !approvalFromModel && (yoloActive || confirmationsEnabled === false));
       return {
         allowed: true,
         requiresApproval: !canAutoApprove,
@@ -313,6 +364,7 @@ class ObservationBindingGuard {
       instructionRevision: Number(instructionRevision) || 1,
       appIdentity: {
         appName: String((snapshot && snapshot.appName) || "").trim().toLowerCase(),
+        pid: Number((snapshot && snapshot.pid) || 0),
         hwnd: Number((snapshot && snapshot.hwnd) || 0),
         windowId: String((snapshot && snapshot.windowId) || ""),
       },
@@ -330,6 +382,7 @@ class ObservationBindingGuard {
 
   /**
    * Revalidate all 7 attributes immediately before dispatching a mutating action.
+   * Fails closed when bound window, tab, or target evidence is missing or mismatched.
    */
   revalidateBeforeDispatch(
     binding,
@@ -344,7 +397,7 @@ class ObservationBindingGuard {
     } = {}
   ) {
     if (!binding || typeof binding !== "object") {
-      return { valid: false, stale: true, mismatches: ["missing_binding"] };
+      return { valid: false, stale: true, identityChanged: true, mismatches: ["missing_binding"] };
     }
 
     const mismatches = [];
@@ -366,22 +419,39 @@ class ObservationBindingGuard {
       mismatches.push("observation_expired");
     }
 
-    // 4) App & Window identity
-    if (snapshot) {
+    // 4) App, Process & Window identity (fail closed if window was bound and snapshot is now missing)
+    const hasWindowBinding = Boolean(
+      binding.appIdentity &&
+        (binding.appIdentity.hwnd || binding.appIdentity.pid || binding.appIdentity.appName || binding.appIdentity.windowId)
+    );
+    if (hasWindowBinding && !snapshot) {
+      mismatches.push("missing_window_evidence");
+    } else if (snapshot) {
       const liveApp = String(snapshot.appName || "").trim().toLowerCase();
+      const livePid = Number(snapshot.pid || 0);
       const liveHwnd = Number(snapshot.hwnd || 0);
       const liveWinId = String(snapshot.windowId || "");
-      if (binding.appIdentity.hwnd && liveHwnd && liveHwnd !== binding.appIdentity.hwnd) {
+      if (binding.appIdentity.pid && livePid && livePid !== binding.appIdentity.pid) {
+        mismatches.push("foreground_process_changed");
+      }
+      if (binding.appIdentity.hwnd && (!liveHwnd || liveHwnd !== binding.appIdentity.hwnd)) {
         mismatches.push("foreground_hwnd_changed");
-      } else if (binding.appIdentity.appName && liveApp && liveApp !== binding.appIdentity.appName) {
+      }
+      if (binding.appIdentity.appName && liveApp && liveApp !== binding.appIdentity.appName) {
         mismatches.push("foreground_app_changed");
-      } else if (binding.appIdentity.windowId && liveWinId && liveWinId !== binding.appIdentity.windowId) {
+      }
+      if (binding.appIdentity.windowId && liveWinId && liveWinId !== binding.appIdentity.windowId) {
         mismatches.push("window_identity_changed");
       }
     }
 
-    // 5) Browser tab identity
-    if (tab) {
+    // 5) Browser tab identity (fail closed if tab was bound and tab evidence is missing)
+    const hasTabBinding = Boolean(
+      binding.tabIdentity && (binding.tabIdentity.tabId !== null || binding.tabIdentity.urlBase)
+    );
+    if (hasTabBinding && !tab) {
+      mismatches.push("missing_tab_evidence");
+    } else if (tab) {
       if (binding.tabIdentity.tabId !== null && tab.tabId !== undefined && tab.tabId !== binding.tabIdentity.tabId) {
         mismatches.push("browser_tab_changed");
       }
@@ -399,8 +469,10 @@ class ObservationBindingGuard {
       }
     }
 
-    // 7) Target identity & coordinate drift (moved control detection)
-    if (binding.targetFingerprint && liveTarget) {
+    // 7) Target identity & coordinate drift (fail closed if target was bound and liveTarget is missing)
+    if (binding.targetFingerprint && !liveTarget) {
+      mismatches.push("missing_target_evidence");
+    } else if (binding.targetFingerprint && liveTarget) {
       const liveFp = computeTargetFingerprint(liveTarget);
       const baseExpected = binding.targetFingerprint.split("@")[0];
       const baseLive = liveFp.split("@")[0];
@@ -419,9 +491,12 @@ class ObservationBindingGuard {
       }
     }
 
+    const identityChanged = mismatches.some((m) => m !== "ui_state_version_changed");
     return {
       valid: mismatches.length === 0,
       stale: mismatches.length > 0,
+      identityChanged,
+      requiresFreshApproval: mismatches.length > 0,
       mismatches,
       ageMs: Math.max(0, nowMs - binding.observationTimestampMs),
     };
@@ -572,6 +647,22 @@ class CancellationController {
   }
 }
 
+const OS_SUBSYSTEM_KINDS = new Set([
+  "workspace_apply",
+  "workspace_save",
+  "audio_volume",
+  "audio_mute",
+  "audio_switch",
+  "media_key",
+  "clipboard_op",
+  "clear_overlay",
+  "organize_folder",
+  "organize_undo",
+  "power_up",
+  "routine_op",
+  "coach_control",
+]);
+
 const IDEMPOTENT_RETRYABLE_KINDS = new Set([
   "focus_app",
   "browser_tabs_select",
@@ -592,11 +683,14 @@ const IDEMPOTENT_RETRYABLE_KINDS = new Set([
  */
 class LocalResultVerifier {
   /**
-   * Verify outcome using cheapest available local signal. Never trusts a bare model assertion alone!
+   * Verify outcome using cheapest available local signal.
+   * Separates `status`: "verified" | "acknowledged" | "failed" | "cancelled" | "unknown".
+   * Never trusts a bare model assertion or bare executor `ok: true` without effect evidence!
    */
   verify({
     kind = "",
     route = null,
+    res = null,
     before = null,
     after = null,
     domBefore = null,
@@ -608,75 +702,208 @@ class LocalResultVerifier {
     expected = {},
     modelClaimedDone = false,
   } = {}) {
+    if (res && res.cancelled) {
+      return { verified: false, status: "cancelled", uncertain: false, signal: "cancelled", detail: res.error || "Cancelled" };
+    }
+    if (res && res.ok === false) {
+      return { verified: false, status: "failed", uncertain: false, signal: "execution_error", detail: res.error || res.reply || "Execution failed" };
+    }
+    if (res && res.uncertain === true) {
+      return { verified: false, status: "unknown", uncertain: true, signal: "explicit_uncertainty", detail: res.reply || "Action reported uncertain outcome" };
+    }
+    if (res && res.verified === false) {
+      return { verified: false, status: "failed", uncertain: true, signal: res.verifyVia || "explicit_unverified", detail: res.reply || "Sub-operation could not verify effect" };
+    }
+    if (res && res.verified === true) {
+      return { verified: true, status: "verified", uncertain: false, signal: res.verifyVia || res.via || "sub_verifier", detail: "Verified by local action handler" };
+    }
+
+    const effKind = kind || (route && route.kind) || "";
+
+    // Read-only / inspection routes are verified when their query returns ok
+    if (route && isReadOnlyRoute(route) && res && res.ok) {
+      return { verified: true, status: "verified", uncertain: false, signal: "read_only_complete", detail: "Read-only query succeeded" };
+    }
+
+    // Non-foreground OS subsystem routes (audio, workspace layout, overlay clear, folder organizer):
+    // UIA foreground HWND does not necessarily change; separate explicit handler verification from OS driver acknowledgement.
+    if (OS_SUBSYSTEM_KINDS.has(effKind) && res && res.ok) {
+      const subVerified = Boolean(
+        res.verified === true ||
+          typeof res.restoredWindows === "number" ||
+          typeof res.movedCount === "number" ||
+          typeof res.muted === "boolean" ||
+          typeof res.level === "number"
+      );
+      return {
+        verified: subVerified,
+        status: subVerified ? "verified" : "acknowledged",
+        uncertain: false,
+        signal: subVerified ? "os_subsystem_verified" : "os_subsystem_acknowledged",
+        detail: res.reply || "OS subsystem operation completed",
+      };
+    }
+
+    // 0) App/URL Open verification: unchanged unrelated foreground window MUST fail verification!
+    if (effKind === "open") {
+      const targetStr = String((route && (route.target || route.label || route.url)) || expected.query || "").trim().toLowerCase();
+      if (domAfter && domBefore && (domAfter.url !== domBefore.url || domAfter.title !== domBefore.title)) {
+        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "Browser navigated to requested target" };
+      }
+      if (after) {
+        const afterApp = String(after.appName || "").toLowerCase();
+        const afterTitle = String(after.windowTitle || "").toLowerCase();
+        const beforeHwnd = before ? Number(before.hwnd || 0) : 0;
+        const afterHwnd = Number(after.hwnd || 0);
+        const hwndChanged = Boolean(before && beforeHwnd && afterHwnd && beforeHwnd !== afterHwnd);
+        const titleChanged = Boolean(before && String(before.windowTitle || "") !== String(after.windowTitle || ""));
+        const targetToken = targetStr.replace(/\.(?:exe|com|org|io|net)$/i, "").split(/[\s/.-]+/).filter(Boolean)[0] || "";
+        const matchesTarget =
+          targetToken &&
+          (afterApp.includes(targetToken) ||
+            afterTitle.includes(targetToken) ||
+            (targetToken === "calculator" && /calc/i.test(`${afterApp} ${afterTitle}`)) ||
+            (targetToken === "explorer" && /explorer|file/i.test(`${afterApp} ${afterTitle}`)));
+        if (hwndChanged || (matchesTarget && (!before || titleChanged || !String(before.appName || "").toLowerCase().includes(targetToken)))) {
+          return { verified: true, status: "verified", uncertain: false, signal: "window_metadata", detail: "Target window opened/focused" };
+        }
+        if (before) {
+          return {
+            verified: false,
+            status: "failed",
+            uncertain: true,
+            signal: "window_unchanged",
+            detail: `Expected "${targetStr || "target"}" to open, but foreground remained "${after.appName || "unchanged"}" (hwnd ${afterHwnd}).`,
+          };
+        }
+      }
+    }
+
     // 1) Browser DOM state signal
     if (domAfter && typeof domAfter === "object") {
       if (expected.urlIncludes && String(domAfter.url || "").toLowerCase().includes(String(expected.urlIncludes).toLowerCase())) {
-        return { verified: true, uncertain: false, signal: "dom_state", detail: "DOM URL matched" };
+        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "DOM URL matched" };
       }
       if (expected.domValue !== undefined && domAfter.observedValue !== undefined) {
         const check = verifyActionOutcome("dom_fill", domBefore || {}, domAfter, { expectedValue: expected.domValue });
-        return { verified: check.verified, uncertain: !check.verified, signal: "dom_state", detail: check.verified ? "DOM value matched" : "DOM value mismatch" };
+        return {
+          verified: check.verified,
+          status: check.verified ? "verified" : "failed",
+          uncertain: !check.verified,
+          signal: "dom_state",
+          detail: check.verified ? "DOM value matched" : "DOM value mismatch",
+        };
       }
       if (domBefore && (domBefore.url !== domAfter.url || domBefore.title !== domAfter.title || domBefore.stateId !== domAfter.stateId)) {
-        return { verified: true, uncertain: false, signal: "dom_state", detail: "DOM state transitioned" };
+        return { verified: true, status: "verified", uncertain: false, signal: "dom_state", detail: "DOM state transitioned" };
       }
     }
 
     // 2) Native UIA state signal
     if (after && typeof after === "object") {
-      if (expected.focusedValue !== undefined && after.focus && typeof after.focus.value === "string") {
-        const matched = after.focus.value.includes(String(expected.focusedValue));
-        return { verified: matched, uncertain: !matched, signal: "uia_state", detail: matched ? "UIA focused value matched" : "UIA focused value mismatch" };
+      if (expected.focusedValue !== undefined) {
+        const val = after.focus ? after.focus.value : null;
+        if (val === null || val === undefined) {
+          return { verified: false, status: "unknown", uncertain: true, signal: "uia_readback_unavailable", detail: "Focused control does not expose readable value" };
+        }
+        const beforeVal = before && before.focus && typeof before.focus.value === "string" ? before.focus.value : null;
+        const expStr = String(expected.focusedValue);
+        const deltaConfirmed =
+          beforeVal !== null && beforeVal.includes(expStr)
+            ? val.length >= beforeVal.length + expStr.length && val.includes(expStr)
+            : val.includes(expStr);
+        return {
+          verified: deltaConfirmed,
+          status: deltaConfirmed ? "verified" : "failed",
+          uncertain: !deltaConfirmed,
+          signal: "uia_state",
+          detail: deltaConfirmed ? "UIA focused value delta matched" : "UIA focused value unchanged or mismatched",
+        };
       }
       if (expected.readoutIncludes && Array.isArray(after.textReadouts)) {
         const needle = String(expected.readoutIncludes).toLowerCase();
         const hit = after.textReadouts.some((r) => String(r.title || "").toLowerCase().includes(needle));
-        if (hit) return { verified: true, uncertain: false, signal: "uia_state", detail: "UIA text readout matched" };
+        if (hit) return { verified: true, status: "verified", uncertain: false, signal: "uia_state", detail: "UIA text readout matched" };
       }
     }
 
     // 3) Window metadata signal
-    if (kind === "focus_app" || kind === "switch_window" || (route && route.kind === "focus_app")) {
+    if (effKind === "focus_app" || effKind === "switch_window") {
       const q = expected.query || (route && route.query) || "";
       if (after) {
         const check = verifyActionOutcome("switch_window", before || {}, after, { query: q });
-        return { verified: check.verified, uncertain: !check.verified, signal: "window_metadata", detail: check.verified ? "Window focus verified" : "Foreground window unchanged" };
+        return {
+          verified: check.verified,
+          status: check.verified ? "verified" : "failed",
+          uncertain: !check.verified,
+          signal: "window_metadata",
+          detail: check.verified ? "Window focus verified" : "Foreground window unchanged",
+        };
       }
     }
+    if (effKind === "browser_tabs_select" && after) {
+      const check = verifyActionOutcome("select_tab", before || {}, after, route || expected);
+      return {
+        verified: check.verified,
+        status: check.verified ? "verified" : "failed",
+        uncertain: !check.verified,
+        signal: "tab_state",
+        detail: check.verified ? "Browser tab selection verified" : "Browser tab did not change",
+      };
+    }
     if (before && after && before.hwnd && after.hwnd && Number(before.hwnd) !== Number(after.hwnd)) {
-      return { verified: true, uncertain: false, signal: "window_metadata", detail: "Foreground window handle changed" };
+      return { verified: true, status: "verified", uncertain: false, signal: "window_metadata", detail: "Foreground window handle changed" };
     }
     if (before && after && computeStateId(before) !== computeStateId(after)) {
-      return { verified: true, uncertain: false, signal: "uia_state", detail: "UI state fingerprint changed" };
+      return { verified: true, status: "verified", uncertain: false, signal: "uia_state", detail: "UI state fingerprint changed" };
     }
 
     // 4) Native OCR text signal
     if (typeof ocrAfterText === "string" && expected.ocrIncludes) {
       const hit = ocrAfterText.toLowerCase().includes(String(expected.ocrIncludes).toLowerCase());
-      return { verified: hit, uncertain: !hit, signal: "ocr", detail: hit ? "Expected text verified via WinRT OCR" : "Expected OCR text not visible" };
+      return {
+        verified: hit,
+        status: hit ? "verified" : "failed",
+        uncertain: !hit,
+        signal: "ocr",
+        detail: hit ? "Expected text verified via WinRT OCR" : "Expected OCR text not visible",
+      };
     }
 
     // 5) Local image patch difference signal
     if (rgbaBefore && rgbaAfter && patchDims && patchDims.rect) {
       const mad = patchMad(rgbaBefore, rgbaAfter, patchDims.width, patchDims.height, patchDims.rect);
       if (mad >= (patchDims.minChangeMad || 6)) {
-        return { verified: true, uncertain: false, signal: "local_image_diff", mad, detail: `Target region changed (MAD ${mad.toFixed(1)})` };
+        return { verified: true, status: "verified", uncertain: false, signal: "local_image_diff", mad, detail: `Target region changed (MAD ${mad.toFixed(1)})` };
       }
-      return { verified: false, uncertain: true, signal: "local_image_diff", mad, detail: "No visible change in target region" };
+      return { verified: false, status: "failed", uncertain: true, signal: "local_image_diff", mad, detail: "No visible change in target region" };
     }
 
     // 6) Model assertion alone is NEVER proof of completion!
     if (modelClaimedDone) {
       return {
         verified: false,
+        status: "unknown",
         uncertain: true,
         signal: "unverified_model_assertion",
         detail: "Model claimed completion, but no local DOM, UIA, window, OCR, or pixel change confirmed the result.",
       };
     }
 
+    // Pure fire-and-forget OS commands without UIA state (e.g. media_key volume_up, clear_overlay, workspace_apply when no state snapshot passed)
+    if (res && res.ok && !before && !after) {
+      return {
+        verified: false,
+        status: "acknowledged",
+        uncertain: false,
+        signal: "executor_acknowledged",
+        detail: "OS/driver acknowledged dispatch without post-state observation.",
+      };
+    }
+
     return {
       verified: false,
+      status: "unknown",
       uncertain: true,
       signal: "inconclusive",
       detail: "Insufficient local signal to confirm action outcome.",
@@ -721,33 +948,80 @@ class HumanTakeoverDetector {
     this.baselineCursor = null;
   }
 
-  arm(initialCursor = null) {
+  arm(initialCursor = null, nativeBaselineSeq = null) {
     this.baselineCursor = initialCursor ? { x: initialCursor.x, y: initialCursor.y } : null;
+    this.nativeBaselineSeq = Number.isFinite(Number(nativeBaselineSeq)) ? Number(nativeBaselineSeq) : null;
   }
 
   disarm() {
     this.baselineCursor = null;
+    this.nativeBaselineSeq = null;
   }
 
   /**
    * Evaluate live OS input state during an active agent operation.
+   * Supports both native Win32 WH_KEYBOARD_LL/WH_MOUSE_LL hook probes (distinguishing
+   * LLKHF_INJECTED / LLMHF_INJECTED / SKYFALL_EXTRA_INFO from real physical hardware taps)
+   * and synchronous Win32 GetAsyncKeyState / cursor deflection polling.
    */
   evaluate({
     agentActive = false,
     userKeyDown = false,
+    userModifierDown = false,
     anyMouseButtonDown = false,
     agentMouseDown = false,
     currentCursor = null,
     lastAgentCursor = null, // { x, y, at }
+    nativeProbe = null, // { physSeq, lastKind, x, y }
   } = {}) {
     if (!agentActive) {
       if (currentCursor) this.baselineCursor = { x: currentCursor.x, y: currentCursor.y };
+      if (nativeProbe && Number.isFinite(Number(nativeProbe.physSeq))) {
+        this.nativeBaselineSeq = Number(nativeProbe.physSeq);
+      }
       return { takeover: false, source: null };
     }
 
-    // 1) Physical user keystroke (keys NOT held by Skyfall's heldKeys set)
+    // 0) Low-level Windows hook physical hardware event (catches <2ms taps, modifiers, clicks, wheel)
+    if (
+      nativeProbe &&
+      this.nativeBaselineSeq !== null &&
+      Number(nativeProbe.physSeq) > this.nativeBaselineSeq
+    ) {
+      const kind = String(nativeProbe.lastKind || "");
+      if (
+        kind === "physical_keyboard" ||
+        kind === "physical_modifier" ||
+        kind === "physical_mouse_click" ||
+        kind === "physical_mouse_wheel"
+      ) {
+        this.nativeBaselineSeq = Number(nativeProbe.physSeq);
+        return this._trigger(kind, `Detected ${kind.replace(/_/g, " ")} via OS low-level input hook`);
+      }
+      if (kind === "physical_mouse_move" && Number.isFinite(Number(nativeProbe.x))) {
+        const ref =
+          lastAgentCursor && Number.isFinite(lastAgentCursor.x)
+            ? lastAgentCursor
+            : this.baselineCursor;
+        if (ref) {
+          const dist = Math.hypot(Number(nativeProbe.x) - ref.x, Number(nativeProbe.y) - ref.y);
+          if (dist > this.mouseDeflectionPx) {
+            this.nativeBaselineSeq = Number(nativeProbe.physSeq);
+            return this._trigger(
+              "physical_mouse_move",
+              `Detected physical pointer deflection (${Math.round(dist)} px) via OS low-level input hook`
+            );
+          }
+        }
+      }
+    }
+
+    // 1) Physical user keystroke or modifier hold (keys NOT held by Skyfall's heldKeys set)
     if (userKeyDown) {
       return this._trigger("physical_keyboard", "User pressed a physical key");
+    }
+    if (userModifierDown) {
+      return this._trigger("physical_modifier", "User held a physical modifier key");
     }
 
     // 2) Physical user mouse click (mouse button pressed while Skyfall is not pressing a mouse button)
@@ -799,6 +1073,7 @@ class HumanTakeoverDetector {
 module.exports = {
   RISK_CLASSES,
   MANDATORY_GATE_RULES,
+  redactActionSummary,
   CentralActionAuthorizer,
   ObservationBindingGuard,
   computeTargetFingerprint,

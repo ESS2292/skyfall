@@ -85,34 +85,76 @@ test("Phase 10 #1: Heavy multitasking load test (120 concurrent tasks across 6 l
   assert.equal(status.completedCount, 120);
 });
 
-test("Phase 10 #2: Hung-task watchdog releases stuck app lock automatically so queued commands never freeze", async () => {
+test("Phase 10 #2: Hung-task watchdog retains conflicting lock until worker stops or is safely isolated, while healthy lanes run freely", async () => {
   let timeouts = 0;
+  let isolatedFlag = false;
+  const order = [];
   const queue = new AppTaskQueue({
-    taskTimeoutMs: 80,
+    taskTimeoutMs: 60,
     onTimeout: () => {
       timeouts++;
     },
+    isolateWorker: async ({ lockKey }) => {
+      if (lockKey === "app:frozen" && isolatedFlag) {
+        return { isolated: true };
+      }
+      return { isolated: false };
+    },
   });
 
+  // 1) Uncooperative slow writer on "app:slow": times out at 40ms, but conflicting task B waits until A actually finishes at 110ms
+  const slowA = queue.enqueue({
+    lockKey: "app:slow",
+    command: "slow writer A",
+    timeoutMs: 40,
+    fn: async () => {
+      await new Promise((r) => setTimeout(r, 110));
+      order.push("A finished");
+      return { ok: true };
+    },
+  });
+  const afterA = queue.enqueue({
+    lockKey: "app:slow",
+    command: "writer B",
+    fn: async () => {
+      order.push("B started");
+      return { ok: true };
+    },
+  });
+  const [resA, resB] = await Promise.all([slowA, afterA]);
+  assert.equal(resA.ok, false);
+  assert.equal(resA.error, "task_timeout");
+  assert.equal(resA.queueMeta.lockRetainedUntilStop, true);
+  assert.equal(resB.ok, true);
+  assert.deepEqual(order, ["A finished", "B started"]);
+
+  // 2) Truly hung external worker on "app:frozen": healthy lock runs in parallel; once isolated, "app:frozen" recovers
+  isolatedFlag = true;
   const stuckPromise = queue.enqueue({
     lockKey: "app:frozen",
     command: "hang forever",
-    fn: () => new Promise(() => {}), // Deliberately never resolves
+    fn: () => new Promise(() => {}),
+  });
+  const parallelHealthy = queue.enqueue({
+    lockKey: "app:healthy",
+    command: "independent app",
+    fn: async () => ({ ok: true, reply: "parallel_ok" }),
   });
   const nextPromise = queue.enqueue({
     lockKey: "app:frozen",
-    command: "next healthy command",
+    command: "next healthy command after worker isolation",
     fn: async () => ({ ok: true, reply: "recovered" }),
   });
 
-  const [stuckRes, nextRes] = await Promise.all([stuckPromise, nextPromise]);
+  const [stuckRes, healthyRes, nextRes] = await Promise.all([stuckPromise, parallelHealthy, nextPromise]);
   assert.equal(stuckRes.ok, false);
   assert.equal(stuckRes.error, "task_timeout");
   assert.equal(stuckRes.queueMeta.timedOut, true);
+  assert.equal(stuckRes.queueMeta.workerIsolated, true);
+  assert.equal(healthyRes.ok, true);
   assert.equal(nextRes.ok, true);
   assert.equal(nextRes.reply, "recovered");
-  assert.equal(timeouts, 1);
-  assert.equal(queue.status().timeoutCount, 1);
+  assert.ok(timeouts >= 2);
 });
 
 test("Phase 10 #3: CrashShield catches process exceptions/rejections, redacts secrets, and measures zero-idle lag", async () => {

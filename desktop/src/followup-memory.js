@@ -11,6 +11,9 @@
  *   - "do that again" / "repeat that" -> replays the last non-meta command cleanly
  */
 
+const { containsSensitiveText } = require("./text-composer");
+const { redactActionSummary } = require("./safety-engine");
+
 class FollowUpMemory {
   constructor({ maxEntries = 8 } = {}) {
     this.maxEntries = Math.max(1, Math.min(32, Number(maxEntries) || 8));
@@ -62,15 +65,22 @@ class FollowUpMemory {
             ? "reversible"
             : "irreversible");
 
+    const isSensitiveCmd =
+      containsSensitiveText(cleanCmd) ||
+      /^(?:type|dictate|dom\s+fill|replace)\b/i.test(cleanCmd);
+    const safeCmd = redactActionSummary(cleanCmd);
+    const safeReply = redactActionSummary(String(reply || "")).slice(0, 240);
+
     const entry = {
       id: this.nextId++,
       timestamp: new Date().toISOString(),
       timestampMs: Date.now(),
-      command: cleanCmd,
+      command: safeCmd,
+      replayCommand: isSensitiveCmd ? "" : cleanCmd,
       lane: String(lane || ""),
       kind: String(kind || ""),
       ok: Boolean(ok),
-      reply: String(reply || "").slice(0, 240),
+      reply: safeReply,
       appName: String(appName || ""),
       windowTitle: String(windowTitle || "").slice(0, 140),
       hwnd: Number(hwnd) || 0,

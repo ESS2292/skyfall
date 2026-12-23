@@ -74,7 +74,19 @@ const NEGATION_CLAUSE_RX =
   /^(?:don'?t|do\s+not|never|not\s+now|avoid|stop\s+opening|please\s+don'?t|please\s+do\s+not)\b|\b(?:don'?t|do\s+not)\s+(?:open|launch|click|press|tap|close|quit|type|run|execute|delete|remove|send|submit|pay|buy|move|switch)\b/i;
 
 const HYPOTHETICAL_CLAUSE_RX =
-  /^(?:if\b|unless\b|suppose\b|assuming\b|what\s+if\b|in\s+case\b|would\s+it\b|could\s+it\b|whenever\s+i\b|when\s+i\s+(?:ask|say|click|open)\b)/i;
+  /^(?:if\b|unless\b|suppose\b|assuming\b|what\s+if\b|in\s+case\b|would\s+it\b|could\s+it\b|whenever\s+i\b|when\s+i\s+(?:ask|say|click|open)\b|(?:i|we)\s+(?:might|may|could|should\s+probably|was\s+thinking\s+(?:of|about)|am\s+thinking\s+(?:of|about)|'m\s+thinking\s+(?:of|about)|wonder\s+(?:if|whether))\b|(?:maybe|perhaps|possibly|probably)\b)|\b(?:not\s+sure\s+(?:if|whether)|might\s+(?:want\s+to|try\s+to)?\s*(?:open|launch|switch|close|click|press|type|run|delete))\b/i;
+
+const CONDITIONAL_CLAUSE_RX =
+  /\b(?:if\s+(?:the|a|an|my|our|your|this|that|it|there|someone|anyone|you|we|i)\b|unless\b|in\s+case\b|provided\s+that\b|assuming(?:\s+that)?\b|only\s+(?:if|when)\b|when(?:ever)?\s+(?:the|a|an|my|our|it|there)\s+\S+\s+(?:starts?|begins?|ends?|finishes?|opens?|closes?|fails?|loads?|arrives?|happens?))\b/i;
+
+const ALTERNATIVE_CLAUSE_RX =
+  /^(?:either\b)|(?:\b(?:or|versus|vs\.?)\s+(?:open|launch|switch|focus|close|click|press|type|firefox|chrome|edge|brave|safari|notepad|calculator|explorer|code|vs\s*code|spotify|slack|discord|teams|zoom|window|tab|button|option)\b)|^(?:open|launch|start|switch\s+to|focus|close|quit|minimize|maximize|click|press|select|use)\s+\S+(?:\s+\S+){0,2}\s+or\s+\S+/i;
+
+function stripQuotedSpans(text) {
+  return String(text || "")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''");
+}
 
 const QUESTION_OR_META_CLAUSE_RX =
   /^(?:why\b|how\s+(?:do|does|did|can|would|should)\b|can\s+you\s+explain\b|explain\b|what\s+happens\s+if\b|did\s+you\b|have\s+you\b|should\s+we\b|is\s+it\s+safe\b|it\s+took\b|that\s+took\b)/i;
@@ -424,14 +436,21 @@ function inspectClauseSafety(rawClause, { classify = null, status = "final" } = 
   if (boundary.unclosedQuote) {
     return { ok: false, blockedReason: "unclosed_quote", clause: cleaned, boundary, route: null };
   }
-  if (NEGATION_CLAUSE_RX.test(cleaned)) {
-    return { ok: false, blockedReason: "negated", clause: cleaned, boundary, route: null };
+  const unquoted = stripQuotedSpans(cleaned);
+  if (NEGATION_CLAUSE_RX.test(unquoted)) {
+    return { ok: false, blockedReason: "negated", holdsForClarification: true, clause: cleaned, boundary, route: null };
   }
-  if (HYPOTHETICAL_CLAUSE_RX.test(cleaned)) {
-    return { ok: false, blockedReason: "hypothetical", clause: cleaned, boundary, route: null };
+  if (QUESTION_OR_META_CLAUSE_RX.test(unquoted)) {
+    return { ok: false, blockedReason: "question_or_meta", holdsForClarification: true, clause: cleaned, boundary, route: null };
   }
-  if (QUESTION_OR_META_CLAUSE_RX.test(cleaned)) {
-    return { ok: false, blockedReason: "question_or_meta", clause: cleaned, boundary, route: null };
+  if (HYPOTHETICAL_CLAUSE_RX.test(unquoted)) {
+    return { ok: false, blockedReason: "hypothetical", holdsForClarification: true, clause: cleaned, boundary, route: null };
+  }
+  if (CONDITIONAL_CLAUSE_RX.test(unquoted)) {
+    return { ok: false, blockedReason: "conditional", holdsForClarification: true, clause: cleaned, boundary, route: null };
+  }
+  if (ALTERNATIVE_CLAUSE_RX.test(unquoted)) {
+    return { ok: false, blockedReason: "ambiguous_alternative", holdsForClarification: true, clause: cleaned, boundary, route: null };
   }
   if (boundary.trailingConnector || boundary.trailingHesitation || boundary.incompleteStub) {
     return { ok: false, blockedReason: "incomplete", clause: cleaned, boundary, route: null };
@@ -597,7 +616,8 @@ class InstructionStreamProcessor {
     this.crossDedupWindowMs = crossDedupWindowMs;
     this.now = now;
     this.requests = new Map(); // requestId -> state
-    this.recentDispatches = []; // { normalizedKey, source, timestampMs, result }
+    this.recentDispatches = []; // { normalizedKey, source, timestampMs, result, inFlightPromise }
+    this._invalidationEpoch = 0;
   }
 
   _pruneRequests() {
@@ -613,6 +633,38 @@ class InstructionStreamProcessor {
   }
 
   /**
+   * Atomically reserve an in-flight dispatch from `source` (e.g. "antigravity_hook") BEFORE awaiting
+   * execution so a concurrent follow-up MCP tool call coalesces onto the same in-flight execution.
+   */
+  reserveDispatch({ command, source = "bridge" } = {}) {
+    const normalizedKey = normalizeClauseKey(command);
+    if (!normalizedKey) return null;
+    this._pruneRequests();
+    const entry = {
+      normalizedKey,
+      source,
+      timestampMs: this.now(),
+      inFlight: true,
+      promise: null,
+      result: null,
+      resolvePromise: null,
+    };
+    entry.promise = new Promise((resolve) => {
+      entry.resolvePromise = resolve;
+    });
+    this.recentDispatches.push(entry);
+    return {
+      entry,
+      complete: (result) => {
+        entry.inFlight = false;
+        entry.timestampMs = this.now();
+        entry.result = result;
+        if (entry.resolvePromise) entry.resolvePromise(result);
+      },
+    };
+  }
+
+  /**
    * Record a completed dispatch from `source` (e.g. "antigravity_hook") so a redundant follow-up
    * MCP tool call for the exact same deterministic command within the hook window does not double-run.
    */
@@ -624,12 +676,14 @@ class InstructionStreamProcessor {
       normalizedKey,
       source,
       timestampMs: this.now(),
+      inFlight: false,
+      promise: null,
       result,
     });
   }
 
   /**
-   * Check if `antigravity_hook` already executed this exact command moments ago.
+   * Check if `antigravity_hook` is currently executing or just executed this exact command moments ago.
    */
   findRecentHookDispatch(command) {
     const normalizedKey = normalizeClauseKey(command);
@@ -637,7 +691,7 @@ class InstructionStreamProcessor {
     const nowMs = this.now();
     for (let i = this.recentDispatches.length - 1; i >= 0; i--) {
       const entry = this.recentDispatches[i];
-      if (nowMs - entry.timestampMs > this.crossDedupWindowMs) break;
+      if (!entry.inFlight && nowMs - entry.timestampMs > this.crossDedupWindowMs) break;
       if (entry.source === "antigravity_hook" && entry.normalizedKey === normalizedKey) {
         return entry;
       }
@@ -649,6 +703,7 @@ class InstructionStreamProcessor {
    * Invalidate all active/pending request states (called on Escx2, stop, or live redirection).
    */
   invalidateAll(reason = "cancelled") {
+    this._invalidationEpoch += 1;
     let invalidated = 0;
     for (const st of this.requests.values()) {
       if (!st.completed && !st.cancelled) {
@@ -657,11 +712,15 @@ class InstructionStreamProcessor {
         invalidated++;
       }
     }
+    this.recentDispatches = [];
     return invalidated;
   }
 
   /**
    * Process a streaming `partial` or `final` instruction event.
+   * Atomically reserves each logical clause BEFORE the first `await` so concurrent
+   * partial/final revisions coalesce to exactly 1 dispatch, and rejects late revisions
+   * after invalidation, stop, or completion.
    */
   async ingest(
     rawEvent,
@@ -674,6 +733,7 @@ class InstructionStreamProcessor {
   ) {
     const event = normalizeInstructionEvent(rawEvent);
     this._pruneRequests();
+    const capturedEpoch = this._invalidationEpoch;
 
     let state = this.requests.get(event.requestId);
     if (!state) {
@@ -682,16 +742,38 @@ class InstructionStreamProcessor {
         requestId: event.requestId,
         source: event.source,
         lastRevision: 0,
+        lastStatus: null,
+        inFlightClauses: new Map(), // `${index}:${normalizedKey}` -> slot
         executedClauses: [], // { index, normalizedKey, command, result, early }
         cancelled: false,
+        cancelReason: null,
         completed: false,
         createdAt: event.timestampMs,
       };
       this.requests.set(event.requestId, state);
     }
 
-    // Reject out-of-order stale revisions
-    if (event.revision < state.lastRevision) {
+    // Immediately reject any late partial or final revision for a cancelled/invalidated or completed request!
+    if (state.cancelled || state.completed) {
+      return {
+        ok: false,
+        cancelled: Boolean(state.cancelled),
+        completed: Boolean(state.completed),
+        cancelReason: state.cancelReason || undefined,
+        ignored: true,
+        event,
+        executed: [],
+        skippedAlreadyExecuted: [],
+        deferred: [],
+        blocked: [],
+      };
+    }
+
+    // Reject out-of-order stale revisions (or duplicate final revision)
+    if (
+      event.revision < state.lastRevision ||
+      (event.revision === state.lastRevision && state.lastStatus === "final")
+    ) {
       return {
         ok: false,
         staleRevision: true,
@@ -700,9 +782,18 @@ class InstructionStreamProcessor {
         executed: [],
         skippedAlreadyExecuted: [],
         deferred: [],
+        blocked: [],
       };
     }
     state.lastRevision = event.revision;
+    if (event.status === "final") {
+      state.lastStatus = "final";
+    } else if (!state.lastStatus) {
+      state.lastStatus = "partial";
+    }
+
+    const isInvalidated = () =>
+      Boolean(state.cancelled || this._invalidationEpoch !== capturedEpoch);
 
     const boundary = analyzeInstructionBoundary(event.rawText, {
       status: event.status,
@@ -714,6 +805,13 @@ class InstructionStreamProcessor {
     if (topCorrection && event.status === "final") {
       state.completed = true;
       if (topCorrection.kind === "correction_stop") {
+        // Invalidate other pending streams as well
+        for (const [id, st] of this.requests.entries()) {
+          if (id !== event.requestId && !st.completed) {
+            st.cancelled = true;
+            st.cancelReason = "correction_stop";
+          }
+        }
         const cancelledInfo = typeof onCancelPending === "function" ? await onCancelPending(topCorrection) : { cancelledPending: 0 };
         return {
           ok: true,
@@ -724,6 +822,7 @@ class InstructionStreamProcessor {
           executed: [],
           skippedAlreadyExecuted: [],
           deferred: [],
+          blocked: [],
         };
       }
       if (topCorrection.kind === "correction_undo") {
@@ -736,14 +835,42 @@ class InstructionStreamProcessor {
           executed: [],
           skippedAlreadyExecuted: [],
           deferred: [],
+          blocked: [],
         };
       }
       if (topCorrection.kind === "correction_replace") {
+        for (const [id, st] of this.requests.entries()) {
+          if (id !== event.requestId && !st.completed) {
+            st.cancelled = true;
+            st.cancelReason = "correction_replace";
+          }
+        }
         const cancelledInfo = typeof onCancelPending === "function" ? await onCancelPending(topCorrection) : { cancelledPending: 0 };
-        // If an early clause in THIS request was reversible and user replaced it, attempt undo first
+        if (isInvalidated()) {
+          return { ok: false, cancelled: true, ignored: true, event, executed: [], skippedAlreadyExecuted: [], deferred: [], blocked: [] };
+        }
         let undoneEarly = null;
         if (state.executedClauses.length > 0 && typeof onUndoReversible === "function") {
           undoneEarly = await onUndoReversible({ onlyIfRecentMs: 10_000 }).catch(() => null);
+        }
+        if (isInvalidated()) {
+          return { ok: false, cancelled: true, ignored: true, event, executed: [], skippedAlreadyExecuted: [], deferred: [], blocked: [] };
+        }
+        // Validate replacement clause safety before executing!
+        const repSafety = inspectClauseSafety(topCorrection.replacementCommand, { classify, status: "final" });
+        if (!repSafety.ok) {
+          return {
+            ok: false,
+            event,
+            boundary,
+            correction: topCorrection,
+            ...cancelledInfo,
+            executed: [],
+            skippedAlreadyExecuted: [],
+            deferred: [],
+            blocked: [{ index: 0, command: topCorrection.replacementCommand, reason: repSafety.blockedReason }],
+            reply: `Held replacement for clarification (${repSafety.blockedReason}).`,
+          };
         }
         const repRes =
           typeof executeCommand === "function"
@@ -759,6 +886,7 @@ class InstructionStreamProcessor {
           executed: [{ command: topCorrection.replacementCommand, result: repRes, redirected: true }],
           skippedAlreadyExecuted: [],
           deferred: [],
+          blocked: [],
           reply: repRes && repRes.reply ? repRes.reply : "Redirected command.",
         };
       }
@@ -774,10 +902,10 @@ class InstructionStreamProcessor {
     const deferred = [];
     const blocked = [];
 
-    // Detect mid-stream prefix revision: if an already-executed prefix clause changed into a different clause
-    for (let i = 0; i < state.executedClauses.length; i++) {
-      const prev = state.executedClauses[i];
-      const cur = decomposed.clauses[i];
+    // Detect mid-stream prefix revision against already-reserved or executed clauses
+    const reservedEntries = Array.from(state.inFlightClauses.values());
+    for (const prev of reservedEntries) {
+      const cur = decomposed.clauses[prev.index];
       if (cur && cur.normalizedKey && cur.normalizedKey !== prev.normalizedKey) {
         if (typeof onCancelPending === "function") {
           await onCancelPending({ kind: "prefix_revised", previous: prev.command, next: cur.text });
@@ -785,24 +913,119 @@ class InstructionStreamProcessor {
       }
     }
 
-    for (const clause of decomposed.clauses) {
-      const already = state.executedClauses.find(
-        (e) => e.index === clause.index && e.normalizedKey === clause.normalizedKey
-      );
-      if (already) {
+    const dispatchSlotAtomically = async (clause, { early }) => {
+      const slotKey = `${clause.index}:${clause.normalizedKey}`;
+      // Synchronous pre-await check & reservation: guarantees at most ONE dispatch across overlapping partial/final calls!
+      const existing = state.inFlightClauses.get(slotKey);
+      if (existing) {
+        const prevRes = existing.settled ? existing.result : await existing.promise;
         skippedAlreadyExecuted.push({
           index: clause.index,
           command: clause.text,
-          previousResult: already.result,
+          coalescedInFlight: !existing.settled,
+          previousResult: prevRes,
+        });
+        return { coalesced: true, result: prevRes };
+      }
+
+      const slot = {
+        index: clause.index,
+        normalizedKey: clause.normalizedKey,
+        command: clause.text,
+        early,
+        settled: false,
+        result: null,
+        promise: null,
+      };
+      // Reserve synchronously BEFORE invoking async executeCommand!
+      state.inFlightClauses.set(slotKey, slot);
+      slot.promise = (async () => {
+        if (isInvalidated()) {
+          return { ok: false, cancelled: true, error: "cancelled" };
+        }
+        if (typeof executeCommand !== "function") {
+          return { ok: true, simulated: true };
+        }
+        return executeCommand(clause.text, {
+          fromStream: true,
+          early,
+          sequentialChain: decomposed.hasSequentialDependency,
+          clauseIndex: clause.index,
+          event,
+        });
+      })();
+
+      const res = await slot.promise;
+      slot.settled = true;
+      slot.result = res;
+
+      if (!state.executedClauses.some((e) => e.index === clause.index && e.normalizedKey === clause.normalizedKey)) {
+        state.executedClauses.push({
+          index: clause.index,
+          normalizedKey: clause.normalizedKey,
+          command: clause.text,
+          early,
+          result: res,
+        });
+      }
+      if (!isInvalidated() || !(res && res.cancelled)) {
+        executed.push({
+          index: clause.index,
+          normalizedKey: clause.normalizedKey,
+          command: clause.text,
+          early,
+          result: res,
+        });
+      }
+      return { coalesced: false, result: res };
+    };
+
+    for (const clause of decomposed.clauses) {
+      if (isInvalidated()) {
+        deferred.push({ index: clause.index, command: clause.text, reason: "request_cancelled" });
+        continue;
+      }
+
+      const slotKey = `${clause.index}:${clause.normalizedKey}`;
+      if (state.inFlightClauses.has(slotKey)) {
+        const existing = state.inFlightClauses.get(slotKey);
+        const prevRes = existing.settled ? existing.result : await existing.promise;
+        skippedAlreadyExecuted.push({
+          index: clause.index,
+          command: clause.text,
+          coalescedInFlight: !existing.settled,
+          previousResult: prevRes,
         });
         continue;
       }
 
       if (!clause.safety.ok) {
-        if (event.status === "partial" && (clause.safety.blockedReason === "incomplete" || clause.safety.blockedReason === "clipped" || clause.safety.blockedReason === "unclosed_quote")) {
+        if (
+          event.status === "partial" &&
+          (clause.safety.blockedReason === "incomplete" ||
+            clause.safety.blockedReason === "clipped" ||
+            clause.safety.blockedReason === "unclosed_quote")
+        ) {
           deferred.push({ index: clause.index, command: clause.raw, reason: clause.safety.blockedReason });
         } else {
-          blocked.push({ index: clause.index, command: clause.raw, reason: clause.safety.blockedReason });
+          blocked.push({
+            index: clause.index,
+            command: clause.raw,
+            reason: clause.safety.blockedReason,
+            holdsForClarification: Boolean(clause.safety.holdsForClarification),
+          });
+        }
+        // If an earlier clause in a compound request is ambiguous/negated/conditional, do not blindly run dependent later clauses!
+        if (decomposed.hasSequentialDependency && clause.safety.holdsForClarification) {
+          for (let rem = clause.index + 1; rem < decomposed.clauses.length; rem++) {
+            blocked.push({
+              index: rem,
+              command: decomposed.clauses[rem].raw,
+              reason: "prerequisite_held_for_clarification",
+              holdsForClarification: true,
+            });
+          }
+          break;
         }
         continue;
       }
@@ -810,20 +1033,8 @@ class InstructionStreamProcessor {
       if (event.status === "partial") {
         // Only closed, low-risk prefix clauses execute early during partial speech/typing.
         const isClosedPrefix = clause.index < decomposed.clauses.length - 1 && clause.boundaryClosed;
-        if (isClosedPrefix && isEarlyExecutableClause(clause)) {
-          const res =
-            typeof executeCommand === "function"
-              ? await executeCommand(clause.text, { fromStream: true, early: true, event })
-              : { ok: true, simulated: true };
-          const rec = {
-            index: clause.index,
-            normalizedKey: clause.normalizedKey,
-            command: clause.text,
-            early: true,
-            result: res,
-          };
-          state.executedClauses.push(rec);
-          executed.push(rec);
+        if (isClosedPrefix && isEarlyExecutableClause(clause) && !isInvalidated()) {
+          await dispatchSlotAtomically(clause, { early: true });
         } else {
           deferred.push({
             index: clause.index,
@@ -835,29 +1046,16 @@ class InstructionStreamProcessor {
       }
 
       // status === "final": execute remaining safe clauses in order
-      if (state.cancelled) {
+      if (isInvalidated()) {
         deferred.push({ index: clause.index, command: clause.text, reason: "request_cancelled" });
         continue;
       }
-      const res =
-        typeof executeCommand === "function"
-          ? await executeCommand(clause.text, {
-              fromStream: true,
-              early: false,
-              sequentialChain: decomposed.hasSequentialDependency,
-              clauseIndex: clause.index,
-              event,
-            })
-          : { ok: true, simulated: true };
-      const rec = {
-        index: clause.index,
-        normalizedKey: clause.normalizedKey,
-        command: clause.text,
-        early: false,
-        result: res,
-      };
-      state.executedClauses.push(rec);
-      executed.push(rec);
+
+      const { result: res } = await dispatchSlotAtomically(clause, { early: false });
+
+      if (isInvalidated()) {
+        break;
+      }
 
       // If a sequential prerequisite failed (e.g. "Open NonExistentApp and type hello"), do NOT type into the wrong window!
       if (decomposed.hasSequentialDependency && (!res || !res.ok)) {
@@ -872,17 +1070,19 @@ class InstructionStreamProcessor {
       }
     }
 
-    if (event.status === "final") {
+    if (event.status === "final" && !state.cancelled) {
       state.completed = true;
     }
 
     const allOk =
+      !isInvalidated() &&
       blocked.length === 0 &&
       executed.every((e) => e.result && e.result.ok) &&
       (event.status === "partial" || executed.length > 0 || skippedAlreadyExecuted.length > 0);
 
     return {
       ok: Boolean(allOk),
+      cancelled: isInvalidated() || undefined,
       event,
       boundary,
       isCompound: decomposed.isCompound,
@@ -893,7 +1093,7 @@ class InstructionStreamProcessor {
       blocked,
       reply:
         executed.map((e) => (e.result && e.result.reply) || e.command).filter(Boolean).join(" -> ") ||
-        (skippedAlreadyExecuted.length ? "Completed from early execution." : blocked[0] ? `Skipped (${blocked[0].reason}).` : "Buffered partial input."),
+        (skippedAlreadyExecuted.length ? "Completed from early execution." : blocked[0] ? `Held (${blocked[0].reason}).` : "Buffered partial input."),
     };
   }
 }

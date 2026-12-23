@@ -283,6 +283,26 @@ class UiaClient {
     return this.request("focused", { selfPid }, 800);
   }
 
+  setFocusedValue({ text = "", expectedHwnd = 0, expectedId = "", selfPid = process.pid } = {}) {
+    const payload = {
+      text: String(text ?? ""),
+      selfPid,
+    };
+    if (expectedHwnd) payload.expectedHwnd = Number(expectedHwnd);
+    if (expectedId) payload.expectedId = String(expectedId);
+    return this.request("set_focused_value", payload, 1200);
+  }
+
+  takeover({ mode = "probe", kbdFlags = 0, mouseFlags = 0, extraInfo = 0 } = {}) {
+    const payload = { mode: String(mode || "probe") };
+    if (mode === "classify_flags") {
+      payload.kbdFlags = Number(kbdFlags) || 0;
+      payload.mouseFlags = Number(mouseFlags) || 0;
+      payload.extraInfo = Number(extraInfo) || 0;
+    }
+    return this.request("takeover", payload, 800);
+  }
+
   hit({ selfPid = process.pid, x, y }) {
     return this.request("hit", { selfPid, x: Math.round(x), y: Math.round(y) }, 800);
   }

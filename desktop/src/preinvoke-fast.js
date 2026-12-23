@@ -341,32 +341,55 @@ class PreInvokeCoordinator {
       return {};
     }
 
+    let reservation = null;
+    const clauseReservations = [];
+    if (streamProcessor && typeof streamProcessor.reserveDispatch === "function") {
+      reservation = streamProcessor.reserveDispatch({
+        command: selected.command,
+        source: "antigravity_hook",
+      });
+      if (selected.route && Array.isArray(selected.route.clauses)) {
+        for (const subCmd of selected.route.clauses) {
+          const r = streamProcessor.reserveDispatch({
+            command: subCmd,
+            source: "antigravity_hook",
+          });
+          if (r) clauseReservations.push(r);
+        }
+      }
+    }
+
     let res;
     try {
       res = await executeDo({ command: selected.command, fromHook: true });
     } catch {
+      if (reservation) reservation.complete({ ok: false, error: "hook_exception" });
+      for (const cr of clauseReservations) cr.complete({ ok: false, error: "hook_exception" });
       return {};
     }
-    if (!res || typeof res !== "object") return {};
+    if (!res || typeof res !== "object") {
+      if (reservation) reservation.complete({ ok: false });
+      for (const cr of clauseReservations) cr.complete({ ok: false });
+      return {};
+    }
+
+    if (reservation) reservation.complete(res);
+    for (const cr of clauseReservations) cr.complete(res);
 
     // If a named UIA click missed locally and fell through to L4 Vision, let the normal agent flow handle it cleanly.
     if (res.lane === "L4" && !res.ok) return {};
 
-    if (streamProcessor && typeof streamProcessor.recordDispatch === "function" && res.ok) {
+    if (
+      !reservation &&
+      streamProcessor &&
+      typeof streamProcessor.recordDispatch === "function" &&
+      res.ok
+    ) {
       streamProcessor.recordDispatch({
         command: selected.command,
         source: "antigravity_hook",
         result: res,
       });
-      if (selected.route && Array.isArray(selected.route.clauses)) {
-        for (const subCmd of selected.route.clauses) {
-          streamProcessor.recordDispatch({
-            command: subCmd,
-            source: "antigravity_hook",
-            result: res,
-          });
-        }
-      }
     }
 
     const totalMs = Math.max(1, Math.round(performance.now() - t0));

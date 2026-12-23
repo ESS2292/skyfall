@@ -172,15 +172,17 @@ class AppTaskQueue {
     taskTimeoutMs = 45000,
     dedupTtlMs = 2500,
     onTimeout = null,
+    isolateWorker = null,
   } = {}) {
     this.maxQueuePerLock = Math.max(1, Math.min(1024, Number(maxQueuePerLock) || 12));
     this.maxTotalQueued =
       maxTotalQueued !== null && maxTotalQueued !== undefined && Number(maxTotalQueued) > 0
         ? Math.max(1, Math.floor(Number(maxTotalQueued)))
         : this.maxQueuePerLock * 32;
-    this.taskTimeoutMs = Math.max(50, Number(taskTimeoutMs) || 45000);
+    this.taskTimeoutMs = Math.max(10, Number(taskTimeoutMs) || 45000);
     this.dedupTtlMs = Math.max(0, Number(dedupTtlMs) || 2500);
     this.onTimeout = typeof onTimeout === "function" ? onTimeout : null;
+    this.isolateWorker = typeof isolateWorker === "function" ? isolateWorker : null;
     this.nextTaskId = 1;
     this.locks = new Map(); // lockKey -> { active: task | null, pending: task[] }
     this.pendingMulti = []; // multi-lock tasks waiting for all lockKeys to be free
@@ -232,6 +234,7 @@ class AppTaskQueue {
     deadlineMs = null,
     token = null,
     idempotencyKey = null,
+    isolateWorker = null,
     fn,
   }) {
     if (typeof fn !== "function") {
@@ -324,7 +327,7 @@ class AppTaskQueue {
       return Boolean(b.active || b.pending.length > 0);
     }) || this.pendingMulti.length > 0;
     const effectiveTimeoutMs =
-      timeoutMs !== null && timeoutMs !== undefined ? Math.max(25, Number(timeoutMs)) : this.taskTimeoutMs;
+      timeoutMs !== null && timeoutMs !== undefined ? Math.max(5, Number(timeoutMs)) : this.taskTimeoutMs;
 
     const runPromise = new Promise((resolve, reject) => {
       const task = {
@@ -335,20 +338,46 @@ class AppTaskQueue {
         enqueuedAt,
         startedAt: null,
         deadlineAt: effectiveDeadline,
+        deadlineTimer: null,
         token,
         unsubscribeToken: null,
         wasQueued,
         cancelled: false,
+        drainingAfterTimeout: false,
+        isolateWorker: typeof isolateWorker === "function" ? isolateWorker : null,
         timeoutMs: effectiveTimeoutMs,
         fn,
         resolve,
         reject,
       };
 
+      if (effectiveDeadline !== null) {
+        const waitLeft = Math.max(1, effectiveDeadline - enqueuedAt);
+        task.deadlineTimer = setTimeout(() => {
+          task.deadlineTimer = null;
+          if (!task.startedAt && !task.cancelled) {
+            task.cancelled = true;
+            this._removePendingTask(task);
+            task.resolve({
+              ok: false,
+              error: "deadline_exceeded",
+              lockKey: primaryKey,
+              lockKeys: keys,
+              reply: `Skipped "${task.command}" because its deadline expired while waiting for ${keys.join(", ")}.`,
+            });
+          }
+        }, waitLeft);
+        if (typeof task.deadlineTimer.unref === "function") task.deadlineTimer.unref();
+      }
+
       if (token && typeof token.onCancel === "function") {
         task.unsubscribeToken = token.onCancel((reason) => {
           if (!task.startedAt && !task.cancelled) {
             task.cancelled = true;
+            if (task.deadlineTimer) {
+              clearTimeout(task.deadlineTimer);
+              task.deadlineTimer = null;
+            }
             this.cancelledCount++;
             this._removePendingTask(task);
             task.resolve({
@@ -425,6 +454,10 @@ class AppTaskQueue {
   }
 
   async _executeTaskOnLocks(next) {
+    if (next.deadlineTimer) {
+      clearTimeout(next.deadlineTimer);
+      next.deadlineTimer = null;
+    }
     if (next.unsubscribeToken) {
       try { next.unsubscribeToken(); } catch {}
       next.unsubscribeToken = null;
@@ -452,42 +485,80 @@ class AppTaskQueue {
     next.startedAt = now;
     const waitedMs = Math.max(0, next.startedAt - next.enqueuedAt);
     const remainingToDeadline =
-      next.deadlineAt !== null ? Math.max(15, next.deadlineAt - now) : next.timeoutMs;
+      next.deadlineAt !== null ? Math.max(5, next.deadlineAt - now) : next.timeoutMs;
     const effectiveWaitMs = Math.min(next.timeoutMs, remainingToDeadline);
 
+    // Linked per-task cancellation token so cooperative workers abort on timeout or parent cancel.
+    const taskToken = createCancellationToken();
+    let unsubParent = null;
+    if (next.token) {
+      if (next.token.cancelled) taskToken.cancel(next.token.reason || "cancelled");
+      else if (typeof next.token.onCancel === "function") {
+        unsubParent = next.token.onCancel((r) => taskToken.cancel(r || "cancelled"));
+      }
+    }
+
     let timer = null;
+    let workerSettled = false;
+    let timedOut = false;
+    let locksReleased = false;
+    const safeRelease = () => {
+      if (locksReleased) return;
+      locksReleased = true;
+      if (unsubParent) {
+        try { unsubParent(); } catch {}
+        unsubParent = null;
+      }
+      this._releaseLocks(next);
+    };
+
     try {
-      const execPromise = Promise.resolve().then(() =>
-        next.fn({
-          taskId: next.id,
-          lockKey: next.lockKey,
-          lockKeys: next.lockKeys,
-          queued: next.wasQueued,
-          waitedMs,
-          token: next.token,
-        })
-      );
+      const execPromise = Promise.resolve()
+        .then(() =>
+          next.fn({
+            taskId: next.id,
+            lockKey: next.lockKey,
+            lockKeys: next.lockKeys,
+            queued: next.wasQueued,
+            waitedMs,
+            token: taskToken,
+          })
+        )
+        .finally(() => {
+          workerSettled = true;
+          next.drainingAfterTimeout = false;
+          if (timedOut) {
+            safeRelease();
+          }
+        });
       execPromise.catch(() => {});
 
       const timeoutPromise = new Promise((resolve) => {
         timer = setTimeout(() => {
+          timedOut = true;
+          next.drainingAfterTimeout = !workerSettled;
+          const isDeadline = next.deadlineAt !== null && Date.now() >= next.deadlineAt;
+          const errCode = isDeadline ? "deadline_exceeded" : "task_timeout";
+          taskToken.cancel(errCode);
           this.timeoutCount++;
           if (this.onTimeout) {
             try {
               this.onTimeout({
                 taskId: next.id,
                 lockKey: next.lockKey,
+                lockKeys: next.lockKeys,
                 command: next.command,
                 timeoutMs: effectiveWaitMs,
+                workerStillActive: !workerSettled,
               });
             } catch {}
           }
           resolve({
             __skyfallTaskTimedOut: true,
             ok: false,
-            error: next.deadlineAt !== null && Date.now() >= next.deadlineAt ? "deadline_exceeded" : "task_timeout",
+            error: errCode,
             lockKey: next.lockKey,
-            reply: `Command timed out after ${effectiveWaitMs} ms and released ${next.lockKeys.join(", ")} safely.`,
+            reply: `Command timed out after ${effectiveWaitMs} ms; holding ${next.lockKeys.join(", ")} until active worker stops or is isolated.`,
           });
         }, effectiveWaitMs);
         if (typeof timer.unref === "function") timer.unref();
@@ -500,6 +571,27 @@ class AppTaskQueue {
       }
 
       if (result && result.__skyfallTaskTimedOut) {
+        const isolateFn = next.isolateWorker || this.isolateWorker;
+        let isolated = false;
+        if (!workerSettled && typeof isolateFn === "function") {
+          try {
+            const iso = await Promise.resolve(
+              isolateFn({
+                taskId: next.id,
+                lockKey: next.lockKey,
+                lockKeys: next.lockKeys,
+                command: next.command,
+              })
+            );
+            isolated = Boolean(iso && iso.isolated === true);
+          } catch {
+            isolated = false;
+          }
+        }
+        if (workerSettled || isolated) {
+          next.drainingAfterTimeout = false;
+          safeRelease();
+        }
         const { __skyfallTaskTimedOut, ...cleanTimeout } = result;
         next.resolve({
           ...cleanTimeout,
@@ -510,6 +602,8 @@ class AppTaskQueue {
             queued: next.wasQueued,
             waitedMs,
             timedOut: true,
+            workerIsolated: Boolean(workerSettled || isolated),
+            lockRetainedUntilStop: !workerSettled && !isolated,
           },
         });
       } else {
@@ -537,8 +631,26 @@ class AppTaskQueue {
       next.reject(err);
     } finally {
       if (timer) clearTimeout(timer);
-      this._releaseLocks(next);
+      // CRITICAL (Upgrade 13): Never release conflicting resource locks while a timed-out writer is still active!
+      if (!timedOut || workerSettled) {
+        safeRelease();
+      }
     }
+  }
+
+  /**
+   * Explicitly mark a timed-out/quarantined lock's external worker as safely isolated
+   * (e.g. after killing/restarting an external helper process) and pump waiting tasks.
+   */
+  markWorkerIsolated(lockKey) {
+    const bucket = this.locks.get(String(lockKey || ""));
+    if (!bucket || !bucket.active || !bucket.active.drainingAfterTimeout) {
+      return { ok: false, isolated: false };
+    }
+    const stuckTask = bucket.active;
+    stuckTask.drainingAfterTimeout = false;
+    this._releaseLocks(stuckTask);
+    return { ok: true, isolated: true, taskId: stuckTask.id };
   }
 
   _releaseLocks(task) {

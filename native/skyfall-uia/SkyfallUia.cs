@@ -118,6 +118,57 @@ namespace SkyfallUia
         [DllImport("gdi32.dll")]
         internal static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
 
+        internal delegate IntPtr LowLevelInputProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern IntPtr SetWindowsHookEx(int idHook, LowLevelInputProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        internal static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        internal static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        internal static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         internal struct POINT
         {
@@ -149,6 +200,218 @@ namespace SkyfallUia
         private static OcrEngine _ocrEngine = null;
         private static bool _ocrInitTried = false;
         private static ImageCodecInfo _jpegCodec = null;
+
+        // Low-level OS physical input monitor (WH_KEYBOARD_LL=13, WH_MOUSE_LL=14)
+        // Distinguishes synthetic SendInput (LLKHF_INJECTED=0x10 / LLMHF_INJECTED=0x01 / SKYFALL_SIG=0x534B5946)
+        // from genuine hardware input without ever storing keycodes.
+        private const ulong SkyfallInputSignature = 0x534B5946UL;
+        private static readonly object _hookLock = new object();
+        private static Thread _hookThread = null;
+        private static uint _hookThreadId = 0;
+        private static volatile bool _hookArmed = false;
+        private static long _physSeq = 0;
+        private static long _synthIgnoredSeq = 0;
+        private static string _lastPhysKind = "";
+        private static long _lastPhysAtMs = 0;
+        private static int _lastPhysX = 0;
+        private static int _lastPhysY = 0;
+        private static NativeWin32.LowLevelInputProc _kbdProcDelegate;
+        private static NativeWin32.LowLevelInputProc _mouseProcDelegate;
+
+        private static bool IsPhysicalKeyboardEvent(uint flags, ulong extraInfo)
+        {
+            const uint LLKHF_INJECTED = 0x10;
+            const uint LLKHF_LOWER_IL_INJECTED = 0x02;
+            if ((flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0) return false;
+            if (extraInfo == SkyfallInputSignature) return false;
+            return true;
+        }
+
+        private static bool IsPhysicalMouseEvent(uint flags, ulong extraInfo)
+        {
+            const uint LLMHF_INJECTED = 0x01;
+            const uint LLMHF_LOWER_IL_INJECTED = 0x02;
+            if ((flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0) return false;
+            if (extraInfo == SkyfallInputSignature) return false;
+            return true;
+        }
+
+        private static IntPtr LowLevelKbdCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _hookArmed)
+            {
+                try
+                {
+                    int msg = wParam.ToInt32();
+                    // WM_KEYDOWN=0x0100, WM_SYSKEYDOWN=0x0104
+                    if (msg == 0x0100 || msg == 0x0104)
+                    {
+                        var info = (NativeWin32.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeWin32.KBDLLHOOKSTRUCT));
+                        if (IsPhysicalKeyboardEvent(info.flags, info.dwExtraInfo.ToUInt64()))
+                        {
+                            // Never store vkCode (zero keylogging); only note modifier vs key tap
+                            bool isMod = info.vkCode == 0x10 || info.vkCode == 0x11 || info.vkCode == 0x12 ||
+                                         info.vkCode == 0x5B || info.vkCode == 0x5C ||
+                                         (info.vkCode >= 0xA0 && info.vkCode <= 0xA5);
+                            _lastPhysKind = isMod ? "physical_modifier" : "physical_keyboard";
+                            _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Increment(ref _physSeq);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _synthIgnoredSeq);
+                        }
+                    }
+                }
+                catch { }
+            }
+            return NativeWin32.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+        }
+
+        private static IntPtr LowLevelMouseCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _hookArmed)
+            {
+                try
+                {
+                    int msg = wParam.ToInt32();
+                    var info = (NativeWin32.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeWin32.MSLLHOOKSTRUCT));
+                    if (IsPhysicalMouseEvent(info.flags, info.dwExtraInfo.ToUInt64()))
+                    {
+                        // Clicks: WM_LBUTTONDOWN=0x0201, WM_RBUTTONDOWN=0x0204, WM_MBUTTONDOWN=0x0207
+                        if (msg == 0x0201 || msg == 0x0204 || msg == 0x0207)
+                        {
+                            _lastPhysKind = "physical_mouse_click";
+                            _lastPhysX = info.pt.X;
+                            _lastPhysY = info.pt.Y;
+                            _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Increment(ref _physSeq);
+                        }
+                        else if (msg == 0x020A || msg == 0x020E)
+                        {
+                            _lastPhysKind = "physical_mouse_wheel";
+                            _lastPhysX = info.pt.X;
+                            _lastPhysY = info.pt.Y;
+                            _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Increment(ref _physSeq);
+                        }
+                        else if (msg == 0x0200)
+                        {
+                            _lastPhysX = info.pt.X;
+                            _lastPhysY = info.pt.Y;
+                            if (string.IsNullOrEmpty(_lastPhysKind)) _lastPhysKind = "physical_mouse_move";
+                            _lastPhysAtMs = _procClock.ElapsedMilliseconds;
+                            Interlocked.Increment(ref _physSeq);
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref _synthIgnoredSeq);
+                    }
+                }
+                catch { }
+            }
+            return NativeWin32.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+        }
+
+        private static void EnsurePhysicalHookStarted()
+        {
+            lock (_hookLock)
+            {
+                if (_hookThread != null && _hookThread.IsAlive) return;
+                var ready = new ManualResetEventSlim(false);
+                _hookThread = new Thread(() =>
+                {
+                    _hookThreadId = NativeWin32.GetCurrentThreadId();
+                    _kbdProcDelegate = new NativeWin32.LowLevelInputProc(LowLevelKbdCallback);
+                    _mouseProcDelegate = new NativeWin32.LowLevelInputProc(LowLevelMouseCallback);
+                    IntPtr hMod = NativeWin32.GetModuleHandle(null);
+                    IntPtr hKbd = NativeWin32.SetWindowsHookEx(13 /* WH_KEYBOARD_LL */, _kbdProcDelegate, hMod, 0);
+                    IntPtr hMouse = NativeWin32.SetWindowsHookEx(14 /* WH_MOUSE_LL */, _mouseProcDelegate, hMod, 0);
+                    ready.Set();
+                    try
+                    {
+                        NativeWin32.MSG msg;
+                        while (NativeWin32.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                        {
+                            if (msg.message == 0x0012 /* WM_QUIT */) break;
+                        }
+                    }
+                    finally
+                    {
+                        if (hKbd != IntPtr.Zero) NativeWin32.UnhookWindowsHookEx(hKbd);
+                        if (hMouse != IntPtr.Zero) NativeWin32.UnhookWindowsHookEx(hMouse);
+                    }
+                });
+                _hookThread.IsBackground = true;
+                _hookThread.Name = "SkyfallPhysicalInputMonitor";
+                _hookThread.Start();
+                ready.Wait(1000);
+            }
+        }
+
+        private static Dictionary<string, object> HandleTakeoverOp(Dictionary<string, object> req)
+        {
+            string mode = GetString(req, "mode");
+            if (mode == "arm")
+            {
+                EnsurePhysicalHookStarted();
+                _lastPhysKind = "";
+                NativeWin32.POINT pt;
+                if (NativeWin32.GetCursorPos(out pt))
+                {
+                    _lastPhysX = pt.X;
+                    _lastPhysY = pt.Y;
+                }
+                _hookArmed = true;
+                long baseline = Interlocked.Read(ref _physSeq);
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "armed", true },
+                    { "baselineSeq", baseline },
+                    { "syntheticIgnored", Interlocked.Read(ref _synthIgnoredSeq) },
+                    { "x", _lastPhysX },
+                    { "y", _lastPhysY }
+                };
+            }
+            if (mode == "disarm")
+            {
+                _hookArmed = false;
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "armed", false },
+                    { "physSeq", Interlocked.Read(ref _physSeq) },
+                    { "syntheticIgnored", Interlocked.Read(ref _synthIgnoredSeq) }
+                };
+            }
+            if (mode == "classify_flags")
+            {
+                uint kFlags = (uint)GetInt(req, "kbdFlags", 0);
+                uint mFlags = (uint)GetInt(req, "mouseFlags", 0);
+                ulong extra = (ulong)GetLong(req, "extraInfo", 0);
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "keyboardPhysical", IsPhysicalKeyboardEvent(kFlags, extra) },
+                    { "mousePhysical", IsPhysicalMouseEvent(mFlags, extra) }
+                };
+            }
+            long seq = Interlocked.Read(ref _physSeq);
+            long ageMs = _lastPhysAtMs > 0 ? Math.Max(0, _procClock.ElapsedMilliseconds - _lastPhysAtMs) : -1;
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "armed", _hookArmed },
+                { "physSeq", seq },
+                { "syntheticIgnored", Interlocked.Read(ref _synthIgnoredSeq) },
+                { "lastKind", _lastPhysKind ?? "" },
+                { "lastAgeMs", ageMs },
+                { "x", _lastPhysX },
+                { "y", _lastPhysY }
+            };
+        }
 
         private static ImageCodecInfo GetJpegCodec()
         {
@@ -285,6 +548,12 @@ namespace SkyfallUia
                                 break;
                             case "focused":
                                 resp = HandleFocused(req);
+                                break;
+                            case "set_focused_value":
+                                resp = HandleSetFocusedValue(req);
+                                break;
+                            case "takeover":
+                                resp = HandleTakeoverOp(req);
                                 break;
                             case "hit":
                                 resp = HandleHit(req);
@@ -1815,7 +2084,7 @@ namespace SkyfallUia
                     stream.Seek(0);
 
                     var decoder = AwaitWinRt(BitmapDecoder.CreateAsync(stream));
-                    using (var bmp = AwaitWinRt(decoder.GetSoftwareBitmapAsync()))
+                    using (var bmp = AwaitWinRt(decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Gray8, BitmapAlphaMode.Ignore)))
                     {
                         double imgW = Math.Max(1, bmp.PixelWidth);
                         double imgH = Math.Max(1, bmp.PixelHeight);
@@ -1824,6 +2093,7 @@ namespace SkyfallUia
 
                         var ocrRes = AwaitWinRt(engine.RecognizeAsync(bmp));
                         var allText = new StringBuilder();
+                        var lineRows = new List<Dictionary<string, object>>();
                         var scored = new List<KeyValuePair<int, Dictionary<string, object>>>();
 
                         foreach (var line in ocrRes.Lines)
@@ -1833,10 +2103,37 @@ namespace SkyfallUia
                             if (allText.Length > 0) allText.Append('\n');
                             allText.Append(lineText);
 
-                            if (!string.IsNullOrEmpty(query))
+                            var words = line.Words;
+                            if (words != null && words.Count > 0)
                             {
-                                var words = line.Words;
-                                if (words != null && words.Count > 0)
+                                double lMinX = double.MaxValue, lMinY = double.MaxValue, lMaxX = 0, lMaxY = 0;
+                                for (int wi = 0; wi < words.Count; wi++)
+                                {
+                                    var wr = words[wi].BoundingRect;
+                                    if (wr.X < lMinX) lMinX = wr.X;
+                                    if (wr.Y < lMinY) lMinY = wr.Y;
+                                    if (wr.X + wr.Width > lMaxX) lMaxX = wr.X + wr.Width;
+                                    if (wr.Y + wr.Height > lMaxY) lMaxY = wr.Y + wr.Height;
+                                }
+                                if (lMaxX > lMinX && lMaxY > lMinY)
+                                {
+                                    int lx = (int)Math.Round(originX + lMinX * scaleX);
+                                    int ly = (int)Math.Round(originY + lMinY * scaleY);
+                                    int lw = Math.Max(4, (int)Math.Round((lMaxX - lMinX) * scaleX));
+                                    int lh = Math.Max(4, (int)Math.Round((lMaxY - lMinY) * scaleY));
+                                    lineRows.Add(new Dictionary<string, object>
+                                    {
+                                        { "text", lineText },
+                                        { "x", lx },
+                                        { "y", ly },
+                                        { "w", lw },
+                                        { "h", lh },
+                                        { "cx", lx + lw / 2 },
+                                        { "cy", ly + lh / 2 }
+                                    });
+                                }
+
+                                if (!string.IsNullOrEmpty(query))
                                 {
                                     // Match contiguous word spans for tight button-level bounding boxes
                                     int maxSpan = Math.Min(words.Count, 8);
@@ -1897,6 +2194,7 @@ namespace SkyfallUia
                             { "ok", true },
                             { "text", fullText },
                             { "linesCount", ocrRes.Lines.Count },
+                            { "lines", lineRows },
                             { "imgWidth", (int)imgW },
                             { "imgHeight", (int)imgH },
                             { "matches", matches },
@@ -1938,13 +2236,63 @@ namespace SkyfallUia
                 {
                     bool isPwd = el.Current.IsPassword;
                     var r = el.Current.BoundingRectangle;
-                    string role = MapRole(el.Current.ControlType, false) ?? Truncate(el.Current.ControlType.ProgrammaticName, 40);
+                    var ct = el.Current.ControlType;
+                    string role = MapRole(ct, false) ?? Truncate(ct.ProgrammaticName, 40);
+                    string autoId = "";
+                    try { autoId = Truncate(el.Current.AutomationId ?? "", 80); } catch { }
+
+                    bool hasValuePattern = false;
+                    bool isReadOnly = false;
+                    string fieldValue = null;
+
+                    if (!isPwd)
+                    {
+                        try
+                        {
+                            object vpObj;
+                            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                            {
+                                var vp = (ValuePattern)vpObj;
+                                hasValuePattern = true;
+                                isReadOnly = vp.Current.IsReadOnly;
+                                string rawVal = vp.Current.Value ?? "";
+                                fieldValue = rawVal.Length > 16384 ? rawVal.Substring(0, 16384) : rawVal;
+                            }
+                        }
+                        catch { }
+
+                        if (fieldValue == null && (ct == ControlType.Edit || ct == ControlType.Document))
+                        {
+                            try
+                            {
+                                object tpObj;
+                                if (el.TryGetCurrentPattern(TextPattern.Pattern, out tpObj))
+                                {
+                                    string rawTxt = ((TextPattern)tpObj).DocumentRange.GetText(16384) ?? "";
+                                    if (rawTxt.EndsWith("\r") && !rawTxt.EndsWith("\r\n"))
+                                    {
+                                        rawTxt = rawTxt.Substring(0, rawTxt.Length - 1);
+                                    }
+                                    fieldValue = rawTxt;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    bool isEditable = !isPwd && el.Current.IsEnabled && !isReadOnly &&
+                        (hasValuePattern || fieldValue != null || ct == ControlType.Edit || ct == ControlType.Document);
+
                     focusDict = new Dictionary<string, object>
                     {
                         { "id", ElementId(el, winId) },
+                        { "automationId", autoId },
                         { "role", isPwd ? "password" : role },
                         { "title", isPwd ? "" : Truncate(el.Current.Name, 80) },
                         { "isPassword", isPwd },
+                        { "isEditable", isEditable },
+                        { "hasValuePattern", hasValuePattern },
+                        { "value", fieldValue },
                         { "rect", ValidRect(r) ? RectDict(r) : null }
                     };
                 }
@@ -1961,6 +2309,88 @@ namespace SkyfallUia
                 { "windowTitle", winTitle },
                 { "isSelf", pid == selfPid },
                 { "focus", focusDict }
+            };
+        }
+
+        private static Dictionary<string, object> HandleSetFocusedValue(Dictionary<string, object> req)
+        {
+            int selfPid = GetInt(req, "selfPid", 0);
+            long expectedHwnd = GetLong(req, "expectedHwnd", 0);
+            string expectedId = GetString(req, "expectedId");
+            string text = GetString(req, "text");
+
+            IntPtr fg = NativeWin32.GetForegroundWindow();
+            if (fg == IntPtr.Zero)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "no_foreground_window" } };
+            }
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(fg, out pid);
+            if (pid == selfPid)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "off_target_window" } };
+            }
+            if (expectedHwnd > 0 && fg.ToInt64() != expectedHwnd)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "destination_window_mismatch" },
+                    { "actualHwnd", fg.ToInt64() }
+                };
+            }
+
+            string appName;
+            string winId = ProcessIdentity(pid, fg, out appName);
+            AutomationElement el = null;
+            try { el = AutomationElement.FocusedElement; } catch { }
+            if (el == null || el.Current.ProcessId == selfPid || !el.Current.HasKeyboardFocus)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "no_focused_control" } };
+            }
+            if (el.Current.IsPassword)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "password_field_blocked" } };
+            }
+            if (!el.Current.IsEnabled)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "element_disabled" } };
+            }
+            string elemId = ElementId(el, winId);
+            if (!string.IsNullOrEmpty(expectedId) && elemId != expectedId)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "focused_element_changed" },
+                    { "actualId", elemId }
+                };
+            }
+
+            object pat;
+            if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "value_pattern_unavailable" } };
+            }
+            var vp = (ValuePattern)pat;
+            if (vp.Current.IsReadOnly)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "field_read_only" } };
+            }
+            vp.SetValue(text);
+            string verifiedVal = vp.Current.Value ?? "";
+            bool matched = verifiedVal == text;
+            return new Dictionary<string, object>
+            {
+                { "ok", matched },
+                { "verified", matched },
+                { "via", "uia-focused-value" },
+                { "hwnd", fg.ToInt64() },
+                { "windowId", winId },
+                { "appName", appName },
+                { "elementId", elemId },
+                { "verifiedValue", verifiedVal.Length > 16384 ? verifiedVal.Substring(0, 16384) : verifiedVal },
+                { "error", matched ? null : "value_readback_mismatch" }
             };
         }
 
@@ -2097,12 +2527,20 @@ namespace SkyfallUia
                     var vp = (ValuePattern)pat;
                     if (!vp.Current.IsReadOnly)
                     {
+                        try { el.SetFocus(); } catch { }
                         vp.SetValue(text);
-                        return new Dictionary<string, object> { { "ok", true }, { "via", "ax-value" } };
+                        string afterVal = "";
+                        try { afterVal = vp.Current.Value ?? ""; } catch { }
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "via", "ax-value" },
+                            { "verified", afterVal == text }
+                        };
                     }
                 }
                 el.SetFocus();
-                return new Dictionary<string, object> { { "ok", true }, { "via", "ax-focus-only" } };
+                return new Dictionary<string, object> { { "ok", true }, { "via", "ax-focus-only" }, { "verified", false } };
             }
 
             return new Dictionary<string, object> { { "ok", false }, { "error", "bad_command" } };
