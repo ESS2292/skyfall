@@ -8,6 +8,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { readJsonSafe, writeJsonSafe, isObject } = require("./safe-json");
 
 const KEY_ENV_MAP = {
   openai: "OPENAI_API_KEY",
@@ -35,6 +36,7 @@ const DEFAULT_SETTINGS = {
   displayTarget: "auto", // "auto" | display id
   privacyShield: true,
   incognitoShield: true,
+  autoUpdate: true, // download new versions quietly; they install when asked or on quit
   customBlockedApps: [],
   shellLaneEnabled: true,
   smartRouting: true,
@@ -60,8 +62,8 @@ class SettingsStore {
 
   _loadSettings() {
     try {
-      const raw = JSON.parse(fs.readFileSync(this.settingsPath, "utf8"));
-      const merged = { ...DEFAULT_SETTINGS, ...(raw && typeof raw === "object" ? raw : {}) };
+      const raw = readJsonSafe(this.settingsPath, { isValid: isObject, fallback: () => ({}) });
+      const merged = { ...DEFAULT_SETTINGS, ...raw };
       // Force-migrate legacy settings: Skyfall Desktop is permanently silent with zero mic capture
       // so Antigravity owns 100% of voice responses and never contends with the user's microphone.
       const needsAudioSilenceMigration =
@@ -73,7 +75,7 @@ class SettingsStore {
       merged.liveMode = false;
       if (needsAudioSilenceMigration) {
         try {
-          fs.writeFileSync(this.settingsPath, JSON.stringify(merged, null, 2), { mode: 0o600 });
+          writeJsonSafe(this.settingsPath, merged);
         } catch {}
       }
       return merged;
@@ -83,12 +85,7 @@ class SettingsStore {
   }
 
   _loadSecrets() {
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.secretsPath, "utf8"));
-      return raw && typeof raw === "object" ? raw : {};
-    } catch {
-      return {};
-    }
+    return readJsonSafe(this.secretsPath, { isValid: isObject, fallback: () => ({}) });
   }
 
   getAll() {
@@ -110,7 +107,7 @@ class SettingsStore {
     this.settings.speakReplies = false;
     this.settings.stt = "off";
     this.settings.liveMode = false;
-    fs.writeFileSync(this.settingsPath, JSON.stringify(this.settings, null, 2), { mode: 0o600 });
+    writeJsonSafe(this.settingsPath, this.settings);
     return this.getAll();
   }
 
@@ -128,7 +125,7 @@ class SettingsStore {
       const enc = this.safeStorage.encryptString(clean);
       this._encryptedKeys[provider] = enc.toString("base64");
     }
-    fs.writeFileSync(this.secretsPath, JSON.stringify(this._encryptedKeys, null, 2), { mode: 0o600 });
+    writeJsonSafe(this.secretsPath, this._encryptedKeys);
     return this.configuredProviders();
   }
 

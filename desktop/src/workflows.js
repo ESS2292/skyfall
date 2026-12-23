@@ -8,6 +8,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { splitCompoundCommand } = require("./parallel-runner");
+const { readJsonSafe, writeJsonSafe } = require("./safe-json");
 
 const SENSITIVE_STEP_RX = /(?:password|secret|api[_-]?key|token|skyfall-pair|atlas_live_|gho_|sk-proj-)/i;
 
@@ -252,15 +253,13 @@ class WorkflowStore {
   }
 
   _load() {
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-      if (Array.isArray(raw) && raw.length) return raw;
-    } catch {}
+    const saved = readJsonSafe(this.filePath, { isValid: Array.isArray, fallback: () => [] });
+    if (saved.length) return saved;
     return DEFAULT_WORKFLOWS.map((w) => ({ ...w, steps: [...w.steps] }));
   }
 
   _save() {
-    fs.writeFileSync(this.filePath, JSON.stringify(this.workflows, null, 2), { mode: 0o600 });
+    writeJsonSafe(this.filePath, this.workflows);
   }
 
   list() {
