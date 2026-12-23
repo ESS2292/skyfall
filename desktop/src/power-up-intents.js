@@ -71,6 +71,16 @@ function classifyPowerUpCommand(rawText) {
   m = /^(?:(?:turn|switch)\s+(on|off)\s+(?:the\s+)?incognito shield|incognito shield (on|off)|(enable|disable) (?:the )?incognito shield)$/i.exec(text);
   if (m) return { lane: "L0", kind: "run_mode", mode: "incognito", on: /^(?:on|enable)$/i.test(m[1] || m[2] || m[3]) };
 
+  // ---- Skyfall updates (must name Skyfall, so other apps' updates are not caught) ----
+  if (/^(?:check for (?:a |any |new )?skyfall updates?|is there (?:a |any )?(?:new )?skyfall update)$/i.test(text)) {
+    return { lane: "L0", kind: "app_update", action: "check" };
+  }
+  if (/^(?:update skyfall(?: now)?|install (?:the |a )?(?:new )?skyfall update)$/i.test(text)) {
+    return { lane: "L0", kind: "app_update", action: "install" };
+  }
+  m = /^(?:turn|switch) (on|off) (?:automatic )?skyfall updates$/i.exec(text);
+  if (m) return { lane: "L0", kind: "app_update", action: m[1].toLowerCase() };
+
   m = /^save shortcut(?:\s+(.+))?$/i.exec(text);
   if (m) return { lane: "L0", kind: "save_shortcut", name: m[1] || "" };
 

@@ -92,6 +92,7 @@ const { ScreenWatcher } = require("./watcher");
 const { createWin32Driver } = require("./win32");
 const { WorkflowStore } = require("./workflows");
 const { resolveYouTubeVideo } = require("./youtube-resolver");
+const { SkyfallUpdater } = require("./updater");
 
 const SMOKE_MODE = process.argv.includes("--smoke");
 
@@ -103,6 +104,7 @@ let store = null;
 let workflows = null;
 let metrics = null;
 let tray = null;
+let updater = null;
 let desktopBridge = null;
 let extensionBridge = null;
 let atlasMemory = null;
@@ -554,8 +556,18 @@ function createTrayIcon() {
   const icon = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`);
   tray = new Tray(icon);
   tray.setToolTip("Skyfall Engine — Silent Background Mode (Controlled from Antigravity)");
+  refreshTrayMenu();
+  tray.on("click", () => toggleBarVisibility());
+}
+
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const update = updater ? updater.status() : null;
   tray.setContextMenu(
     Menu.buildFromTemplate([
+      ...(update?.state === "ready"
+        ? [{ label: `Update to Skyfall ${update.newVersion} and Restart`, click: () => updater.install() }, { type: "separator" }]
+        : []),
       {
         label: "Focus Antigravity",
         click: () => {
@@ -570,7 +582,6 @@ function createTrayIcon() {
       { label: "Quit Skyfall", click: () => app.quit() },
     ])
   );
-  tray.on("click", () => toggleBarVisibility());
 }
 
 function toggleBarVisibility() {
@@ -848,7 +859,7 @@ function commandFeedback(command, res, elapsedMs, { fromWorkflow, isBatchChild, 
       route?.kind === "save_shortcut") return result;
   const repeatable = (r) => r.ok && !r.workflow && ["L0", "L1", "L2"].includes(r.lane);
   const ok = repeatable({ ...res, lane }) && (!steps || steps.every(repeatable)) &&
-    route?.kind !== "run_mode" && !route?.kind?.startsWith("followup_");
+    route?.kind !== "run_mode" && route?.kind !== "app_update" && !route?.kind?.startsWith("followup_");
   const task = steps ? steps.map((r) => r.command) : command;
   workflows.noteCompletedCommand(task, { ok, lane });
   const tip = ok && workflows.getSaveSuggestion(task);
@@ -959,6 +970,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     // Power-ups: Turbo/YOLO modes, Desktop & Downloads cleaner, coach controls, screen notes (0 tokens)
     if (
       route.kind === "run_mode" ||
+      route.kind === "app_update" ||
       route.kind === "organize_folder" ||
       route.kind === "organize_undo" ||
       route.kind === "coach_control" ||
@@ -968,6 +980,8 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (route.kind === "run_mode") {
         const action = route.on === null ? "status" : `${route.mode}_${route.on ? "on" : "off"}`;
         res = await handleBridgeModes({ action, minutes: route.minutes });
+      } else if (route.kind === "app_update") {
+        res = await handleAppUpdate(route.action, { live: activeMode !== "guide" && activeMode !== "dry-run" });
       } else if (route.kind === "organize_folder") {
         res = await handleBridgeOrganize({ action: route.preview ? "preview" : "clean", target: route.target });
       } else if (route.kind === "organize_undo") {
@@ -2556,6 +2570,7 @@ function handleBridgeStatus() {
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
     resilience: crashShield.stats(),
     update: lastUpdateCheck,
+    appUpdate: updater ? updater.status() : null,
     tokens: metrics
       ? (() => {
           const snap = metrics.snapshot(1);
@@ -3160,6 +3175,23 @@ async function handleBridgeModes(body = {}) {
     return { ok: true, yolo, turbo: turboStatus(store.getAll()), reply: yolo.reply };
   }
   return { ok: false, error: `Unknown modes action: ${action}` };
+}
+
+// ---------------------------------------------------------------------------
+// Skyfall's own updates
+// ---------------------------------------------------------------------------
+async function handleAppUpdate(action, { live = true } = {}) {
+  if (action === "on" || action === "off") {
+    store.update({ autoUpdate: action === "on" });
+    return {
+      ok: true,
+      appUpdate: updater.status(),
+      reply: action === "on" ? "Skyfall will download updates automatically." : "Automatic Skyfall updates are off.",
+    };
+  }
+  const install = action === "install" && live && updater.status().state === "ready";
+  const res = install ? updater.install() : await updater.check();
+  return { ...res, appUpdate: updater.status() };
 }
 
 // ---------------------------------------------------------------------------
@@ -4570,8 +4602,17 @@ app.whenReady().then(async () => {
   createAllOverlays();
   createBarWindow();
   createApprovalWindow();
+  updater = new SkyfallUpdater({
+    isPackaged: app.isPackaged,
+    version: app.getVersion(),
+    isEnabled: () => store.getAll().autoUpdate !== false,
+    isBusy: () => Boolean(isBusy || brainTaskActive),
+    onChange: () => refreshTrayMenu(),
+    onError: (err) => crashShield.recordError("updater", err),
+  });
   createTrayIcon();
   registerIpc();
+  if (!SMOKE_MODE) updater.start();
 
   screen.on("display-added", () => createAllOverlays());
   screen.on("display-removed", () => createAllOverlays());
@@ -4762,7 +4803,7 @@ app.whenReady().then(async () => {
 
   // Non-blocking startup check for newer GitHub Releases (12h RAM cache, zero startup delay).
   const updTimer = setTimeout(() => {
-    if (!isQuitting) handleBridgeUpdateCheck().catch(() => {});
+    if (!isQuitting && store.getAll().autoUpdate !== false) handleBridgeUpdateCheck().catch(() => {});
   }, 3500);
   if (typeof updTimer.unref === "function") updTimer.unref();
 
@@ -4780,6 +4821,7 @@ app.whenReady().then(async () => {
 app.on("will-quit", async () => {
   isQuitting = true;
   brainReconnectBackoff.cancel();
+  if (updater) updater.stop();
   if (appTaskQueue) appTaskQueue.cancelQueued();
   globalShortcut.unregisterAll();
   if (keyPollTimer) clearInterval(keyPollTimer);

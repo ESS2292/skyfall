@@ -791,7 +791,10 @@ function renderUpdateBanner() {
   const show = Boolean(upd && upd.updateAvailable && upd.latestVersion && upd.latestVersion !== updateDismissedTag);
   updateBanner.classList.toggle("hidden", !show);
   if (show && updateBannerText) {
-    updateBannerText.textContent = `Update available: v${upd.latestVersion} (current v${upd.currentVersion || "3.0.0"})`;
+    const ready = state.status.appUpdate?.state === "ready";
+    updateBannerText.textContent = ready
+      ? `Skyfall v${state.status.appUpdate.newVersion} is ready. Say “update skyfall” to install it.`
+      : `Update available: v${upd.latestVersion} (current v${upd.currentVersion || "3.0.0"})`;
   }
 }
 

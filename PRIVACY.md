@@ -23,6 +23,8 @@ The Skyfall Browser Companion (`extension/`) only activates when you explicitly 
 - **Redacted local audit log:** `~/.freefall/audit.jsonl` (mode `0o600`, capped at 500 entries) stores strictly redacted local action summaries (typed text, API keys, pairing tokens, and Bearer tokens are stripped before writing).
 - **Third-party AI models:** When you escalate a visual task to Lane 4 (On-Demand Vision), password-masked frames are sent **only** to the AI subscription or model provider you explicitly configured (e.g., Google Antigravity / Gemini, OpenAI, Anthropic, or local Ollama), governed by that provider's privacy policy.
 
+- **Update checks:** The installed app asks GitHub for the latest Skyfall version when it starts and once a day, and downloads new versions from GitHub. GitHub sees your IP address, as it does for any download. Skyfall sends no account, device or usage information. Say *"turn off skyfall updates"* to stop automatic downloads and daily checks.
+
 ## Data Retention & Deletion
 
 All runtime state lives strictly on your local disk under `%USERPROFILE%\.freefall\` and Electron's local `userData` folder. Deleting those folders and uninstalling the extension removes all local state immediately.
