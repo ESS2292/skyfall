@@ -1344,8 +1344,16 @@ namespace SkyfallUia
             }
         }
 
-        private static IntPtr ResolveTargetWindow(int selfPid, int targetPid)
+        private static IntPtr ResolveTargetWindow(int selfPid, int targetPid, long targetHwnd = 0)
         {
+            if (targetHwnd > 0)
+            {
+                var explicitHwnd = new IntPtr(targetHwnd);
+                if (NativeWin32.IsWindowVisible(explicitHwnd) && !IsWindowCloaked(explicitHwnd))
+                {
+                    return explicitHwnd;
+                }
+            }
             if (targetPid > 0)
             {
                 IntPtr found = IntPtr.Zero;
@@ -1374,7 +1382,7 @@ namespace SkyfallUia
 
         private static string MapRole(ControlType ct, bool isToggle)
         {
-            if (ct == ControlType.Button) return isToggle ? "switch" : "button";
+            if (ct == ControlType.Button || ct == ControlType.SplitButton) return isToggle ? "switch" : "button";
             if (ct == ControlType.Hyperlink) return "link";
             if (ct == ControlType.Edit || ct == ControlType.Document) return "field";
             if (ct == ControlType.CheckBox) return "checkbox";
@@ -1382,7 +1390,9 @@ namespace SkyfallUia
             if (ct == ControlType.TabItem) return "tab";
             if (ct == ControlType.MenuItem) return "menuitem";
             if (ct == ControlType.ComboBox) return "combobox";
-            if (ct == ControlType.ListItem) return "listitem";
+            if (ct == ControlType.ListItem || ct == ControlType.DataItem) return "listitem";
+            if (ct == ControlType.TreeItem) return "treeitem";
+            if (ct == ControlType.Slider || ct == ControlType.Spinner) return "slider";
             return null;
         }
 
@@ -1409,9 +1419,10 @@ namespace SkyfallUia
             var sw = Stopwatch.StartNew();
             int selfPid = GetInt(req, "selfPid", 0);
             int targetPid = GetInt(req, "targetPid", 0);
+            long targetHwnd = GetLong(req, "targetHwnd", 0);
             int maxElements = Math.Max(1, Math.Min(GetInt(req, "maxElements", 96), 150));
 
-            IntPtr hwnd = ResolveTargetWindow(selfPid, targetPid);
+            IntPtr hwnd = ResolveTargetWindow(selfPid, targetPid, targetHwnd);
             if (hwnd == IntPtr.Zero)
             {
                 return new Dictionary<string, object>
@@ -1449,11 +1460,13 @@ namespace SkyfallUia
             cache.Add(AutomationElement.IsEnabledProperty);
             cache.Add(AutomationElement.BoundingRectangleProperty);
             cache.Add(AutomationElement.NameProperty);
+            cache.Add(AutomationElement.AutomationIdProperty);
             cache.Add(AutomationElement.HelpTextProperty);
             cache.Add(AutomationElement.IsTogglePatternAvailableProperty);
 
             var rootRect = root.Current.BoundingRectangle;
             var allRows = new List<Dictionary<string, object>>();
+            var textReadouts = new List<Dictionary<string, object>>();
             var passwordRects = new List<Dictionary<string, object>>();
             var cacheMap = new Dictionary<int, AutomationElement>();
 
@@ -1506,6 +1519,7 @@ namespace SkyfallUia
                             if (role != null && allRows.Count < maxScannedControls && ValidRect(rect))
                             {
                                 string title = Truncate(info.Name, 96);
+                                string autoId = Truncate(info.AutomationId, 64);
                                 string help = Truncate(info.HelpText, 96);
                                 if (!string.IsNullOrEmpty(title) || role == "field" || role == "combobox")
                                 {
@@ -1530,9 +1544,22 @@ namespace SkyfallUia
                                         { "cy", y + h / 2 },
                                         { "prio", regionPrio }
                                     };
+                                    if (!string.IsNullOrEmpty(autoId)) row["automationId"] = autoId;
                                     if (!string.IsNullOrEmpty(help)) row["help"] = help;
                                     allRows.Add(row);
                                     cacheMap[n] = child;
+                                }
+                            }
+                            else if (info.ControlType == ControlType.Text && textReadouts.Count < 32 && ValidRect(rect))
+                            {
+                                string txt = Truncate(info.Name, 140);
+                                if (!string.IsNullOrEmpty(txt))
+                                {
+                                    string autoId = Truncate(info.AutomationId, 64);
+                                    var rd = RectDict(rect);
+                                    rd["title"] = txt;
+                                    if (!string.IsNullOrEmpty(autoId)) rd["automationId"] = autoId;
+                                    textReadouts.Add(rd);
                                 }
                             }
                             visit(child, depth + 1, childDialog);
@@ -1578,6 +1605,7 @@ namespace SkyfallUia
                 { "windowTitle", winTitle },
                 { "frame", ValidRect(rootRect) ? RectDict(rootRect) : null },
                 { "elements", elements },
+                { "textReadouts", textReadouts },
                 { "scannedCount", allRows.Count },
                 { "passwordRects", passwordRects },
                 { "truncated", truncated },

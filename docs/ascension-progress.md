@@ -20,7 +20,10 @@
   - Added `desktop/src/agent-runtime.js` (`InteractiveSessionManager`, `validateActionEnvelope`, `StreamedProposalAccumulator`, `LocalMultiStepPlanner`, `ContinuationGuard`, and 7-tier `INTELLIGENCE_TIERS`).
   - Upgraded `task-queue.js` with multi-resource lock acquisition (`resolveResourceLocks`), `createCancellationToken`, deadlines, backpressure, and `idempotencyKey` duplicate suppression while preserving `<1 ms` Phase 12 queue overhead across 600 concurrent tasks.
   - Added strict Section 4 **Zero-Cloud-Inference Mode** (`zeroCloudMode` in `secrets.js`, `run-modes.js`, `power-up-intents.js`, `main.js`, and `/v1/modes` + `/v1/session`), verified in `phase18-agent-runtime.test.js` (39/39 passing).
-- [ ] **Phase 19 — Advanced Native Windows Control (Upgrades 16–20)**
+- [x] **Phase 19 — Advanced Native Windows Control (Upgrades 16–20)**
+  - Upgraded `win32.js` & `executor.js` with smooth speed-customizable cursor movement (`fast`/`deliberate`/`instant`), `hover`, mid-drag abort + return-to-origin, `F13–F24` & numpad VK keys, atomic 4-event UTF-16 surrogate-pair emoji typing, CRLF->LF single-Enter normalization, bounded `holdKey`/`releaseKey`, guaranteed `releaseAll()` on failure, and fixed Windows 11 `SW_HIDE` launch bug for direct Win32 GUI apps (`notepad.exe`, `explorer.exe`).
+  - Added `text-composer.js` (`TextComposer`), `cross-app-workflow.js` (`CrossAppWorkflowRunner` + `/v1/cross-app`), and `semantic-targeting.js` (6-tier `SemanticTargetResolver` + consequential ambiguity refusal + `/v1/targeting`), and upgraded `SkyfallUia.cs` (`targetHwnd`, `TreeItem`/`DataItem`/`SplitButton`, `automationId`, `textReadouts`).
+  - Live Windows 11 Acceptance verified across **8/8 installed desktop apps** (Antigravity, Windows Settings, Calculator `7 + 5 = 12` zero-mouse UIA execution & `Display is 12` readback, Notepad, File Explorer, Chrome, Edge, Visual Studio Code); Microsoft Office recorded honestly as not installed on test host (`unverified_not_installed_on_host`).
 - [ ] **Phase 20 — Real-Time Safety and Reliability (Upgrades 21–25)**
 - [ ] **Phase 21 — Live Interactive Experience (Upgrades 26–28)**
 - [ ] **Phase 22 — Windows Productization and Performance (Upgrades 29–30)**

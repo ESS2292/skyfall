@@ -247,8 +247,20 @@ class CommandExecutor {
 
     // 4) Live execution (`background` or `drive`)
     try {
-      return await this._executeLive(cmd, verb, tokens, mode);
+      const out = await this._executeLive(cmd, verb, tokens, mode);
+      if (this.aborted && this.win32) {
+        try {
+          this.win32.releaseAll();
+        } catch {}
+      }
+      return out;
     } catch (err) {
+      // Upgrade 17 invariant: guarantee held keys and mouse buttons are released on failure.
+      if (this.win32) {
+        try {
+          this.win32.releaseAll();
+        } catch {}
+      }
       return {
         cmd_id: cmd.cmd_id,
         ok: false,
@@ -267,7 +279,7 @@ class CommandExecutor {
     if (cmd.target && typeof cmd.target.x === "number" && typeof cmd.target.y === "number") {
       return mapFrameToScreen(cmd.target.x, cmd.target.y, this.lastFrameMapping);
     }
-    if (["move", "click", "double", "scroll", "drag"].includes(verb) && tokens.length >= 3) {
+    if (["move", "hover", "click", "double", "scroll", "drag"].includes(verb) && tokens.length >= 3) {
       return mapFrameToScreen(parseNum(tokens[1]), parseNum(tokens[2]), this.lastFrameMapping);
     }
     return null;
@@ -481,10 +493,27 @@ class CommandExecutor {
       return await this._handleOpen(cmd.cmd_id, target);
     }
 
-    if (verb === "move") {
-      const pt = mapFrameToScreen(parseNum(tokens[1]), parseNum(tokens[2]), this.lastFrameMapping);
+    if (verb === "move" || verb === "hover") {
+      const targetElemIdx = parseElementIndex(tokens[1]);
+      let pt;
+      if (targetElemIdx !== null) {
+        const el = this._elementByNumber(targetElemIdx);
+        if (!el) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "stale_target" };
+        pt = { x: el.cx, y: el.cy };
+      } else {
+        pt = mapFrameToScreen(parseNum(tokens[1]), parseNum(tokens[2]), this.lastFrameMapping);
+      }
       this.overlaySink({ kind: "cursor", state: "working", x: pt.x, y: pt.y });
-      if (mode === "drive") this.win32.move(pt.x, pt.y);
+      if (mode === "drive") {
+        if (verb === "hover" && typeof this.win32.hover === "function") {
+          const hRes = await this.win32.hover(pt.x, pt.y, { shouldStop: () => this.aborted });
+          if (hRes && hRes.interrupted) {
+            return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "aborted" };
+          }
+        } else {
+          this.win32.move(pt.x, pt.y);
+        }
+      }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: mode === "drive" ? "hid-events" : "overlay" } };
     }
 
@@ -519,8 +548,20 @@ class CommandExecutor {
     }
 
     if (verb === "drag") {
-      const p1 = mapFrameToScreen(parseNum(tokens[1]), parseNum(tokens[2]), this.lastFrameMapping);
-      const p2 = mapFrameToScreen(parseNum(tokens[3]), parseNum(tokens[4]), this.lastFrameMapping);
+      const srcIdx = parseElementIndex(tokens[1]);
+      const dstIdx = parseElementIndex(tokens[2]);
+      let p1;
+      let p2;
+      if (srcIdx !== null && dstIdx !== null) {
+        const e1 = this._elementByNumber(srcIdx);
+        const e2 = this._elementByNumber(dstIdx);
+        if (!e1 || !e2) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "stale_target" };
+        p1 = { x: e1.cx, y: e1.cy };
+        p2 = { x: e2.cx, y: e2.cy };
+      } else {
+        p1 = mapFrameToScreen(parseNum(tokens[1]), parseNum(tokens[2]), this.lastFrameMapping);
+        p2 = mapFrameToScreen(parseNum(tokens[3]), parseNum(tokens[4]), this.lastFrameMapping);
+      }
       const check = await verifyBeforeAct({
         mode,
         verb: "drag",
@@ -532,7 +573,13 @@ class CommandExecutor {
       });
       if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
       this.overlaySink({ kind: "cursor", state: "working", x: p2.x, y: p2.y });
-      await this.win32.drag(p1.x, p1.y, p2.x, p2.y, "left");
+      const dragRes = await this.win32.drag(p1.x, p1.y, p2.x, p2.y, {
+        button: "left",
+        shouldStop: () => this.aborted,
+      });
+      if (dragRes && dragRes.interrupted) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "aborted" };
+      }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
 
@@ -561,7 +608,42 @@ class CommandExecutor {
         selfPid: this.selfPid,
       });
       if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
-      await this.win32.typeText(text, { shouldStop: () => this.aborted });
+      const typed = await this.win32.typeText(text, { shouldStop: () => this.aborted });
+      if (typed && typed.interrupted) {
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: false,
+          at: this.clockNow(),
+          error: "interrupted",
+          observed: { via: "hid-events", insertedChars: typed.insertedChars },
+        };
+      }
+      return {
+        cmd_id: cmd.cmd_id,
+        ok: true,
+        at: this.clockNow(),
+        observed: { via: "hid-events", insertedChars: typed ? typed.insertedChars : text.length },
+      };
+    }
+
+    if (verb === "hold") {
+      const keyName = tokens[1] ? tokens[1].value : "";
+      const maxHoldMs = parseNum(tokens[2], 5000);
+      if (!this.win32 || typeof this.win32.holdKey !== "function") {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "hold_unavailable" };
+      }
+      this.win32.holdKey(keyName, { maxHoldMs });
+      return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
+    }
+
+    if (verb === "release" || verb === "keyup") {
+      const keyName = tokens[1] ? tokens[1].value.toLowerCase() : "all";
+      if (!this.win32) return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "noop" } };
+      if (!keyName || keyName === "all") {
+        this.win32.releaseAll();
+      } else if (typeof this.win32.releaseKey === "function") {
+        this.win32.releaseKey(keyName);
+      }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
 
@@ -625,7 +707,8 @@ class CommandExecutor {
       for (const [k, v] of Object.entries(process.env)) {
         if (!/_(API_KEY|TOKEN|SECRET)$/i.test(k)) cleanEnv[k] = v;
       }
-      const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env: cleanEnv });
+      const hideConsoleOnly = /^cmd(?:\.exe)?$/i.test(path.basename(exe));
+      const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: hideConsoleOnly, env: cleanEnv });
       child.unref();
       return { cmd_id: cmdId, ok: true, at: this.clockNow(), observed: { via: "noop" } };
     }

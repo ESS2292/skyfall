@@ -438,13 +438,47 @@ function classifyCommand(rawInput) {
     return { lane: "L2", kind: "cdp_act", action: "fill", query: domFillLabel[1], text: domFillLabel[2].replace(/^"|"$/g, "") };
   }
 
+  // Lane 0: Incremental Text Composition, Dictation & Field Editing (Upgrade 18)
+  const dictateMatch = /^dictate\s+(?:"([^"]+)"|'([^']+)'|(.+))$/i.exec(text);
+  if (dictateMatch) {
+    const val = (dictateMatch[1] ?? dictateMatch[2] ?? dictateMatch[3] ?? "").trim();
+    if (val) return { lane: "L0", kind: "compose_text", mode: "literal_dictation", text: val };
+  }
+  if (/^(?:clear\s+(?:this\s+|the\s+)?(?:field|input|text\s*box|box))$/i.test(text)) {
+    return { lane: "L0", kind: "compose_text", mode: "edit_replace", clearFirst: true, replaceWith: "" };
+  }
+  const replaceTextMatch = /^replace\s+(?:"([^"]+)"|'([^']+)')\s+with\s+(?:"([^"]*)"|'([^']*)')$/i.exec(text);
+  if (replaceTextMatch) {
+    const findText = replaceTextMatch[1] ?? replaceTextMatch[2] ?? "";
+    const replaceWith = replaceTextMatch[3] ?? replaceTextMatch[4] ?? "";
+    if (findText) {
+      return { lane: "L0", kind: "compose_text", mode: "edit_replace", findText, replaceWith };
+    }
+  }
+
+  // Lane 0: Bounded Key Hold & Release (Upgrade 17)
+  const holdMatch = /^hold\s+(?:down\s+)?(?:the\s+)?(shift|ctrl|control|alt|space|[a-z0-9]|f[1-9]|f1[0-9]|f2[0-4])(?:\s+key)?$/i.exec(text);
+  if (holdMatch) {
+    return { lane: "L0", kind: "key_hold", key: holdMatch[1].toLowerCase() };
+  }
+  if (/^release\s+(?:all\s+)?keys$/i.test(text)) {
+    return { lane: "L0", kind: "key_release", key: "all" };
+  }
+  const releaseKeyMatch = /^release\s+(?:the\s+)?(shift|ctrl|control|alt|space|[a-z0-9]|f[1-9]|f1[0-9]|f2[0-4])(?:\s+key)?$/i.exec(text);
+  if (releaseKeyMatch) {
+    return { lane: "L0", kind: "key_release", key: releaseKeyMatch[1].toLowerCase() };
+  }
+
   // Lane 0: Instant direct typing (`type hello`, `type "chrome://extensions"`) and key chords (`press enter`, `press ctrl+l`)
   const typeMatch = /^type\s+(?:"([^"]+)"|'([^']+)'|(.+))$/i.exec(text);
   if (typeMatch) {
     const val = (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? "").trim();
     if (val) return { lane: "L0", kind: "type_text", text: val };
   }
-  const keyPressMatch = /^(?:press|hit|send\s+key)\s+((?:(?:ctrl|alt|shift|win|cmd)\+)*?(?:enter|return|esc|escape|tab|space|backspace|delete|up|down|left|right|home|end|pageup|pagedown|f[1-9]|f1[0-2]|[a-z0-9]))$/i.exec(text);
+  const keyPressMatch =
+    /^(?:press|hit|send\s+key)\s+((?:(?:ctrl|control|alt|shift|win|cmd)\+)*?(?:enter|return|esc|escape|tab|space|backspace|delete|del|insert|up|down|left|right|home|end|pageup|pagedown|printscreen|prtsc|apps|contextmenu|numpad[0-9]|multiply|add|subtract|decimal|divide|f[1-9]|f1[0-9]|f2[0-4]|[a-z0-9]))$/i.exec(
+      text
+    );
   if (keyPressMatch) {
     const chord = keyPressMatch[1].toLowerCase().replace(/\benter\b/, "return").replace(/\bescape\b/, "esc");
     return { lane: "L0", kind: "chord", chord, label: `Press ${keyPressMatch[1]}` };
@@ -612,6 +646,9 @@ function classifyCommand(rawInput) {
     "copy": "ctrl+c",
     "paste": "ctrl+v",
     "select all": "ctrl+a",
+    "select word": "ctrl+shift+right",
+    "select to end": "ctrl+shift+end",
+    "select to start": "ctrl+shift+home",
     "save": "ctrl+s",
     "page down": "pagedown",
     "page up": "pageup",
@@ -674,6 +711,37 @@ function classifyCommand(rawInput) {
     const out = { lane: "L0", kind: "open", target };
     if (forceWeb) out.forceWeb = true;
     return out;
+  }
+
+  // Lane 1: Hover & Drag-and-Drop on named controls (Upgrade 16)
+  const hoverMatch = /^(?:hover(?:\s+over|\s+on)?|move\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:to|over))\s+(?:the\s+)?(.+?)(?:\s+button|\s+link|\s+tab)?$/i.exec(
+    text
+  );
+  if (hoverMatch && hoverMatch[1].trim()) {
+    return { lane: "L1", kind: "uia_hover", query: hoverMatch[1].trim() };
+  }
+
+  const dragNamedMatch = /^drag\s+(?:the\s+)?(?:"([^"]+)"|(.+?))\s+(?:to|onto|into)\s+(?:the\s+)?(?:"([^"]+)"|(.+))$/i.exec(text);
+  if (dragNamedMatch) {
+    const src = (dragNamedMatch[1] || dragNamedMatch[2] || "").trim();
+    const dst = (dragNamedMatch[3] || dragNamedMatch[4] || "").trim();
+    if (src && dst) {
+      return { lane: "L1", kind: "uia_drag", sourceQuery: src, targetQuery: dst };
+    }
+  }
+
+  // Named right-click / double-click / middle-click ("right click Downloads", "double click Readme")
+  const specialClickMatch = /^(right[\s-]+click|double[\s-]+click|middle[\s-]+click)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+button|\s+link|\s+item)?$/i.exec(
+    text
+  );
+  if (specialClickMatch) {
+    const verbLow = specialClickMatch[1].toLowerCase();
+    const q = specialClickMatch[2].trim();
+    if (q && !/^(?:this|here|under\s+(?:the\s+|my\s+)?cursor)$/i.test(q) && q.split(/\s+/).length <= 5) {
+      const button = verbLow.startsWith("right") ? "right" : verbLow.startsWith("middle") ? "middle" : "left";
+      const count = verbLow.startsWith("double") ? 2 : 1;
+      return { lane: "L1", kind: "uia_click_named", query: q, button, count, risky: isRiskyControlName(q) };
+    }
   }
 
   // Lane 1: Guide / Point-to named control (`point to Search`, `highlight New Note`)

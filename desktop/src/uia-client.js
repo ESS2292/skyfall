@@ -217,8 +217,10 @@ class UiaClient {
     return this.request("select_browser_tab", payload, 2500);
   }
 
-  snapshot({ selfPid = process.pid, targetPid = 0, maxElements = 96 } = {}) {
-    return this.request("snapshot", { selfPid, targetPid, maxElements }, 3200);
+  snapshot({ selfPid = process.pid, targetPid = 0, targetHwnd = 0, maxElements = 96 } = {}) {
+    const payload = { selfPid, targetPid, maxElements };
+    if (targetHwnd) payload.targetHwnd = Number(targetHwnd);
+    return this.request("snapshot", payload, 3200);
   }
 
   find({ query, role = "" }) {

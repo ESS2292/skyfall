@@ -60,12 +60,46 @@ const VK = {
   media_prev_track: 0xb1,
   media_stop: 0xb2,
   media_play_pause: 0xb3,
+  printscreen: 0x2c,
+  prtsc: 0x2c,
+  apps: 0x5d,
+  contextmenu: 0x5d,
+  rwin: 0x5c,
+  numlock: 0x90,
+  scrolllock: 0x91,
+  lshift: 0xa0,
+  rshift: 0xa1,
+  lctrl: 0xa2,
+  rctrl: 0xa3,
+  lalt: 0xa4,
+  ralt: 0xa5,
+  browser_back: 0xa6,
+  browser_forward: 0xa7,
+  browser_refresh: 0xa8,
+  multiply: 0x6a,
+  add: 0x6b,
+  subtract: 0x6d,
+  decimal: 0x6e,
+  divide: 0x6f,
+  plus: 0xbb,
+  minus: 0xbd,
+  period: 0xbe,
+  comma: 0xbc,
+  slash: 0xbf,
+  semicolon: 0xba,
+  quote: 0xde,
+  backtick: 0xc0,
 };
 for (let c = 48; c <= 57; c++) VK[String.fromCharCode(c)] = c;
 for (let c = 65; c <= 90; c++) VK[String.fromCharCode(c).toLowerCase()] = c;
-for (let n = 1; n <= 12; n++) VK[`f${n}`] = 0x6f + n;
+for (let n = 1; n <= 24; n++) VK[`f${n}`] = 0x6f + n;
+for (let n = 0; n <= 9; n++) VK[`numpad${n}`] = 0x60 + n;
 
-const EXTENDED_VK = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x5b, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3]);
+const EXTENDED_VK = new Set([
+  0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2c, 0x2d, 0x2e,
+  0x5b, 0x5c, 0x5d, 0x6f, 0x90, 0xa3, 0xa5, 0xa6, 0xa7, 0xa8,
+  0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3,
+]);
 const BLOCKED_CHORDS = new Set([
   "ctrl+alt+delete",
   "ctrl+alt+del",
@@ -143,8 +177,10 @@ function createWin32Driver(koffiModule) {
   const SKYFALL_EXTRA_INFO = 0x534b5946; // "SKYF" tag so our own hooks/monitors can distinguish synthetic events
 
   const heldKeys = new Set();
+  const keyHoldTimers = new Map(); // vkCode -> timer
   let heldMouseButton = null;
   let dragOrigin = null;
+  let cursorSpeedMode = "fast"; // "fast" | "deliberate" | "instant"
 
   function virtualDesktopBounds() {
     return {
@@ -206,6 +242,58 @@ function createWin32Driver(koffiModule) {
     SetCursorPos(ix, iy);
   }
 
+  function setCursorSpeed(speed = "fast") {
+    const sp = String(speed || "").trim().toLowerCase();
+    if (sp === "fast" || sp === "deliberate" || sp === "instant") {
+      cursorSpeedMode = sp;
+    }
+    return cursorSpeedMode;
+  }
+
+  /**
+   * Smooth cubic ease-out cursor glide respecting cursorSpeed ("fast" ~30ms, "deliberate" ~175ms, "instant" 0ms).
+   */
+  async function smoothMove(x, y, { speed = null, shouldStop = null } = {}) {
+    const mode = String(speed || cursorSpeedMode || "fast").toLowerCase();
+    const destX = Math.round(x);
+    const destY = Math.round(y);
+    if (mode === "instant") {
+      move(destX, destY);
+      return { ok: true, x: destX, y: destY, steps: 1 };
+    }
+    const start = getCursorPos();
+    const dist = Math.hypot(destX - start.x, destY - start.y);
+    if (dist < 6) {
+      move(destX, destY);
+      return { ok: true, x: destX, y: destY, steps: 1 };
+    }
+    const steps = mode === "deliberate" ? 16 : 6;
+    const stepDelayMs = mode === "deliberate" ? 11 : 5;
+    for (let i = 1; i <= steps; i++) {
+      if (typeof shouldStop === "function" && shouldStop()) {
+        return { ok: false, interrupted: true, steps: i - 1 };
+      }
+      const t = i / steps;
+      const ease = 1 - Math.pow(1 - t, 3);
+      const cx = Math.round(start.x + (destX - start.x) * ease);
+      const cy = Math.round(start.y + (destY - start.y) * ease);
+      move(cx, cy);
+      if (i < steps) await sleep(stepDelayMs);
+    }
+    return { ok: true, x: destX, y: destY, steps };
+  }
+
+  async function hover(x, y, { smooth = true, speed = null, dwellMs = 35, shouldStop = null } = {}) {
+    if (smooth) {
+      const mv = await smoothMove(x, y, { speed, shouldStop });
+      if (!mv.ok) return mv;
+    } else {
+      move(x, y);
+    }
+    if (dwellMs > 0) await sleep(Math.min(1000, dwellMs));
+    return { ok: true, x: Math.round(x), y: Math.round(y) };
+  }
+
   function pinCursor(x, y) {
     const rect = Buffer.alloc(16);
     const ix = Math.round(x);
@@ -256,7 +344,17 @@ function createWin32Driver(koffiModule) {
     }
   }
 
-  async function drag(x1, y1, x2, y2, button = "left", steps = 14) {
+  async function drag(x1, y1, x2, y2, buttonOrOpts = "left", stepsArg = 14) {
+    const opts =
+      buttonOrOpts && typeof buttonOrOpts === "object"
+        ? buttonOrOpts
+        : { button: buttonOrOpts, steps: stepsArg };
+    const button = opts.button || "left";
+    const mode = String(opts.speed || cursorSpeedMode || "fast").toLowerCase();
+    const steps = Math.max(2, Math.min(60, Number(opts.steps) || (mode === "deliberate" ? 22 : 14)));
+    const stepDelayMs = Math.max(2, Number(opts.stepDelayMs) || (mode === "deliberate" ? 14 : 10));
+    const shouldStop = typeof opts.shouldStop === "function" ? opts.shouldStop : null;
+
     const [downFlag, upFlag] = buttonFlags(button);
     const start = toAbsCoords(Math.round(x1), Math.round(y1));
     const base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
@@ -265,19 +363,35 @@ function createWin32Driver(koffiModule) {
     try {
       sendRaw([buildMouseInput(start.nx, start.ny, 0, base | downFlag)]);
       for (let i = 1; i <= steps; i++) {
+        if (shouldStop && shouldStop()) {
+          // Abort safely: return pointer to dragOrigin and release button via releaseAll()
+          releaseAll();
+          return { ok: false, interrupted: true };
+        }
         const t = i / steps;
         const cx = Math.round(x1 + (x2 - x1) * t);
         const cy = Math.round(y1 + (y2 - y1) * t);
         const abs = toAbsCoords(cx, cy);
         sendRaw([buildMouseInput(abs.nx, abs.ny, 0, base)]);
-        await sleep(12);
+        await sleep(stepDelayMs);
       }
       const end = toAbsCoords(Math.round(x2), Math.round(y2));
       sendRaw([buildMouseInput(end.nx, end.ny, 0, base | upFlag)]);
+      return { ok: true };
     } finally {
+      if (heldMouseButton) {
+        try {
+          const [, releaseFlag] = buttonFlags(heldMouseButton);
+          sendRaw([buildMouseInput(0, 0, 0, releaseFlag)]);
+        } catch {}
+      }
       heldMouseButton = null;
       dragOrigin = null;
     }
+  }
+
+  async function selectDrag(x1, y1, x2, y2, opts = {}) {
+    return drag(x1, y1, x2, y2, { ...opts, button: "left" });
   }
 
   function scroll(dx, dy) {
@@ -341,25 +455,109 @@ function createWin32Driver(koffiModule) {
     }
   }
 
+  function holdKey(keyName, { maxHoldMs = 5000 } = {}) {
+    const norm = String(keyName || "").trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(VK, norm)) {
+      throw new Error(`Unknown key to hold: ${keyName}`);
+    }
+    if (isBlockedChord(norm)) {
+      throw new Error(`Blocked key hold: ${keyName}`);
+    }
+    const vkCode = VK[norm];
+    if (keyHoldTimers.has(vkCode)) {
+      clearTimeout(keyHoldTimers.get(vkCode));
+      keyHoldTimers.delete(vkCode);
+    }
+    key(vkCode, true);
+    const boundedMs = Math.max(50, Math.min(15000, Number(maxHoldMs) || 5000));
+    const t = setTimeout(() => {
+      keyHoldTimers.delete(vkCode);
+      if (heldKeys.has(vkCode)) {
+        try {
+          key(vkCode, false);
+        } catch {}
+      }
+    }, boundedMs);
+    if (typeof t.unref === "function") t.unref();
+    keyHoldTimers.set(vkCode, t);
+    return { ok: true, key: norm, vk: vkCode, maxHoldMs: boundedMs };
+  }
+
+  function releaseKey(keyName) {
+    const norm = String(keyName || "").trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(VK, norm)) {
+      throw new Error(`Unknown key to release: ${keyName}`);
+    }
+    const vkCode = VK[norm];
+    if (keyHoldTimers.has(vkCode)) {
+      clearTimeout(keyHoldTimers.get(vkCode));
+      keyHoldTimers.delete(vkCode);
+    }
+    key(vkCode, false);
+    return { ok: true, key: norm, vk: vkCode };
+  }
+
   async function typeText(text, { charDelayMs = 6, shouldStop = null } = {}) {
-    const str = String(text || "");
-    for (let i = 0; i < str.length; i++) {
-      if (shouldStop && shouldStop()) {
-        throw new Error("Interrupted while typing");
+    // Normalize CRLF -> LF so Windows apps never receive double Enter on multi-line text!
+    const str = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    let insertedText = "";
+    let insertedChars = 0;
+
+    try {
+      for (let i = 0; i < str.length; i++) {
+        if (shouldStop && shouldStop()) {
+          releaseAll();
+          return { ok: false, interrupted: true, insertedChars, insertedText };
+        }
+        const hi = str.charCodeAt(i);
+        if (hi === 10) {
+          key(VK.enter, true);
+          key(VK.enter, false);
+          insertedText += "\n";
+          insertedChars += 1;
+        } else if (hi === 9) {
+          key(VK.tab, true);
+          key(VK.tab, false);
+          insertedText += "\t";
+          insertedChars += 1;
+        } else if (hi >= 0xd800 && hi <= 0xdbff && i + 1 < str.length) {
+          const lo = str.charCodeAt(i + 1);
+          if (lo >= 0xdc00 && lo <= 0xdfff) {
+            // Send UTF-16 surrogate pair atomically in one SendInput call so emoji/non-BMP glyphs never tear!
+            sendRaw([
+              buildKeyInput(hi, true, true),
+              buildKeyInput(lo, true, true),
+              buildKeyInput(hi, false, true),
+              buildKeyInput(lo, false, true),
+            ]);
+            insertedText += str.slice(i, i + 2);
+            insertedChars += 1;
+            i++;
+          } else {
+            sendRaw([buildKeyInput(hi, true, true), buildKeyInput(hi, false, true)]);
+            insertedText += str[i];
+            insertedChars += 1;
+          }
+        } else {
+          sendRaw([buildKeyInput(hi, true, true), buildKeyInput(hi, false, true)]);
+          insertedText += str[i];
+          insertedChars += 1;
+        }
+        if (charDelayMs > 0) await sleep(charDelayMs);
       }
-      const ch = str.charCodeAt(i);
-      if (ch === 10) {
-        key(VK.enter, true);
-        key(VK.enter, false);
-      } else {
-        sendRaw([buildKeyInput(ch, true, true), buildKeyInput(ch, false, true)]);
-      }
-      if (charDelayMs > 0) await sleep(charDelayMs);
+      return { ok: true, interrupted: false, insertedChars, insertedText };
+    } catch (err) {
+      releaseAll();
+      throw err;
     }
   }
 
   function releaseAll() {
     unpinCursor();
+    for (const timer of keyHoldTimers.values()) {
+      clearTimeout(timer);
+    }
+    keyHoldTimers.clear();
     const released = [];
     if (heldMouseButton) {
       try {
@@ -452,13 +650,20 @@ function createWin32Driver(koffiModule) {
     isTaskbarTransition,
     excludeWindowFromCapture,
     move,
+    smoothMove,
+    hover,
+    setCursorSpeed,
+    getCursorSpeed: () => cursorSpeedMode,
     pinCursor,
     unpinCursor,
     clickAt,
     borrowAndAct,
     drag,
+    selectDrag,
     scroll,
     key,
+    holdKey,
+    releaseKey,
     pressChord,
     typeText,
     releaseAll,

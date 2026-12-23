@@ -112,6 +112,8 @@ class DesktopBridge {
     onPerception,
     onIngest,
     onSession,
+    onCrossApp,
+    onTargeting,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -161,6 +163,8 @@ class DesktopBridge {
       onPerception,
       onIngest,
       onSession,
+      onCrossApp,
+      onTargeting,
     };
   }
 
@@ -229,7 +233,7 @@ class DesktopBridge {
       }
 
       // Mutating routes strictly require POST.
-      const postOnlyRoutes = new Set(["/v1/do", "/v1/preinvoke", "/v1/batch", "/v1/stop", "/v1/mode", "/v1/tabs/close", "/v1/tabs/select", "/v1/secret-relay"]);
+      const postOnlyRoutes = new Set(["/v1/do", "/v1/preinvoke", "/v1/batch", "/v1/stop", "/v1/mode", "/v1/tabs/close", "/v1/tabs/select", "/v1/secret-relay", "/v1/cross-app"]);
       if (postOnlyRoutes.has(pathname) && method !== "POST") {
         return send(405, { ok: false, error: "method_not_allowed" });
       }
@@ -264,6 +268,7 @@ class DesktopBridge {
             pathname === "/v1/coach" ||
             // Local perception only observes/resolves locally and never injects OS input or cloud calls.
             pathname === "/v1/perception" ||
+            pathname === "/v1/targeting" ||
             (pathname === "/v1/session" && (!actionLow || actionLow === "status" || actionLow === "plan" || actionLow === "validate_envelope" || actionLow === "end"));
           if (!isReadOnlySubAction) {
             try {
@@ -571,6 +576,18 @@ class DesktopBridge {
         if (pathname === "/v1/session") {
           const out = this.handlers.onSession
             ? await this.handlers.onSession({ method, ...body })
+            : { ok: false, error: "unhandled" };
+          return send(200, out);
+        }
+        if (pathname === "/v1/cross-app") {
+          const out = this.handlers.onCrossApp
+            ? await this.handlers.onCrossApp(body)
+            : { ok: false, error: "unhandled" };
+          return send(200, out);
+        }
+        if (pathname === "/v1/targeting") {
+          const out = this.handlers.onTargeting
+            ? await this.handlers.onTargeting({ method, ...body })
             : { ok: false, error: "unhandled" };
           return send(200, out);
         }

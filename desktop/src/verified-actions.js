@@ -468,7 +468,8 @@ async function executeVerifiedOpen(
       }
     } else {
       const [exe, ...args] = plan.cmd;
-      const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env: cleanEnvForSpawn() });
+      const hideConsoleOnly = /^cmd(?:\.exe)?$/i.test(String(exe || ""));
+      const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: hideConsoleOnly, env: cleanEnvForSpawn() });
       child.unref();
     }
 

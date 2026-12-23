@@ -55,6 +55,9 @@ const { AuditLedger, VisionBudgetGuard, computeStateId, verifyStateId } = requir
 const { evaluatePrivacyShield, maskBgraPasswordRects } = require("./privacy-shield");
 const { CrashShield, ReconnectBackoff, measureEventLoopLagMs } = require("./resilience");
 const { SnapshotCache, isReadOnlyRoute } = require("./snapshot-cache");
+const { SemanticTargetResolver } = require("./semantic-targeting");
+const { TextComposer } = require("./text-composer");
+const { CrossAppWorkflowRunner } = require("./cross-app-workflow");
 const {
   InteractiveSessionManager,
   LocalMultiStepPlanner,
@@ -192,6 +195,9 @@ let pendingL4Metric = null;
 const preInvokeCoordinator = new PreInvokeCoordinator();
 const instructionStream = new InstructionStreamProcessor();
 const sessionManager = new InteractiveSessionManager();
+const semanticResolver = new SemanticTargetResolver();
+let textComposer = null;
+let crossAppRunner = null;
 let localPlanner = null;
 let activeCancellationToken = null;
 // YOLO lives in memory only: every Skyfall launch starts back in Safety Mode.
@@ -1347,7 +1353,48 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       sendBar({ type: "say", text: res.ok ? `Typed "${route.text.slice(0, 40)}" (${Date.now() - t0} ms)` : `Blocked typing: ${res.error}` });
       recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: "type" });
       if (res.ok && workflows) workflows.recordRecentAction(clean, { lane: "L0", ok: true });
-      return { ok: res.ok, lane: "L0" };
+      return { ok: res.ok, lane: "L0", insertedChars: res.observed?.insertedChars };
+    }
+
+    if (route.kind === "compose_text") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
+        const msg = `${modeWord}: would ${route.mode === "edit_replace" ? "edit text field" : `dictate "${route.text}"`}`;
+        sendBar({ type: "say", text: msg });
+        return { ok: true, lane: "L0", reply: msg };
+      }
+      if (!textComposer) {
+        textComposer = new TextComposer({ win32, uia, extensionBridge, selfPid: process.pid });
+      }
+      const compRes = await textComposer.compose({
+        mode: route.mode,
+        text: route.text || "",
+        findText: route.findText || "",
+        replaceWith: route.replaceWith ?? "",
+        clearFirst: Boolean(route.clearFirst),
+        shouldStop: () => Boolean(executor && executor.aborted),
+      });
+      sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: route.mode });
+      return { ...compRes, lane: "L0" };
+    }
+
+    if (route.kind === "key_hold" || route.kind === "key_release") {
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        const msg = `${activeMode === "guide" ? "Guide Me" : "Preview"}: would ${route.kind === "key_hold" ? `hold ${route.key}` : `release ${route.key}`}`;
+        sendBar({ type: "say", text: msg });
+        return { ok: true, lane: "L0", reply: msg };
+      }
+      const verb = route.kind === "key_hold" ? `hold ${route.key}` : `release ${route.key}`;
+      const res = await executor.executeOne({ cmd_id: `kh_${Date.now()}`, line: verb }, activeMode);
+      const msg = res.ok
+        ? route.kind === "key_hold"
+          ? `Holding "${route.key}" (auto-releases safely)`
+          : `Released ${route.key === "all" ? "all held keys" : `"${route.key}"`}`
+        : `Key control failed: ${res.error}`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: verb });
+      return { ok: res.ok, lane: "L0", reply: msg };
     }
 
     if (route.kind === "workspace_list" || route.kind === "workspace_save" || route.kind === "workspace_apply") {
@@ -1828,6 +1875,52 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       return { ok: res.ok, lane: "L1" };
     }
 
+    if (route.kind === "uia_hover" || route.kind === "uia_drag") {
+      await getUiaSnapshotFast(800);
+      if (route.kind === "uia_hover") {
+        const found = await uia.find({ query: route.query });
+        const top = found && found.ok && found.matches && found.matches[0];
+        if (!top || top.score < 70) {
+          const msg = `Couldn't find "${route.query}" to hover over.`;
+          sendBar({ type: "say", text: msg });
+          return { ok: false, lane: "L1", error: "target_not_found", reply: msg };
+        }
+        sendOverlay({ kind: "cursor", state: "working", x: top.cx, y: top.cy, label: `Hover: "${top.title}"` });
+        if (activeMode === "drive" && cfg.driveConsent && win32) {
+          await win32.hover(top.cx, top.cy, { speed: cfg.cursorSpeed || "fast", shouldStop: () => Boolean(executor && executor.aborted) });
+        }
+        const msg = `Hovered over "${top.title}" (${Date.now() - t0} ms)`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L1", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: top.title });
+        return { ok: true, lane: "L1", target: top, reply: msg };
+      }
+
+      const [srcFound, dstFound] = await Promise.all([
+        uia.find({ query: route.sourceQuery }),
+        uia.find({ query: route.targetQuery }),
+      ]);
+      const src = srcFound && srcFound.ok && srcFound.matches && srcFound.matches[0];
+      const dst = dstFound && dstFound.ok && dstFound.matches && dstFound.matches[0];
+      if (!src || src.score < 70 || !dst || dst.score < 70) {
+        const msg = `Couldn't resolve both drag endpoints ("${route.sourceQuery}" -> "${route.targetQuery}").`;
+        sendBar({ type: "say", text: msg });
+        return { ok: false, lane: "L1", error: "drag_targets_not_found", reply: msg };
+      }
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        sendOverlay({ kind: "draw", op: "arrow", x1: src.cx, y1: src.cy, x2: dst.cx, y2: dst.cy, color: "cyan", ttlMs: 3600 });
+        const msg = `${activeMode === "guide" ? "Guide Me" : "Preview"}: would drag "${src.title}" to "${dst.title}"`;
+        sendBar({ type: "say", text: msg });
+        return { ok: true, lane: "L1", reply: msg };
+      }
+      const dragRes = await executor.executeOne({ cmd_id: `drag_${Date.now()}`, line: `drag #${src.n} #${dst.n}` }, activeMode);
+      const msg = dragRes.ok
+        ? `Dragged "${src.title}" to "${dst.title}" (${Date.now() - t0} ms)`
+        : `Couldn't complete drag: ${dragRes.error}`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L1", action: clean, ok: dragRes.ok, elapsedMs: Date.now() - t0, detail: `${src.title} -> ${dst.title}` });
+      return { ok: dragRes.ok, lane: "L1", reply: msg };
+    }
+
     if (route.kind === "uia_point" || route.kind === "uia_click_named") {
       // Pre-bound fast path: reuse the warm snapshot when provably valid; retry with a fresh walk on any miss.
       const warm = await getUiaSnapshotFast(1500);
@@ -1839,6 +1932,16 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         preStateId = computeStateId(lastUiaSnapshot);
         found = await uia.find({ query: route.query });
         top = found && found.ok && found.matches && found.matches[0];
+      }
+      // Upgrade 20: Never guess between ambiguous consequential targets
+      if (top && top.score >= 70 && route.risky && found.matches && found.matches.length >= 2) {
+        const second = found.matches[1];
+        if (second && second.score >= 70 && top.score - second.score <= 8 && Math.hypot(top.cx - second.cx, top.cy - second.cy) >= 8) {
+          const msg = `Refused to guess between multiple "${top.title}" / "${second.title}" controls — use "show numbers" to pick the exact button safely.`;
+          sendBar({ type: "say", text: msg });
+          recordAndPushMetric({ lane: "L1", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: "ambiguous_consequential_target" });
+          return { ok: false, lane: "L1", ambiguous: true, error: "ambiguous_consequential_target", reply: msg };
+        }
       }
       if (top && top.score >= 70) {
         if (route.kind === "uia_point" || activeMode === "guide" || activeMode === "dry-run") {
@@ -1871,7 +1974,14 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             top = retop;
           }
         }
-        let res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+        let res;
+        if ((route.button && route.button !== "left") || (route.count && route.count > 1)) {
+          const clickVerb = route.count === 2 ? "double" : "click";
+          const btnPart = route.button && route.button !== "left" ? ` ${route.button}` : "";
+          res = await executor.executeOne({ cmd_id: `uia_btn_${Date.now()}`, line: `${clickVerb} ${top.cx} ${top.cy}${btnPart}` }, activeMode);
+        } else {
+          res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+        }
         if (!res.ok && warm.cached && /stale/i.test(String(res.error || ""))) {
           await refreshUiaSnapshot();
           const refound = await uia.find({ query: route.query });
@@ -2879,6 +2989,9 @@ async function handleBridgeSetVisuals(patch = {}) {
   if (typeof patch.statusPill === "boolean") update.statusPill = patch.statusPill;
   if (patch.cursorSpeed === "fast" || patch.cursorSpeed === "deliberate") {
     update.cursorSpeed = patch.cursorSpeed;
+    if (win32 && typeof win32.setCursorSpeed === "function") {
+      win32.setCursorSpeed(patch.cursorSpeed);
+    }
   }
   if (patch.tokenMode === "eco" || patch.tokenMode === "balanced" || patch.tokenMode === "max") {
     update.tokenMode = patch.tokenMode;
@@ -3794,6 +3907,75 @@ function handleBridgeAudit({ limit = 40 } = {}) {
     stats: auditLedger ? auditLedger.stats() : { persistedCount: 0 },
     visionBudget: visionBudget ? visionBudget.stats() : null,
   };
+}
+
+async function handleBridgeTargeting(body = {}) {
+  const query = String(body.query || "").trim();
+  if (!query) return { ok: false, error: "query_required" };
+  const cfg = store.getAll();
+  const snapRes = await getUiaSnapshotFast(250).catch(() => null);
+  const snap = (snapRes && snapRes.snapshot) || lastUiaSnapshot;
+  let domElements = [];
+  if (body.includeDom !== false && extensionBridge && extensionBridge.isConnected() && !readBlock()) {
+    const domRes = await extensionBridge.request("dom.inspect", { limit: 60 }, 2200).catch(() => null);
+    if (domRes && domRes.ok && Array.isArray(domRes.elements)) {
+      domElements = shieldResult(domRes, { source: "page" }).elements || [];
+    }
+  }
+  return semanticResolver.resolve(query, {
+    domElements,
+    uiaElements: (snap && snap.elements) || [],
+    fetchOcr: body.includeOcr ? async (q) => handleBridgeOcr({ query: q }) : null,
+    appName: (snap && snap.appName) || "",
+    windowBounds: snap && snap.frame ? snap.frame : null,
+    stateVersion: perceptionEngine && perceptionEngine.newest() ? perceptionEngine.newest().version : 1,
+    zeroCloudMode: Boolean(cfg.zeroCloudMode),
+  });
+}
+
+async function handleBridgeCrossApp(body = {}) {
+  if (manualShieldPaused) {
+    return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
+  }
+  if (!textComposer) {
+    textComposer = new TextComposer({ win32, uia, extensionBridge, selfPid: process.pid });
+  }
+  if (!crossAppRunner) {
+    crossAppRunner = new CrossAppWorkflowRunner({
+      uia,
+      win32,
+      extensionBridge,
+      clipboard,
+      textComposer,
+      openOrFocusApp: async (appQuery) => {
+        const focused = await executeVerifiedFocusApp(
+          { query: appQuery },
+          { uia, selectTabFn: (opts) => handleBridgeSelectTab(opts), selfPid: process.pid }
+        );
+        if (focused && focused.ok) return focused;
+        return executeVerifiedOpen(
+          { target: appQuery },
+          { uia, extensionBridge, executor, shell, selectTabFn: (opts) => handleBridgeSelectTab(opts), selfPid: process.pid }
+        );
+      },
+      selectTab: (opts) => handleBridgeSelectTab(opts),
+      requestApproval: (summary, opts) => requestLocalApproval({ summary, ...(opts || {}), hardGate: true }),
+      selfPid: process.pid,
+    });
+  }
+  const token = createCancellationToken();
+  activeCancellationToken = token;
+  try {
+    return await crossAppRunner.run({
+      source: body.source || {},
+      destination: body.destination || {},
+      isSecret: Boolean(body.isSecret),
+      verify: body.verify !== false,
+      token,
+    });
+  } finally {
+    if (activeCancellationToken === token) activeCancellationToken = null;
+  }
 }
 
 async function handleBridgeSession(body = {}) {
@@ -5313,6 +5495,8 @@ app.whenReady().then(async () => {
     onPerception: handleBridgePerception,
     onIngest: handleBridgeIngest,
     onSession: handleBridgeSession,
+    onCrossApp: handleBridgeCrossApp,
+    onTargeting: handleBridgeTargeting,
   });
   try {
     await desktopBridge.start();
