@@ -41,7 +41,8 @@ const { SUPPORTED_CLIENTS, connectAllDetected, connectClient, detectClients, dis
 const { actActiveTab, discoverTabs, inspectActiveTab, launchCdpBrowser } = require("./cdp-lane");
 const { DesktopBridge } = require("./desktop-bridge");
 const { checkLatestRelease, cleanStaleBridgeFiles, runDoctorDiagnostics } = require("./doctor");
-const { normalizeDisplay, physicalToOverlayCss, pickDisplayForRect } = require("./displays");
+const { normalizeDisplay, physicalToOverlayCss, pickDisplayForRect, computeDesktopTopology } = require("./displays");
+const { SemanticPerceptionEngine } = require("./local-perception");
 const { CommandExecutor, mapFrameToScreen } = require("./executor");
 const { ExtensionBridge } = require("./extension-bridge");
 const { FollowUpMemory } = require("./followup-memory");
@@ -76,7 +77,7 @@ const {
 const { SecretRelayEngine } = require("./secret-relay");
 const { SettingsStore } = require("./secrets");
 const { checkShellCommand, executeConfirmedShell } = require("./shell-lane");
-const { resolveSpatialWindow } = require("./spatial-windows");
+const { resolveSpatialWindow, resolveMonitorWindowMove, listWindowsOnDisplay } = require("./spatial-windows");
 const { AppTaskQueue, resolveLockKey } = require("./task-queue");
 const {
   detectAllSubscriptions,
@@ -119,6 +120,7 @@ let screenWatcher = null;
 let nativeMessaging = null;
 let auditLedger = null;
 let visionBudget = null;
+let perceptionEngine = null;
 let readOnlyScope = false;
 let lastRendererFrameAt = 0;
 let bridgeReplyCollector = null;
@@ -675,6 +677,7 @@ function triggerHardStop(source = "escape") {
   if (visionBudget) visionBudget.endTask();
   closePendingConfirm(false, "stopped");
   if (coachSession) coachSession.stop("stopped", { silent: true });
+  if (perceptionEngine) perceptionEngine.stopSession();
   sendOverlay({ kind: "draw", op: "clear" });
   sendOverlay({ kind: "numbers", elements: [] });
   sendOverlay({ kind: "cursor", state: "paused" });
@@ -1114,6 +1117,65 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: res.ok, lane: "L1", candidate: cand, index: alt.index, total: alt.total };
       }
       return { ok: false, lane: "L0", error: "unsupported_alternative" };
+    }
+
+    // Multi-Monitor Window Move & Focus ("move Chrome to monitor 2", "switch to the window on monitor 2")
+    if (route.kind === "monitor_window_move" || route.kind === "monitor_window_focus") {
+      const winsRes = uia ? await uia.windows({ selfPid: process.pid }) : { ok: false, windows: [] };
+      const allDisplays = getNormalizedDisplays();
+      if (route.kind === "monitor_window_focus") {
+        const onDisp = listWindowsOnDisplay((winsRes && winsRes.windows) || [], allDisplays, route.monitorQuery);
+        if (!onDisp.ok || !onDisp.windows.length) {
+          const msg = !onDisp.ok
+            ? `Couldn't find display "${route.monitorQuery}".`
+            : `No open window found on ${onDisp.display.label}.`;
+          sendBar({ type: "say", text: msg });
+          recordAndPushMetric({ lane: "L0", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: msg });
+          return { ok: false, lane: "L0", error: onDisp.error || "no_window_on_display", reply: msg };
+        }
+        const target = onDisp.windows[0];
+        if (activeMode === "guide" || activeMode === "dry-run") {
+          sendOverlay({ kind: "spotlight", rect: target.rect, label: `Focus: ${target.appName}` });
+          const msg = `Preview: would focus ${target.appName} on ${onDisp.display.label}`;
+          sendBar({ type: "say", text: msg });
+          return { ok: true, lane: "L0", target, display: onDisp.display, reply: msg };
+        }
+        const focusRes = await uia.focusApp({ hwnd: target.hwnd, selfPid: process.pid });
+        const msg = focusRes && focusRes.ok
+          ? `Switched to ${target.appName} on ${onDisp.display.label}`
+          : `Couldn't focus ${target.appName} on ${onDisp.display.label}`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(focusRes && focusRes.ok), elapsedMs: Date.now() - t0, detail: msg });
+        return { ok: Boolean(focusRes && focusRes.ok), lane: "L0", target, display: onDisp.display, reply: msg };
+      }
+
+      const plan = resolveMonitorWindowMove((winsRes && winsRes.windows) || [], allDisplays, {
+        windowQuery: route.windowQuery,
+        monitorQuery: route.monitorQuery,
+        foregroundHwnd: (winsRes && winsRes.foregroundHwnd) || 0,
+      });
+      if (!plan.ok) {
+        const msg = plan.error && plan.error.startsWith("display_not_found")
+          ? `Couldn't find display "${route.monitorQuery}".`
+          : `Couldn't find window "${route.windowQuery}" to move.`;
+        sendBar({ type: "say", text: msg });
+        recordAndPushMetric({ lane: "L0", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: plan.error });
+        return { ok: false, lane: "L0", error: plan.error, reply: msg };
+      }
+      if (activeMode === "guide" || activeMode === "dry-run") {
+        sendOverlay({ kind: "spotlight", rect: plan.destRect, label: `Move ${plan.window.appName} here` });
+        const msg = `Preview: would move ${plan.window.appName} to ${plan.targetDisplay.label}`;
+        sendBar({ type: "say", text: msg });
+        return { ok: true, lane: "L0", plan, reply: msg };
+      }
+      const mv = await uia.moveWindow({ hwnd: plan.window.hwnd, ...plan.destRect, activate: true });
+      if (perceptionEngine) perceptionEngine.notifyActionVerification({ includeVisualGrid: false });
+      const msg = mv && mv.ok
+        ? `Moved ${plan.window.appName} to ${plan.targetDisplay.label}`
+        : `Couldn't move ${plan.window.appName} to ${plan.targetDisplay.label}`;
+      sendBar({ type: "say", text: msg });
+      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(mv && mv.ok), elapsedMs: Date.now() - t0, detail: msg });
+      return { ok: Boolean(mv && mv.ok), lane: "L0", window: plan.window, display: plan.targetDisplay, rect: (mv && mv.rect) || plan.destRect, reply: msg };
     }
 
     // Spatial Window Targeting ("switch to the window on the left", "close the app above Chrome")
@@ -2567,6 +2629,8 @@ function handleBridgeStatus() {
     recentMemoryCount: followUpMemory ? followUpMemory.size() : 0,
     runModes: runModesStatus(cfg),
     coach: coachSession ? coachSession.status() : { active: false },
+    perception: perceptionEngine ? perceptionEngine.status() : null,
+    displayTopology: computeDesktopTopology(getNormalizedDisplays()),
     queue: appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0, active: [], queued: [] },
     resilience: crashShield.stats(),
     update: lastUpdateCheck,
@@ -3441,6 +3505,54 @@ function handleBridgeAudit({ limit = 40 } = {}) {
     stats: auditLedger ? auditLedger.stats() : { persistedCount: 0 },
     visionBudget: visionBudget ? visionBudget.stats() : null,
   };
+}
+
+async function handleBridgePerception(body = {}) {
+  if (!perceptionEngine) return { ok: false, error: "perception_unavailable" };
+  const action = String(body.action || (body.method === "GET" ? "observe" : "observe")).toLowerCase();
+  if (action === "status") {
+    return { ok: true, ...perceptionEngine.status() };
+  }
+  if (action === "start") {
+    return {
+      ok: true,
+      ...perceptionEngine.startSession({
+        isActiveTask: () => Boolean(isBusy || brainTaskActive),
+        includeVisualGrid: body.includeVisualGrid !== false,
+      }),
+    };
+  }
+  if (action === "stop") {
+    perceptionEngine.stopSession();
+    return { ok: true, ...perceptionEngine.status() };
+  }
+  if (action === "roi") {
+    if (!body.rect || typeof body.rect !== "object") {
+      return { ok: false, error: "rect_required" };
+    }
+    return perceptionEngine.captureTargetRoi(body.rect, {
+      padding: body.padding !== undefined ? Number(body.padding) : 48,
+      quality: body.quality !== undefined ? Number(body.quality) : 75,
+    });
+  }
+  if (action === "resolve_target") {
+    const state =
+      body.refresh || !perceptionEngine.newest()
+        ? await perceptionEngine.observe({
+            includeVisualGrid: Boolean(body.includeVisualGrid),
+            includeDom: body.includeDom !== false,
+            includeOcr: Boolean(body.includeOcr),
+          })
+        : perceptionEngine.newest();
+    return perceptionEngine.resolveVisibleTarget(body.query || "", state);
+  }
+  const state = await perceptionEngine.observe({
+    includeVisualGrid: Boolean(body.includeVisualGrid),
+    includeDom: body.includeDom !== false,
+    includeOcr: Boolean(body.includeOcr),
+    includeWindows: Boolean(body.includeWindows),
+  });
+  return { ok: true, state };
 }
 
 async function handleBridgeDoctor() {
@@ -4615,9 +4727,17 @@ app.whenReady().then(async () => {
   registerIpc();
   if (!SMOKE_MODE) updater.start();
 
-  screen.on("display-added", () => createAllOverlays());
-  screen.on("display-removed", () => createAllOverlays());
-  screen.on("display-metrics-changed", () => createAllOverlays());
+  function handleDisplayHotplug() {
+    createAllOverlays();
+    lastFrameMapping = null;
+    if (snapshotCache) snapshotCache.noteMutation();
+    if (perceptionEngine) perceptionEngine.noteDisplayHotplug();
+    activeDisplay = resolveCurrentDisplay();
+  }
+
+  screen.on("display-added", handleDisplayHotplug);
+  screen.on("display-removed", handleDisplayHotplug);
+  screen.on("display-metrics-changed", handleDisplayHotplug);
 
   try {
     globalShortcut.register(store.getAll().hotkey || "Control+Space", () => toggleBarVisibility());
@@ -4739,6 +4859,56 @@ app.whenReady().then(async () => {
     sendPaste: () => dispatchUserCommand("paste", { fromWorkflow: true }),
   });
 
+  perceptionEngine = new SemanticPerceptionEngine({
+    getDisplays: () => getNormalizedDisplays(),
+    getPointer: () => (win32 ? win32.getCursorPos() : { x: 0, y: 0 }),
+    getShieldState: () => getEffectiveShieldState(),
+    fetchUiaSnapshot: async () => {
+      const r = await getUiaSnapshotFast(220).catch(() => null);
+      return (r && r.snapshot) || lastUiaSnapshot;
+    },
+    fetchWindows: async () => {
+      if (!uia) return [];
+      const r = await uia.windows({ selfPid: process.pid }).catch(() => null);
+      return (r && r.windows) || [];
+    },
+    fetchDomSnapshot: async () => {
+      if (!extensionBridge || !extensionBridge.isConnected()) return null;
+      const blocked = readBlock();
+      if (blocked) return blocked;
+      return extensionBridge.request("dom.inspect", { limit: 60 }, 2500).catch(() => null);
+    },
+    fetchOcr: async () => handleBridgeOcr({}),
+    captureNativeGrid: async ({ display, passwordRects }) => {
+      if (!uia || !display) return null;
+      const blocked = readBlock();
+      if (blocked) return blocked;
+      return uia.capture({
+        x: display.originX,
+        y: display.originY,
+        w: display.screenWidth,
+        h: display.screenHeight,
+        outW: 256,
+        outH: 144,
+        passwordRects: passwordRects || [],
+        skipJpeg: true,
+        includeGrid: true,
+      });
+    },
+    captureNativeRoi: async (captureArgs) => {
+      if (!uia) return { ok: false, error: "uia_unavailable" };
+      const blocked = readBlock();
+      if (blocked) return blocked;
+      const scan = await fastPrivacyScan();
+      const postBlock = readBlock();
+      if (postBlock) return postBlock;
+      return uia.capture({
+        ...captureArgs,
+        passwordRects: (scan && scan.passwordRects) || captureArgs.passwordRects || [],
+      });
+    },
+  });
+
   desktopBridge = new DesktopBridge({
     onDo: handleBridgeDo,
     onWindows: handleBridgeWindows,
@@ -4782,6 +4952,7 @@ app.whenReady().then(async () => {
     onModes: handleBridgeModes,
     onOrganize: handleBridgeOrganize,
     onCoach: handleBridgeCoach,
+    onPerception: handleBridgePerception,
   });
   try {
     await desktopBridge.start();
@@ -4832,6 +5003,7 @@ app.on("will-quit", async () => {
   if (clipboardEngine) clipboardEngine.stopPolling();
   if (routineScheduler) routineScheduler.stop();
   if (screenWatcher) screenWatcher.stopAll();
+  if (perceptionEngine) perceptionEngine.stopSession();
   if (l4CapturePump) l4CapturePump.stop();
   if (executor) executor.abort();
   if (uia) uia.close();

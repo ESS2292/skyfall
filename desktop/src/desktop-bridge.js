@@ -109,6 +109,7 @@ class DesktopBridge {
     onModes,
     onOrganize,
     onCoach,
+    onPerception,
   } = {}) {
     this.bridgeFile = bridgeFile;
     this.token = crypto.randomBytes(32).toString("hex");
@@ -155,6 +156,7 @@ class DesktopBridge {
       onModes,
       onOrganize,
       onCoach,
+      onPerception,
     };
   }
 
@@ -255,7 +257,9 @@ class DesktopBridge {
             (pathname === "/v1/modes" && (!actionLow || actionLow === "status")) ||
             (pathname === "/v1/organize" && (actionLow === "preview" || actionLow === "status")) ||
             // Coach & screen notes only draw on the overlay; they never click or type.
-            pathname === "/v1/coach";
+            pathname === "/v1/coach" ||
+            // Local perception only observes/resolves locally and never injects OS input or cloud calls.
+            pathname === "/v1/perception";
           if (!isReadOnlySubAction) {
             try {
               const scopeState = await this.handlers.onGetScope();
@@ -544,6 +548,12 @@ class DesktopBridge {
             return send(400, { ok: false, error: "notes must be an array" });
           }
           const out = this.handlers.onCoach ? await this.handlers.onCoach({ method, ...body }) : { ok: false, error: "unhandled" };
+          return send(200, out);
+        }
+        if (pathname === "/v1/perception") {
+          const out = this.handlers.onPerception
+            ? await this.handlers.onPerception({ method, ...body })
+            : { ok: false, error: "unhandled" };
           return send(200, out);
         }
         return send(404, { ok: false, error: "not_found" });

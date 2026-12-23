@@ -2598,6 +2598,69 @@ namespace SkyfallUia
             };
         }
 
+        private static string ComputeLumaGridBase64(Drawing.Bitmap bmp, int cols = 16, int rows = 16)
+        {
+            if (bmp == null || bmp.Width < 2 || bmp.Height < 2) return "";
+            int w = bmp.Width;
+            int h = bmp.Height;
+            var grid = new byte[cols * rows];
+            BitmapData data = null;
+            try
+            {
+                data = bmp.LockBits(new Drawing.Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                int stride = Math.Abs(data.Stride);
+                int totalBytes = stride * h;
+                if (totalBytes <= 0) return "";
+                var pixels = new byte[totalBytes];
+                Marshal.Copy(data.Scan0, pixels, 0, totalBytes);
+
+                for (int gy = 0; gy < rows; gy++)
+                {
+                    int y0 = (gy * h) / rows;
+                    int y1 = Math.Max(y0 + 1, ((gy + 1) * h) / rows);
+                    int yStep = Math.Max(1, (y1 - y0) / 6);
+                    for (int gx = 0; gx < cols; gx++)
+                    {
+                        int x0 = (gx * w) / cols;
+                        int x1 = Math.Max(x0 + 1, ((gx + 1) * w) / cols);
+                        int xStep = Math.Max(1, (x1 - x0) / 6);
+                        long sum = 0;
+                        int count = 0;
+                        for (int py = y0; py < y1; py += yStep)
+                        {
+                            int rowBase = (data.Stride >= 0 ? py : (h - 1 - py)) * stride;
+                            for (int px = x0; px < x1; px += xStep)
+                            {
+                                int idx = rowBase + px * 4;
+                                if (idx + 2 < totalBytes)
+                                {
+                                    // Format32bppArgb in memory on little-endian x64 is B, G, R, A
+                                    int b = pixels[idx];
+                                    int g = pixels[idx + 1];
+                                    int r = pixels[idx + 2];
+                                    sum += (r * 77 + g * 150 + b * 29) >> 8;
+                                    count++;
+                                }
+                            }
+                        }
+                        grid[gy * cols + gx] = (byte)(count > 0 ? Math.Min(255, sum / count) : 0);
+                    }
+                }
+                return Convert.ToBase64String(grid);
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (data != null)
+                {
+                    try { bmp.UnlockBits(data); } catch { }
+                }
+            }
+        }
+
         private static Dictionary<string, object> HandleCapture(Dictionary<string, object> req)
         {
             var swTotal = Stopwatch.StartNew();
@@ -2608,6 +2671,8 @@ namespace SkyfallUia
             int outW = GetInt(req, "outW", 0);
             int outH = GetInt(req, "outH", 0);
             int quality = Math.Max(30, Math.Min(95, GetInt(req, "quality", 75)));
+            bool skipJpeg = GetBool(req, "skipJpeg", false);
+            bool includeGrid = GetBool(req, "includeGrid", true);
 
             if (w < 16 || h < 16)
             {
@@ -2719,6 +2784,28 @@ namespace SkyfallUia
                         }
                     }
 
+                    string lumaGridB64 = includeGrid ? ComputeLumaGridBase64(bmp, 16, 16) : "";
+                    if (skipJpeg)
+                    {
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", true },
+                            { "jpegBase64", "" },
+                            { "lumaGrid", lumaGridB64 },
+                            { "width", outW },
+                            { "height", outH },
+                            { "cropX", x },
+                            { "cropY", y },
+                            { "cropW", w },
+                            { "cropH", h },
+                            { "passwordRectsMasked", maskedCount },
+                            { "captureMs", captureMs },
+                            { "encodeMs", 0L },
+                            { "elapsedMs", swTotal.ElapsedMilliseconds },
+                            { "via", "native-gdi-grid" }
+                        };
+                    }
+
                     using (var ms = new MemoryStream(65536))
                     {
                         var codec = GetJpegCodec();
@@ -2740,8 +2827,13 @@ namespace SkyfallUia
                         {
                             { "ok", true },
                             { "jpegBase64", b64 },
+                            { "lumaGrid", lumaGridB64 },
                             { "width", outW },
                             { "height", outH },
+                            { "cropX", x },
+                            { "cropY", y },
+                            { "cropW", w },
+                            { "cropH", h },
                             { "passwordRectsMasked", maskedCount },
                             { "captureMs", captureMs },
                             { "encodeMs", encodeMs },

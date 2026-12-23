@@ -244,7 +244,19 @@ class UiaClient {
     return this.request("privacy_scan", { selfPid, targetPid: Number(targetPid) || 0 }, 1500);
   }
 
-  capture({ x = 0, y = 0, w = 0, h = 0, outW = 0, outH = 0, quality = 75, passwordRects = [], privateFrame = null } = {}) {
+  capture({
+    x = 0,
+    y = 0,
+    w = 0,
+    h = 0,
+    outW = 0,
+    outH = 0,
+    quality = 75,
+    passwordRects = [],
+    privateFrame = null,
+    skipJpeg = false,
+    includeGrid = true,
+  } = {}) {
     const payload = {
       x: Math.round(Number(x) || 0),
       y: Math.round(Number(y) || 0),
@@ -253,7 +265,9 @@ class UiaClient {
       outW: Math.round(Number(outW) || 0),
       outH: Math.round(Number(outH) || 0),
       quality: Math.max(30, Math.min(95, Math.round(Number(quality) || 75))),
+      includeGrid: includeGrid !== false,
     };
+    if (skipJpeg) payload.skipJpeg = true;
     if (Array.isArray(passwordRects) && passwordRects.length) {
       payload.passwordRects = passwordRects;
     }

@@ -253,6 +253,33 @@ function classifySpatialWindowCommand(rawText) {
     return "focus";
   };
 
+  // Multi-monitor move: "move Chrome to monitor 2", "move this window to the right monitor", "send VS Code to the next display"
+  const monMove =
+    /^(?:move|send|put)\s+(?:the\s+)?(.+?)\s+(?:to|onto|on)\s+(?:the\s+|my\s+)?((?:primary|main|left|leftmost|right|rightmost|middle|center|portrait|vertical|next|other|first|second|third|fourth)\s+(?:monitor|display|screen)|(?:monitor|display|screen)\s+#?\d+)$/i.exec(
+      trimmed
+    );
+  if (monMove) {
+    return {
+      lane: "L0",
+      kind: "monitor_window_move",
+      windowQuery: monMove[1].trim(),
+      monitorQuery: monMove[2].trim(),
+    };
+  }
+
+  // Multi-monitor focus: "switch to the window on monitor 2", "focus the app on the portrait display"
+  const monFocus =
+    /^(?:switch\s+to|go\s+to|focus|activate)\s+(?:the\s+)?(?:app|window)\s+on\s+(?:the\s+|my\s+)?((?:primary|main|left|leftmost|right|rightmost|middle|center|portrait|vertical|first|second|third|fourth)\s+(?:monitor|display|screen)|(?:monitor|display|screen)\s+#?\d+)$/i.exec(
+      trimmed
+    );
+  if (monFocus) {
+    return {
+      lane: "L0",
+      kind: "monitor_window_focus",
+      monitorQuery: monFocus[1].trim(),
+    };
+  }
+
   // Relative to a named anchor: "close the app above Chrome", "switch to the window left of Code"
   const anchored = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize)\s+(?:the\s+)?(?:app|window)\s+(above|over|below|under|underneath|beneath|to\s+the\s+left\s+of|left\s+of|to\s+the\s+right\s+of|right\s+of|beside|next\s+to)\s+(.+)$/i.exec(trimmed);
   if (anchored) {

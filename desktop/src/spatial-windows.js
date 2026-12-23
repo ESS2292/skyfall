@@ -9,6 +9,8 @@
  *   - Absolute screen-edge positions: "focus the leftmost window", "switch to the rightmost app"
  */
 
+const { pickDisplayForRect, resolveDisplayByQuery } = require("./displays");
+
 const APP_ALIASES = {
   "google chrome": "chrome",
   "microsoft edge": "msedge",
@@ -229,8 +231,68 @@ function resolveSpatialWindow(windows, { direction, anchorQuery = "", foreground
   };
 }
 
+/**
+ * Return all usable windows whose center lies on the display matched by `monitorQuery`.
+ */
+function listWindowsOnDisplay(windows, displays, monitorQuery = "") {
+  const disp = resolveDisplayByQuery(displays, monitorQuery);
+  if (!disp) return { ok: false, error: `display_not_found:${monitorQuery}`, display: null, windows: [] };
+  const usable = (Array.isArray(windows) ? windows : []).filter(isUsableWindow);
+  const matched = usable.filter((w) => {
+    const owner = pickDisplayForRect(displays, w.rect);
+    return owner && String(owner.id) === String(disp.id);
+  });
+  return { ok: true, display: disp, windows: matched };
+}
+
+/**
+ * Compute target window and destination physical bounds to move a window onto another monitor
+ * (preserving relative size while fitting cleanly inside the target monitor's work area).
+ */
+function resolveMonitorWindowMove(windows, displays, { windowQuery = "", monitorQuery = "", foregroundHwnd = 0 } = {}) {
+  const usable = (Array.isArray(windows) ? windows : []).filter(isUsableWindow);
+  if (!usable.length) return { ok: false, error: "no_visible_windows" };
+
+  const isCurrent = !windowQuery || /^(?:this|the|current|active)(?:\s+(?:window|app))?$/i.test(String(windowQuery).trim());
+  const targetWin = isCurrent ? findAnchorWindow(usable, "", foregroundHwnd) : findAnchorWindow(usable, windowQuery, foregroundHwnd);
+  if (!targetWin) {
+    return { ok: false, error: `window_not_found:${windowQuery || "foreground"}` };
+  }
+
+  const currentDisp = pickDisplayForRect(displays, targetWin.rect);
+  const destDisp = resolveDisplayByQuery(displays, monitorQuery, currentDisp);
+  if (!destDisp) {
+    return { ok: false, error: `display_not_found:${monitorQuery}` };
+  }
+
+  const workX = Number.isFinite(destDisp.workOriginX) ? destDisp.workOriginX : destDisp.originX;
+  const workY = Number.isFinite(destDisp.workOriginY) ? destDisp.workOriginY : destDisp.originY;
+  const workW = Math.max(240, Number(destDisp.workWidth) || destDisp.screenWidth);
+  const workH = Math.max(180, Number(destDisp.workHeight) || destDisp.screenHeight);
+
+  const srcW = Math.max(240, Number(targetWin.rect && targetWin.rect.w) || 900);
+  const srcH = Math.max(180, Number(targetWin.rect && targetWin.rect.h) || 640);
+  const scaleRatio =
+    currentDisp && currentDisp.scale && destDisp.scale ? destDisp.scale / currentDisp.scale : 1;
+
+  const newW = Math.min(workW, Math.max(240, Math.round(srcW * scaleRatio)));
+  const newH = Math.min(workH, Math.max(180, Math.round(srcH * scaleRatio)));
+  const newX = Math.round(workX + Math.max(0, (workW - newW) / 2));
+  const newY = Math.round(workY + Math.max(0, (workH - newH) / 2));
+
+  return {
+    ok: true,
+    window: targetWin,
+    sourceDisplay: currentDisp,
+    targetDisplay: destDisp,
+    destRect: { x: newX, y: newY, w: newW, h: newH },
+  };
+}
+
 module.exports = {
   resolveSpatialWindow,
+  resolveMonitorWindowMove,
+  listWindowsOnDisplay,
   findAnchorWindow,
   normalizeDirection,
   windowCenter,
