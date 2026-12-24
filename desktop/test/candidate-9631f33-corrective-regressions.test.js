@@ -108,8 +108,16 @@ async function runExtractedSmoke(overrides = {}) {
         if (ev === "msg:task.updated") this._task = fn;
       },
       sendFrame() {},
-      sendText() {
-        if (this._task) this._task({ state: "done", task_id: 7, id: 7 });
+      sendText(_text, opts = {}) {
+        if (this._task) {
+          this._task({
+            state: "done",
+            task_id: 7,
+            id: 7,
+            request_id: opts.request_id,
+            session_generation: opts.session_generation,
+          });
+        }
       },
       stop: async () => {},
       verified: true,
@@ -122,6 +130,8 @@ async function runExtractedSmoke(overrides = {}) {
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout,
     Buffer,
+    Date,
+    Math,
     activeDisplay: null,
     cancellationController: { currentEpoch: () => 1 },
     sessionManager: { state: { generation: 1 }, currentRevision: () => 1 },
@@ -480,8 +490,8 @@ test("Finding 4: smoke check fails closed on timeout and failed prerequisites, a
         if (ev === "msg:task.updated") this._task = fn;
       },
       sendFrame() {},
-      sendText() {
-        if (this._task) this._task({ state: "done", task_id: 1 });
+      sendText(_text, opts = {}) {
+        if (this._task) this._task({ state: "done", task_id: 1, request_id: opts.request_id, session_generation: opts.session_generation });
       },
       stop: async () => {},
       verified: false,

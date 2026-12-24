@@ -44,6 +44,11 @@
   - **Upgrade 12:** Bound both `brain/src/freefall/server/dispatch.py` `computer.commands` sender paths (`WireSink.execute` & `SessionBrain._release_after_stalled_move`) to Desktop `bindAndValidateBrainCommandBatch` via `skyfall.proposal.v1` envelopes.
   - **Upgrades 25 & 30:** Added `scripts/measure-physical-takeover.js` (live `SKYF`-tagged negative control + mid-drag cancellation/queue-suppression/`stuckInputs: 0` + interactive human hardware protocol) while keeping the synthetic detector-to-release microbenchmark explicitly separated, and rewrote `scripts/run-ascension-benchmarks.js` with `verifyIndependentCommandEffect` (`58/60` = `96.67%` zero-model routing; `35/35` = `100%` of attempted disposable commands & `12/12` async hook turns independently verified; `23/60` skipped to preserve live user apps/browser/audio; `2/60` L4 unsupported in Zero-Cloud; `0` model requests).
   - **Release Provenance & Candidate Packaging:** Reconciled published GitHub `v3.2.0` (`ec779aa8...`, `157,222,776` B, built by `.github/workflows/release.yml` on `windows-latest`) vs local prior (`eb304406...`, `164,337,110` B), proved `panel.html` 3-way EOL provenance (`448,968` B mixed EOL `bb8c6dc3...` vs `448,506` B LF blob `8b4a6f39...` vs `449,046` B CRLF checkout `b9513a70...`), added `"mcp/ui/dist/panel.html"` to `brain/pyproject.toml` `[tool.setuptools.package-data]` (fixing missing wheel asset in `v3.2.0`), guarded `--smoke` against host plugin writes, and hardened `.github/workflows/release.yml` with final-bytes unpacked smoke verification and clobber protection while preserving public `v3.2.0` untouched.
+- [x] **Follow-up independent audit corrective pass (`0e088ca` → current HEAD)**
+  - Destination binding stops dependent writes after focus drift (`drift.cjs` no longer dispatches `type hello` onto Notepad).
+  - Canonical URL rules preserve Gmail account/fragment and YouTube video-route identity (`urls.cjs` false positives now fail).
+  - Smoke PASS requires request correlation plus matching task identity (`smoke-id.cjs` unrelated completions fail).
+  - Benchmark overlay/settings commands use production `local-ui-commands.js`; telemetry no longer counts ordinary HTTP as model calls (`meter.cjs`).
 
 ---
 
