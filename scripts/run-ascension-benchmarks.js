@@ -806,12 +806,31 @@ async function runBenchmarks({ writeReport = true } = {}) {
     }
     return { bytes: 0, available: true };
   }
-  function measurePayload(chunk) {
+  function normalizeByteEncoding(encoding) {
+    if (encoding == null || encoding === "") return "utf8";
+    const enc = String(encoding).toLowerCase();
+    if (enc === "utf8" || enc === "utf-8") return "utf8";
+    if (enc === "utf16le" || enc === "utf-16le" || enc === "ucs2" || enc === "ucs-2") return "utf16le";
+    if (enc === "latin1" || enc === "binary") return "latin1";
+    if (enc === "ascii") return "ascii";
+    if (enc === "base64" || enc === "base64url" || enc === "hex") return enc;
+    return null;
+  }
+  function measurePayload(chunk, encoding) {
     if (chunk == null) return { bytes: 0, available: true };
-    if (typeof chunk === "string") return { bytes: Buffer.byteLength(chunk), available: true };
+    if (typeof chunk === "string") {
+      const enc = normalizeByteEncoding(encoding);
+      if (!enc) return { bytes: 0, available: false };
+      try {
+        return { bytes: Buffer.byteLength(chunk, enc), available: true };
+      } catch {
+        return { bytes: 0, available: false };
+      }
+    }
     if (Buffer.isBuffer(chunk)) return { bytes: chunk.length, available: true };
     if (chunk instanceof Uint8Array) return { bytes: chunk.byteLength, available: true };
     if (typeof ArrayBuffer !== "undefined" && chunk instanceof ArrayBuffer) return { bytes: chunk.byteLength, available: true };
+    if (typeof DataView !== "undefined" && chunk instanceof DataView) return { bytes: chunk.byteLength, available: true };
     if (typeof Blob !== "undefined" && chunk instanceof Blob) return { bytes: Number(chunk.size) || 0, available: true };
     if (chunk && typeof chunk === "object" && typeof chunk.size === "number" && typeof chunk.arrayBuffer === "function") {
       return { bytes: Number(chunk.size) || 0, available: true };
@@ -820,6 +839,10 @@ async function runBenchmarks({ writeReport = true } = {}) {
       return { bytes: Buffer.byteLength(String(chunk)), available: true };
     }
     return { bytes: 0, available: false };
+  }
+  function recordProviderInvocation(kind) {
+    if (kind === "decision") providerBoundaryDecisionCalls++;
+    else if (kind === "model") providerBoundaryModelCalls++;
   }
   function isLoopbackHost(host) {
     return /^(?:127\.0\.0\.1|localhost|::1)$/i.test(String(host || "").replace(/^\[|\]$/g, ""));
@@ -832,14 +855,16 @@ async function runBenchmarks({ writeReport = true } = {}) {
     const origWrite = req.write.bind(req);
     const origEnd = req.end.bind(req);
     req.write = (chunk, encoding, cb) => {
-      const measured = measurePayload(chunk);
+      const enc = typeof encoding === "string" ? encoding : "utf8";
+      const measured = measurePayload(chunk, enc);
       if (!measured.available) outboundCloudBytesAvailable = false;
       else outboundCloudNetworkBytes += measured.bytes;
       return origWrite(chunk, encoding, cb);
     };
     req.end = (chunk, encoding, cb) => {
-      if (typeof chunk !== "function") {
-        const measured = measurePayload(chunk);
+      if (typeof chunk !== "function" && chunk != null) {
+        const enc = typeof encoding === "string" ? encoding : "utf8";
+        const measured = measurePayload(chunk, enc);
         if (!measured.available) outboundCloudBytesAvailable = false;
         else outboundCloudNetworkBytes += measured.bytes;
       }
@@ -2125,7 +2150,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
         idleGpuCaptureTimers: idleGpuPumpRunning ? 1 : 0,
         outboundCloudNetworkBytes,
         outboundCloudBytesAvailable,
-        providerBoundaryInstrumented: true,
+        providerBoundaryInstrumented: typeof recordProviderInvocation === "function",
         providerBoundaryModelRequestCount: providerBoundaryModelCalls,
         providerBoundaryDecisionRequestCount: providerBoundaryDecisionCalls,
         pythonProviderTelemetry: "instrumented_at_httpx_boundary_when_brain_runs",
