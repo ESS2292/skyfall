@@ -58,6 +58,11 @@
   - Fresh destination evidence now authorizes typing, chords, mouse, and scroll. Stale snapshots cannot authorize writes.
   - Wrong-field typing stops before input. Nested browser tab identity succeeds. Duplicate URL selectors fail. UTF-16LE payloads measure correctly.
   - Evidence: `docs/ascension-execution-safety-final-report.md`.
+- [x] **Target integrity correction (`7b337da` → tested production `9693c94`)**
+  - Window changes during extension reads no longer redirect enter, click, or scroll.
+  - Same-tab navigation no longer redirects typing. Shared AutomationId cannot hide a changed runtime ID.
+  - Production Win32 driver now supplies pointer-recipient lookup. Unknown recipients fail closed.
+  - Evidence: `docs/ascension-target-integrity-final-report.md` and `docs/ascension-mutation-path-audit.md`.
 
 ---
 

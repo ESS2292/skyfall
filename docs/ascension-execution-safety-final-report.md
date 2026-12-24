@@ -25,7 +25,7 @@ The documentation commit that records this report is separate from the tested pr
 6. **Encoding.** `request.write("hello", "utf16le")` was measured as UTF-8, 5 bytes instead of 10.
 7. **Static analysis.** `scripts/check-undefined-vars.js` searched for one identifier name.
 
-Provider-boundary counters were initialized and reported as instrumented without a positive increment path in the extracted benchmark slice. Ordinary HTTPS correctly stayed at zero, but zero was not independently proven by a provider invocation.
+Provider-boundary counters were initialized and reported as instrumented without a positive increment path in the extracted benchmark slice. Ordinary HTTPS correctly stayed at zero, but zero was not independently proven by a provider invocation. A later pass invoked the real Python provider adapter against a local mock; see `docs/ascension-target-integrity-final-report.md`.
 
 ## 6. Architectural corrections
 
