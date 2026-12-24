@@ -8,6 +8,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.js",
+    "lint:undef": "node ../scripts/check-undefined-vars.js",
     "smoke": "node scripts/smoke-e2e.js",
     "dist:win": "electron-builder --config scripts/builder-config.js --win nsis --x64 --publish never"
   },

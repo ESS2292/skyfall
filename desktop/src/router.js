@@ -378,7 +378,10 @@ function classifyCommand(rawInput) {
   const followUpRoute = classifyFollowUpCommand(text);
   if (followUpRoute) return followUpRoute;
 
-  // Instant local mouse clicks at the user's current pointer ("right click", "double click", "right click this")
+  // Instant local mouse clicks at the user's current pointer ("left click", "right click", "double click")
+  if (/^(?:left[\s-]+click)(?:\s+(?:on\s+)?(?:this|here|under\s+(?:the\s+|my\s+)?cursor))?$/i.test(text)) {
+    return { lane: "L0", kind: "mouse_local", button: "left", count: 1, label: "Left-clicked" };
+  }
   if (/^(?:right[\s-]+click)(?:\s+(?:on\s+)?(?:this|here|under\s+(?:the\s+|my\s+)?cursor))?$/i.test(text)) {
     return { lane: "L0", kind: "mouse_local", button: "right", count: 1, label: "Right-clicked" };
   }

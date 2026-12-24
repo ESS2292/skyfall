@@ -1030,7 +1030,7 @@ async function dispatchUserCommand(rawText, opts = {}) {
   }
 }
 
-async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false, route, onBrainStart } = {}) {
+async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false, route, onBrainStart, expectedDestination = null } = {}) {
   const clean = String(rawText || "").trim();
   if (!clean) return { ok: false };
   const t0 = Date.now();
@@ -1052,7 +1052,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
               await refreshUiaSnapshot().catch(() => null);
             }
           }
-          return dispatchUserCommand(cmd, { isBatchChild: true });
+          return dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination });
         },
         taskQueue: appTaskQueue,
         activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
@@ -1092,7 +1092,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     if (wfMatch) {
       sendBar({ type: "say", text: `Running shortcut "${wfMatch.workflow.name}" (${wfMatch.resolvedSteps.length} step${wfMatch.resolvedSteps.length === 1 ? "" : "s"})…` });
       for (const step of wfMatch.resolvedSteps) {
-        const r = await dispatchUserCommand(step, { fromWorkflow: true });
+        const r = await dispatchUserCommand(step, { fromWorkflow: true, expectedDestination });
         if (!r || !r.ok) return r;
       }
       return { ok: true, lane: "L0", workflow: wfMatch.workflow.name };
@@ -1163,7 +1163,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (isBusy || brainTaskActive) {
         triggerHardStop("voice-redirection");
       }
-      const repRes = await dispatchUserCommand(route.replacementCommand, { fromWorkflow: true });
+      const repRes = await dispatchUserCommand(route.replacementCommand, { fromWorkflow: true, expectedDestination });
       const prefix = cancelledPending > 0 ? `Cancelled ${cancelledPending} pending step(s) and ran replacement: ` : "";
       const msg = `${prefix}${(repRes && repRes.reply) || route.replacementCommand}`;
       sendBar({ type: "say", text: msg });
@@ -1229,7 +1229,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         sendBar({ type: "say", text: msg });
         return { ok: false, lane: "L0", error: last ? "sensitive_replay_blocked" : "no_recent_task", reply: msg };
       }
-      return dispatchUserCommand(last.replayCommand, { fromWorkflow: true });
+      return dispatchUserCommand(last.replayCommand, { fromWorkflow: true, expectedDestination });
     }
 
     if (route.kind === "followup_return" || route.kind === "followup_check") {
@@ -1501,6 +1501,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           appName: destCheck.appName,
           hwnd: destCheck.hwnd,
           windowTitle: destCheck.windowTitle,
+          pid: destCheck.pid,
+          tabId: destCheck.tabId,
+          documentId: destCheck.documentId,
+          focus: destCheck.focus,
         });
         if (!boundCheck.ok) {
           sendBar({ type: "say", text: boundCheck.reply || "Stopped typing because the destination changed." });
@@ -3295,7 +3299,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
         }
         let res;
         try {
-          res = await dispatchUserCommand(command, { onBrainStart });
+          res = await dispatchUserCommand(command, { onBrainStart, expectedDestination });
         } finally {
           if (injectingRoute && uia && typeof uia.takeover === "function" && !brainTaskActive) {
             uia.takeover({ mode: "disarm" }).catch(() => {});
@@ -3963,7 +3967,7 @@ async function handleBridgeBatch({ commands = [], mode = null } = {}) {
   try {
     const result = await runParallelBatch(commands, {
       classify: classifyCommand,
-      executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true }),
+      executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: null }),
       mode: activeMode,
       taskQueue: appTaskQueue,
       activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
@@ -4670,6 +4674,10 @@ async function revalidateInputDestination({
     appName: focusInfo.appName || "",
     windowTitle: focusInfo.windowTitle || "",
     hwnd: Number(focusInfo.hwnd || 0),
+    pid: Number(focusInfo.pid || 0) || 0,
+    tabId: focusInfo.tabId,
+    documentId: focusInfo.url || focusInfo.documentId || "",
+    focus: focusInfo.focus || null,
   };
 }
 
