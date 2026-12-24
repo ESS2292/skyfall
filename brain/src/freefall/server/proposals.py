@@ -111,9 +111,13 @@ def build_command_proposal_envelope(
     instr_rev = max(1, int(getattr(session, "instruction_revision", 1) or 1))
     task_id_val = getattr(session, "current_task_id", None)
     if task_id_val is None:
+        task_id_val = getattr(session, "current", None)
+    if task_id_val is None:
         active_task = getattr(session, "active", None)
         task_id_val = getattr(active_task, "id", None) if active_task is not None else None
-    task_id = str(task_id_val if task_id_val is not None else f"task_{session_id}")
+    if task_id_val is None or str(task_id_val).strip() == "":
+        raise ValueError("missing_active_task_id")
+    task_id = str(task_id_val).strip()
 
     issued_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     expires_at = issued_ms + max(1_000, min(120_000, int(ttl_ms)))

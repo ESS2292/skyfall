@@ -94,21 +94,48 @@ const KNOWN_DISTINCT_PROCESSES = new Set(
   Object.values(PROCESS_FAMILY_EQUIVALENTS).flat()
 );
 
-// Explicit legitimate cross-domain redirect & shortlink equivalences (never loose substring matching)
-const LEGITIMATE_HOST_REDIRECTS = {
-  "youtu.be": ["youtube.com"],
-  "youtube.com": ["youtu.be", "accounts.google.com"],
-  "gmail.com": ["mail.google.com", "accounts.google.com", "workspace.google.com"],
-  "mail.google.com": ["accounts.google.com"],
-  "docs.google.com": ["accounts.google.com", "drive.google.com"],
-  "drive.google.com": ["accounts.google.com"],
-  "twitter.com": ["x.com"],
-  "x.com": ["twitter.com"],
-  "fb.com": ["facebook.com"],
-  "redd.it": ["reddit.com"],
-  "outlook.com": ["outlook.live.com", "outlook.office.com", "login.microsoftonline.com", "login.live.com"],
-  "github.com": ["github.com"],
+// Canonical host-level redirect rules that preserve the target resource.
+// Sign-in / auth gates (e.g. accounts.google.com, login.microsoftonline.com) are NEVER treated as proving arrival.
+const CANONICAL_HOST_REDIRECTS = {
+  "youtu.be": { hosts: ["youtube.com"], mode: "youtube_shortlink" },
+  "youtube.com": { hosts: ["m.youtube.com"], mode: "preserve_path_query" },
+  "gmail.com": { hosts: ["mail.google.com"], mode: "site_root_landing", allowedRootPrefixes: ["/mail"] },
+  "mail.google.com": { hosts: ["mail.google.com"], mode: "site_root_landing", allowedRootPrefixes: ["/mail"] },
+  "twitter.com": { hosts: ["x.com"], mode: "preserve_path_query" },
+  "x.com": { hosts: ["twitter.com"], mode: "preserve_path_query" },
+  "fb.com": { hosts: ["facebook.com"], mode: "preserve_path_query" },
+  "redd.it": { hosts: ["reddit.com"], mode: "reddit_shortlink" },
+  "outlook.com": { hosts: ["outlook.live.com", "outlook.office.com"], mode: "site_root_landing", allowedRootPrefixes: ["/mail", "/owa"] },
 };
+
+const AUTH_SIGNIN_HOSTS = new Set([
+  "accounts.google.com",
+  "login.microsoftonline.com",
+  "login.live.com",
+  "auth0.com",
+  "signin.aws.amazon.com",
+]);
+
+const AUTH_SIGNIN_PATH_RX = /^\/(?:login|signin|sign-in|log-in|auth(?:\/|$)|oauth(?:2)?(?:\/|$)|sso(?:\/|$)|v\d+\/signin(?:\/|$)|session(?:\/new)?(?:\/|$))/i;
+
+const HARMLESS_TRACKING_PARAMS = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "utm_id",
+  "fbclid",
+  "gclid",
+  "dclid",
+  "msclkid",
+  "mc_cid",
+  "mc_eid",
+  "si",
+  "feature",
+  "ref_src",
+  "ref_url",
+]);
 
 function normalizeProcName(raw) {
   return String(raw || "")
@@ -129,6 +156,12 @@ function normalizeHostname(host) {
     .replace(/^www\./, "");
 }
 
+function effectivePort(urlObj) {
+  if (!urlObj) return "";
+  if (urlObj.port) return String(urlObj.port);
+  return urlObj.protocol === "http:" ? "80" : urlObj.protocol === "https:" ? "443" : "";
+}
+
 function parseHttpUrlSafe(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -136,24 +169,112 @@ function parseHttpUrlSafe(raw) {
     const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : `https://${s}`;
     const u = new URL(withProto);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-    if (!u.hostname || !u.hostname.includes(".")) return null;
+    if (!u.hostname || (!u.hostname.includes(".") && u.hostname.toLowerCase() !== "localhost")) return null;
     return u;
   } catch {
     return null;
   }
 }
 
-function isSameOrSubdomain(observedHost, baseHost) {
-  if (!observedHost || !baseHost) return false;
-  return observedHost === baseHost || observedHost.endsWith(`.${baseHost}`);
+function normalizePathSegments(pathname) {
+  const raw = String(pathname || "/").replace(/\/{2,}/g, "/");
+  const segs = raw.split("/").filter(Boolean);
+  return segs.map((seg) => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  });
+}
+
+function isAuthSigninUrl(urlObj) {
+  if (!urlObj) return false;
+  const host = normalizeHostname(urlObj.hostname);
+  if (AUTH_SIGNIN_HOSTS.has(host)) return true;
+  if (host.startsWith("login.") || host.startsWith("signin.") || host.startsWith("accounts.") || host.startsWith("auth.")) {
+    return true;
+  }
+  return AUTH_SIGNIN_PATH_RX.test(urlObj.pathname || "/");
+}
+
+function extractMeaningfulQueryParams(urlObj, { stripTracking = false, preserveKeys = null } = {}) {
+  const out = new Map();
+  if (!urlObj) return out;
+  for (const [k, v] of urlObj.searchParams.entries()) {
+    const kLow = k.toLowerCase();
+    if (stripTracking && HARMLESS_TRACKING_PARAMS.has(kLow) && (!preserveKeys || !preserveKeys.has(k))) {
+      continue;
+    }
+    if (!out.has(k)) out.set(k, []);
+    out.get(k).push(v);
+  }
+  for (const vals of out.values()) vals.sort();
+  return out;
+}
+
+function compareResourceQueryParams(expUrl, obsUrl) {
+  const expMap = extractMeaningfulQueryParams(expUrl, { stripTracking: false });
+  const expKeys = new Set(expMap.keys());
+  const obsMap = extractMeaningfulQueryParams(obsUrl, { stripTracking: true, preserveKeys: expKeys });
+
+  // Every expected query parameter must appear with exact case-sensitive values
+  for (const [k, expVals] of expMap.entries()) {
+    const obsVals = obsMap.get(k);
+    if (!obsVals || obsVals.length !== expVals.length || expVals.some((v, idx) => obsVals[idx] !== v)) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Query parameter "${k}" mismatch: expected "${expVals.join(",")}", observed "${obsVals ? obsVals.join(",") : "(missing)"}"`,
+      };
+    }
+  }
+
+  // Extra non-tracking resource-defining query parameters on observed URL also fail unless expected had none on root landing
+  for (const [k, obsVals] of obsMap.entries()) {
+    if (!expMap.has(k)) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Unexpected resource query parameter "${k}=${obsVals.join(",")}" on observed URL (${obsUrl.href})`,
+      };
+    }
+  }
+
+  return { matched: true };
+}
+
+function compareFragments(expUrl, obsUrl) {
+  const expHash = String(expUrl.hash || "").replace(/^#/, "");
+  const obsHash = String(obsUrl.hash || "").replace(/^#/, "");
+  if (expHash) {
+    if (expHash !== obsHash) {
+      return {
+        matched: false,
+        reason: "url_fragment_mismatch",
+        detail: `Expected fragment "#${expHash}", but observed "${obsHash ? `#${obsHash}` : "(none)"}"`,
+      };
+    }
+  } else if (obsHash.startsWith("/")) {
+    // SPA hash-router destination changed to a different route when none was requested
+    return {
+      matched: false,
+      reason: "url_fragment_mismatch",
+      detail: `Unexpected SPA hash route "#${obsHash}" on observed URL (${obsUrl.href})`,
+    };
+  }
+  return { matched: true };
 }
 
 /**
- * Route-specific URL destination verifier.
- * Rejects unrelated destinations and lookalike domains (`evil-example.org`, `example.org.attacker.invalid`)
- * while permitting canonical `www.`, `http->https`, sub-paths, and explicit legitimate redirect aliases.
+ * Route-specific web resource destination verifier (Upgrade 24).
+ * Compares normalized origin (scheme without downgrade, canonical host, exact effective port),
+ * complete case-sensitive meaningful path, resource-defining query parameters, and fragments.
+ * Allows canonicalization and legitimate redirects ONLY when supported by explicit rule or redirect evidence.
+ * Rejects sign-in gates, site roots when a specific resource was requested, shared prefixes,
+ * different document IDs, unexpected ports, and unrelated hosts.
  */
-function doesUrlMatchExpectedTarget(expectedTarget, observedUrl) {
+function doesUrlMatchExpectedTarget(expectedTarget, observedUrl, { redirectChain = null, permittedRedirects = null } = {}) {
   const expUrl = parseHttpUrlSafe(expectedTarget);
   if (!expUrl) {
     return { matched: false, reason: "invalid_expected_url", detail: `Invalid expected URL "${expectedTarget}"` };
@@ -167,14 +288,91 @@ function doesUrlMatchExpectedTarget(expectedTarget, observedUrl) {
     return { matched: false, reason: "unparseable_observed_url", detail: `Observed URL "${obsRaw}" is not a valid HTTP(S) destination` };
   }
 
+  // Reject sign-in / auth walls unless the user explicitly requested a sign-in URL
+  if (!isAuthSigninUrl(expUrl) && isAuthSigninUrl(obsUrl)) {
+    return {
+      matched: false,
+      reason: "auth_signin_redirect",
+      detail: `Observed sign-in/auth page (${obsUrl.href}) instead of requested resource "${expUrl.href}"`,
+    };
+  }
+
+  // Reject https -> http scheme downgrade
+  if (expUrl.protocol === "https:" && obsUrl.protocol === "http:") {
+    return {
+      matched: false,
+      reason: "url_scheme_downgrade",
+      detail: `Expected HTTPS destination "${expUrl.href}", but observed insecure HTTP "${obsUrl.href}"`,
+    };
+  }
+
+  // Enforce effective port match (allowing http:80 -> https:443 canonical upgrade)
+  const expPort = effectivePort(expUrl);
+  const obsPort = effectivePort(obsUrl);
+  const isDefaultHttpsUpgrade = expUrl.protocol === "http:" && obsUrl.protocol === "https:" && expPort === "80" && obsPort === "443";
+  if (expPort !== obsPort && !isDefaultHttpsUpgrade) {
+    return {
+      matched: false,
+      reason: "url_port_mismatch",
+      detail: `Expected port ${expPort} on "${expUrl.hostname}", but observed port ${obsPort} (${obsUrl.href})`,
+    };
+  }
+
   const expHost = normalizeHostname(expUrl.hostname);
   const obsHost = normalizeHostname(obsUrl.hostname);
+  const expSegs = normalizePathSegments(expUrl.pathname);
+  const obsSegs = normalizePathSegments(obsUrl.pathname);
 
-  const directHostMatch = isSameOrSubdomain(obsHost, expHost);
-  const allowedAliases = LEGITIMATE_HOST_REDIRECTS[expHost] || [];
-  const aliasHostMatch = allowedAliases.some((alias) => isSameOrSubdomain(obsHost, normalizeHostname(alias)));
+  // 1) Explicit redirect evidence (verified redirect chain or explicitly permitted redirect list)
+  if (Array.isArray(redirectChain) && redirectChain.length >= 2) {
+    const firstUrl = parseHttpUrlSafe(redirectChain[0]);
+    const lastUrl = parseHttpUrlSafe(redirectChain[redirectChain.length - 1]);
+    if (firstUrl && lastUrl && lastUrl.href === obsUrl.href) {
+      const startMatch = doesUrlMatchExpectedTarget(expectedTarget, firstUrl.href);
+      if (startMatch.matched) {
+        const sameCanonicalOrigin =
+          normalizeHostname(firstUrl.hostname) === obsHost &&
+          (effectivePort(firstUrl) === obsPort ||
+            (firstUrl.protocol === "http:" && obsUrl.protocol === "https:" && effectivePort(firstUrl) === "80" && obsPort === "443"));
+        const permittedList = Array.isArray(permittedRedirects) ? permittedRedirects : [];
+        const hostPermitted =
+          sameCanonicalOrigin ||
+          permittedList.some((p) => {
+            const pu = parseHttpUrlSafe(p);
+            return pu ? normalizeHostname(pu.hostname) === obsHost : normalizeHostname(p) === obsHost;
+          });
+        if (hostPermitted) {
+          return {
+            matched: true,
+            reason: "verified_redirect_chain",
+            detail: `Verified redirect from ${firstUrl.href} to ${obsUrl.href}`,
+          };
+        }
+      }
+    }
+  }
 
-  if (!directHostMatch && !aliasHostMatch) {
+  if (Array.isArray(permittedRedirects) && permittedRedirects.length > 0) {
+    for (const allowed of permittedRedirects) {
+      const allowedCheck = doesUrlMatchExpectedTarget(allowed, obsUrl.href);
+      if (allowedCheck.matched) {
+        return {
+          matched: true,
+          reason: "permitted_redirect_matched",
+          detail: `Verified permitted redirect to ${obsUrl.href}`,
+        };
+      }
+    }
+  }
+
+  // 2) Direct canonical host match (exact hostname or `www.` canonicalization ONLY — never arbitrary subdomains!)
+  const directHostMatch = expHost === obsHost;
+  const canonicalRule = CANONICAL_HOST_REDIRECTS[expHost] || null;
+  const canonicalHostMatch = Boolean(
+    canonicalRule && canonicalRule.hosts.some((h) => normalizeHostname(h) === obsHost)
+  );
+
+  if (!directHostMatch && !canonicalHostMatch) {
     return {
       matched: false,
       reason: "url_host_mismatch",
@@ -182,23 +380,77 @@ function doesUrlMatchExpectedTarget(expectedTarget, observedUrl) {
     };
   }
 
-  // If expected URL specified a non-root path on the exact same host (and did not redirect to an auth host),
-  // require the observed path to share the leading path segment rather than an unrelated repo/page.
-  const expSegs = expUrl.pathname.split("/").filter(Boolean);
-  const obsSegs = obsUrl.pathname.split("/").filter(Boolean);
-  if (directHostMatch && expSegs.length > 0 && obsSegs.length > 0) {
-    if (expSegs[0].toLowerCase() !== obsSegs[0].toLowerCase()) {
+  // 3) Specialized resource-preserving canonical shortlink / site landing rules
+  if (canonicalRule && canonicalHostMatch && !directHostMatch) {
+    if (canonicalRule.mode === "youtube_shortlink") {
+      const videoId = expSegs[0] || "";
+      const obsVid = obsUrl.searchParams.get("v") || (obsSegs[0] === "shorts" ? obsSegs[1] : "");
+      if (videoId && obsVid !== videoId) {
+        return {
+          matched: false,
+          reason: "url_resource_id_mismatch",
+          detail: `Expected YouTube video "${videoId}", but observed "${obsVid || obsUrl.href}"`,
+        };
+      }
+      return { matched: true, reason: "legitimate_redirect_matched", detail: `Verified YouTube redirect to ${obsUrl.href}` };
+    }
+    if (canonicalRule.mode === "reddit_shortlink") {
+      const postId = expSegs[0] || "";
+      if (postId && !obsSegs.includes(postId)) {
+        return {
+          matched: false,
+          reason: "url_resource_id_mismatch",
+          detail: `Expected Reddit post "${postId}", but observed "${obsUrl.href}"`,
+        };
+      }
+      return { matched: true, reason: "legitimate_redirect_matched", detail: `Verified Reddit redirect to ${obsUrl.href}` };
+    }
+    if (canonicalRule.mode === "site_root_landing" && expSegs.length === 0) {
+      const prefixes = canonicalRule.allowedRootPrefixes || [];
+      if (obsSegs.length === 0 || prefixes.some((p) => obsUrl.pathname.startsWith(p))) {
+        return { matched: true, reason: "legitimate_redirect_matched", detail: `Verified canonical site landing at ${obsUrl.href}` };
+      }
+    }
+  }
+
+  // Also allow canonical same-host root landing for mail.google.com -> mail.google.com/mail/u/0/
+  if (directHostMatch && canonicalRule && canonicalRule.mode === "site_root_landing" && expSegs.length === 0) {
+    const prefixes = canonicalRule.allowedRootPrefixes || [];
+    if (obsSegs.length === 0 || prefixes.some((p) => obsUrl.pathname.startsWith(p))) {
+      return { matched: true, reason: "url_canonical_matched", detail: `Verified canonical landing at ${obsUrl.href}` };
+    }
+  }
+
+  // 4) Complete meaningful path comparison (case-sensitive resource identifiers!)
+  if (expSegs.length !== obsSegs.length) {
+    return {
+      matched: false,
+      reason: "url_path_mismatch",
+      detail: `Expected path "${expUrl.pathname}" on "${expHost}", but observed "${obsUrl.pathname}"`,
+    };
+  }
+  for (let i = 0; i < expSegs.length; i++) {
+    if (expSegs[i] !== obsSegs[i]) {
+      const caseOnly = expSegs[i].toLowerCase() === obsSegs[i].toLowerCase();
       return {
         matched: false,
-        reason: "url_path_mismatch",
-        detail: `Expected path "/${expSegs[0]}" on "${expHost}", but observed "${obsUrl.pathname}"`,
+        reason: caseOnly ? "url_path_case_mismatch" : "url_path_mismatch",
+        detail: `Expected path "${expUrl.pathname}" on "${expHost}", but observed "${obsUrl.pathname}"`,
       };
     }
   }
 
+  // 5) Resource-defining query parameters
+  const qCheck = compareResourceQueryParams(expUrl, obsUrl);
+  if (!qCheck.matched) return qCheck;
+
+  // 6) Fragment comparison
+  const fCheck = compareFragments(expUrl, obsUrl);
+  if (!fCheck.matched) return fCheck;
+
   return {
     matched: true,
-    reason: aliasHostMatch && !directHostMatch ? "legitimate_redirect_matched" : "url_host_matched",
+    reason: canonicalHostMatch && !directHostMatch ? "legitimate_redirect_matched" : "url_resource_matched",
     detail: `Verified navigation to ${obsUrl.href}`,
   };
 }
@@ -335,48 +587,156 @@ function isBrowserQuery(query) {
   return BROWSER_PROCESS_SET.has(qRaw) || BROWSER_PROCESS_SET.has(qAlias);
 }
 
-function findMatchingOpenWindow(windows, { query = "", processHints = [] } = {}) {
+const EXPLICIT_APP_COMMAND_RX =
+  /^(?:focus\s+app|go\s+to\s+app|activate\s+app|switch\s+to\s+(?:the\s+)?(?:app|application))\b|\b(?:desktop\s+app|application|program|app)$/i;
+
+/**
+ * Deterministically classify whether a focus/switch query targets a desktop application,
+ * a known website/web resource, or an unknown window target.
+ * Explicit application requests and known desktop app aliases NEVER become browser tab selections.
+ */
+function classifyFocusTarget(query, { command = "", explicitApp = false, shortcutDirs = null } = {}) {
+  const rawQuery = String(query || "").trim();
+  const cleanQuery = rawQuery.replace(/^["']|["']$/g, "").trim();
+  const qLow = cleanQuery.toLowerCase();
+  const cmdStr = String(command || "").trim();
+  const explicitBySyntax = Boolean(
+    explicitApp ||
+      EXPLICIT_APP_COMMAND_RX.test(cmdStr) ||
+      /\b(?:desktop\s+app|application|program|app)$/i.test(cleanQuery)
+  );
+  const strippedQuery = cleanQuery.replace(/\s+(?:desktop\s+app|application|program|app)$/i, "").trim();
+  const strippedLow = strippedQuery.toLowerCase();
+
+  if (!strippedLow) {
+    return { targetType: "unknown", isExplicitApp: explicitBySyntax, query: "", canonicalAlias: null, plan: null };
+  }
+
+  const canonicalAlias = PROCESS_ALIASES[strippedLow] || PROCESS_ALIASES[normalizeProcName(strippedLow)] || null;
+  if (canonicalAlias || isBrowserQuery(strippedQuery)) {
+    const plan = resolveOpenTarget(strippedQuery, { shortcutDirs });
+    return {
+      targetType: "app",
+      isExplicitApp: true,
+      query: strippedQuery,
+      canonicalAlias: canonicalAlias || normalizeProcName(strippedQuery),
+      plan,
+    };
+  }
+
+  const plan = resolveOpenTarget(strippedQuery, { shortcutDirs });
+  if (plan && (plan.kind === "builtin_app" || plan.kind === "folder" || plan.kind === "shortcut")) {
+    return {
+      targetType: "app",
+      isExplicitApp: true,
+      query: strippedQuery,
+      canonicalAlias: (plan.processHints && plan.processHints[0]) || normalizeProcName(strippedQuery),
+      plan,
+    };
+  }
+
+  if (explicitBySyntax) {
+    return {
+      targetType: "app",
+      isExplicitApp: true,
+      query: strippedQuery,
+      canonicalAlias: null,
+      plan,
+    };
+  }
+
+  if (plan && plan.kind === "url") {
+    return {
+      targetType: "web",
+      isExplicitApp: false,
+      query: strippedQuery,
+      canonicalAlias: null,
+      url: plan.url,
+      label: plan.label,
+      plan,
+    };
+  }
+
+  return {
+    targetType: "unknown",
+    isExplicitApp: false,
+    query: strippedQuery,
+    canonicalAlias: null,
+    plan,
+  };
+}
+
+function findMatchingOpenWindows(windows, { query = "", processHints = [], explicitApp = false } = {}) {
   const list = Array.isArray(windows) ? windows : [];
-  if (!list.length) return null;
+  if (!list.length) return [];
 
   const qRaw = String(query || "").trim().toLowerCase();
-  const qAlias = PROCESS_ALIASES[qRaw] || qRaw;
-  const hints = (Array.isArray(processHints) ? processHints : []).map((h) => String(h || "").toLowerCase()).filter(Boolean);
+  const qAlias = PROCESS_ALIASES[qRaw] || PROCESS_ALIASES[normalizeProcName(qRaw)] || "";
+  const hints = (Array.isArray(processHints) ? processHints : [])
+    .map((h) => normalizeProcName(h))
+    .filter((h) => h && h !== "applicationframehost");
 
-  let best = null;
-  let bestScore = 0;
-
-  for (const w of list) {
-    if (!w || !w.hwnd) continue;
-    const appLow = String(w.appName || "").trim().toLowerCase();
-    const titleLow = String(w.title || "").trim().toLowerCase();
-    let score = 0;
-
-    if (hints.length && hints.includes(appLow)) {
-      score = 96;
-    } else if (qAlias && appLow === qAlias) {
-      score = 100;
-    } else if (qRaw && appLow === qRaw) {
-      score = 98;
-    } else if (qAlias && qAlias.length >= 3 && appLow.includes(qAlias)) {
-      score = 84;
-    } else if (qRaw && qRaw.length >= 3 && titleLow.includes(qRaw)) {
-      score = 68;
-    } else if (qAlias && qAlias.length >= 3 && titleLow.includes(qAlias)) {
-      score = 64;
-    }
-
-    if (score > 0) {
-      if (!w.minimized) score += 3;
-      if (w.foreground) score += 2;
-      if (score > bestScore) {
-        bestScore = score;
-        best = w;
+  const resolvedPlan = qRaw ? resolveOpenTarget(qRaw) : null;
+  const expectedProcs = new Set(hints);
+  if (qAlias) {
+    for (const eq of PROCESS_FAMILY_EQUIVALENTS[qAlias] || [qAlias]) expectedProcs.add(eq);
+  }
+  if (resolvedPlan && Array.isArray(resolvedPlan.processHints)) {
+    for (const h of resolvedPlan.processHints) {
+      const nh = normalizeProcName(h);
+      if (nh && nh !== "applicationframehost") {
+        expectedProcs.add(nh);
+        for (const eq of PROCESS_FAMILY_EQUIVALENTS[nh] || []) expectedProcs.add(eq);
       }
     }
   }
+  if (resolvedPlan && resolvedPlan.kind === "folder") expectedProcs.add("explorer");
 
-  return bestScore >= 60 ? best : null;
+  const strictProcessFamily = expectedProcs.size > 0;
+  const scored = [];
+
+  for (const w of list) {
+    if (!w || !w.hwnd) continue;
+    const appLow = normalizeProcName(w.appName || w.exe || "");
+    const titleLow = String(w.title || w.windowTitle || "").trim().toLowerCase();
+    let tierScore = 0;
+
+    if (strictProcessFamily) {
+      if (expectedProcs.has(appLow)) {
+        tierScore = appLow === qAlias ? 100 : 96;
+      } else if (appLow === "applicationframehost" && titleLow) {
+        const labelCandidate = String((resolvedPlan && resolvedPlan.label) || qRaw).toLowerCase();
+        const wb = new RegExp(`\\b${escapeRx(labelCandidate)}\\b`, "i");
+        if (wb.test(titleLow)) tierScore = 92;
+      }
+      // NEVER match an unrelated process (like Chrome or Notepad) by title substring for a known app!
+    } else if (qRaw && appLow === normalizeProcName(qRaw)) {
+      tierScore = 98;
+    } else if (!explicitApp && qRaw && qRaw.length >= 3 && appLow.includes(qRaw)) {
+      tierScore = 84;
+    } else if (explicitApp && qRaw && qRaw.length >= 3 && appLow.includes(normalizeProcName(qRaw))) {
+      tierScore = 84;
+    } else if (!explicitApp && qRaw && qRaw.length >= 3 && titleLow.includes(qRaw)) {
+      tierScore = 68;
+    } else if (explicitApp && qRaw && qRaw.length >= 3 && titleLow.includes(qRaw) && !BROWSER_PROCESS_SET.has(appLow)) {
+      tierScore = 64;
+    }
+
+    if (tierScore >= 60) {
+      let tieBreak = 0;
+      if (!w.minimized) tieBreak += 3;
+      if (w.foreground) tieBreak += 2;
+      scored.push({ window: w, tierScore, totalScore: tierScore + tieBreak });
+    }
+  }
+
+  scored.sort((a, b) => b.totalScore - a.totalScore);
+  return scored;
+}
+
+function findMatchingOpenWindow(windows, { query = "", processHints = [], explicitApp = false } = {}) {
+  const hits = findMatchingOpenWindows(windows, { query, processHints, explicitApp });
+  return hits.length > 0 ? hits[0].window : null;
 }
 
 async function waitForMatchingWindow({
@@ -520,11 +880,35 @@ async function executeVerifiedOpen(
         }
         const fgConfirmed = !uia || Boolean(fg && fg.ok && Number(fg.hwnd || 0) > 0);
         if (fgConfirmed) {
+          const observedTabUrl = (extRes.tab && extRes.tab.url) || extRes.observedUrl || "";
+          if (observedTabUrl) {
+            const urlCheck = doesUrlMatchExpectedTarget(plan.url, observedTabUrl, {
+              redirectChain: extRes.redirectChain || null,
+            });
+            if (!urlCheck.matched) {
+              return {
+                ok: false,
+                lane: "L2",
+                verified: false,
+                error: urlCheck.reason || "url_target_mismatch",
+                url: plan.url,
+                observedUrl: observedTabUrl,
+                tabId: (extRes.tab && extRes.tab.id) ?? null,
+                appName: (fg && fg.appName) || "chrome",
+                windowTitle: (extRes.tab && extRes.tab.title) || (fg && fg.title) || displayLabel,
+                hwnd: (fg && fg.hwnd) || 0,
+                reply: urlCheck.detail || `Navigation landed on unexpected page (${observedTabUrl}).`,
+              };
+            }
+          }
           return {
             ok: true,
             lane: "L2",
             verified: true,
+            urlVerified: Boolean(observedTabUrl),
             url: plan.url,
+            ...(observedTabUrl ? { observedUrl: observedTabUrl } : {}),
+            ...(extRes.tab && extRes.tab.id !== undefined ? { tabId: extRes.tab.id } : {}),
             label: displayLabel,
             appName: (fg && fg.appName) || "chrome",
             windowTitle: (extRes.tab && extRes.tab.title) || (fg && fg.title) || displayLabel,
@@ -786,14 +1170,47 @@ async function executeVerifiedOpen(
     };
   }
 
-  // 4) Unknown Target — check already-open desktop windows & browser tabs first; otherwise fail fast & honestly!
+  // 4) Unknown Target — check already-open desktop windows first. Explicit application
+  // requests never become a browser-tab selection based on a matching title.
   const cleanName = plan.cleanName || String(target || "").trim();
+  const openTargetClass = classifyFocusTarget(cleanName, { command: String(target || "") });
   if (uia && typeof uia.windows === "function" && cleanName) {
     const winsRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
-    const existing = findMatchingOpenWindow((winsRes && winsRes.windows) || [], { query: cleanName });
+    const hits = findMatchingOpenWindows((winsRes && winsRes.windows) || [], {
+      query: cleanName,
+      processHints: (plan && plan.processHints) || [],
+      explicitApp: openTargetClass.isExplicitApp || openTargetClass.targetType === "app",
+    });
+    const processHits = hits.filter((h) => h.tierScore >= 90);
+    const candidateHits = openTargetClass.targetType === "app" || openTargetClass.isExplicitApp ? processHits : hits;
+    if (candidateHits.length > 1) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "ambiguous_target",
+        needsClarification: true,
+        reply: `Multiple open windows match "${cleanName}". Please clarify which one to use.`,
+      };
+    }
+    const existing = candidateHits.length === 1 ? candidateHits[0].window : null;
     if (existing && typeof uia.focusApp === "function") {
       const fg = await uia.focusApp({ hwnd: existing.hwnd, selfPid }).catch(() => null);
       if (fg && fg.ok) {
+        if (openTargetClass.targetType === "app" || openTargetClass.isExplicitApp) {
+          const appCheck = doesWindowMatchAppTarget(cleanName, {
+            appName: fg.appName || existing.appName,
+            windowTitle: fg.title || existing.title,
+            hwnd: fg.hwnd || existing.hwnd,
+          }, { plan });
+          if (!appCheck.matched) {
+            return {
+              ok: false,
+              lane: "L0",
+              error: "window_not_found",
+              reply: `Couldn't find an open ${cleanName} window.`,
+            };
+          }
+        }
         return {
           ok: true,
           lane: "L0",
@@ -809,7 +1226,13 @@ async function executeVerifiedOpen(
     }
   }
 
-  if (!isBrowserQuery(cleanName) && typeof selectTabFn === "function" && cleanName) {
+  const allowTabFallback =
+    openTargetClass.targetType !== "app" &&
+    !openTargetClass.isExplicitApp &&
+    !isBrowserQuery(cleanName) &&
+    typeof selectTabFn === "function" &&
+    cleanName;
+  if (allowTabFallback) {
     try {
       const tabRes = await selectTabFn({ query: cleanName });
       if (tabRes && tabRes.ok && tabRes.tab) {
@@ -867,7 +1290,23 @@ async function executeVerifiedWindowManage(
     const fgHwnd = Number((winsRes && winsRes.foregroundHwnd) || 0);
     target = wins.find((w) => Number(w.hwnd) === fgHwnd) || wins.find((w) => w.foreground) || wins.find((w) => !w.minimized) || null;
   } else {
-    target = findMatchingOpenWindow(wins, { query });
+    const targetClass = classifyFocusTarget(query);
+    const hits = findMatchingOpenWindows(wins, {
+      query,
+      explicitApp: targetClass.isExplicitApp || targetClass.targetType === "app",
+    });
+    const processHits = hits.filter((h) => h.tierScore >= 90);
+    const candidateHits = targetClass.targetType === "app" || targetClass.isExplicitApp ? processHits : hits;
+    if (candidateHits.length > 1) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "ambiguous_target",
+        needsClarification: true,
+        reply: `Multiple open windows match "${query}". Please clarify which one to ${action}.`,
+      };
+    }
+    target = candidateHits.length === 1 ? candidateHits[0].window : findMatchingOpenWindow(wins, { query, explicitApp: targetClass.isExplicitApp });
   }
 
   if (!target) {
@@ -951,21 +1390,104 @@ async function executeVerifiedWindowManage(
 }
 
 /**
- * Focus an open app window, or seamlessly switch to a matching open browser tab if no desktop app matches.
+ * Focus an open app window. Explicit application requests never fall back to a
+ * browser tab whose title merely contains the app name. Tab fallback remains
+ * available only for non-app targets such as known websites.
  */
 async function executeVerifiedFocusApp(
-  { query = "" },
+  { query = "", command = "", explicitApp = false } = {},
   { uia, selectTabFn = null, selfPid = process.pid } = {}
 ) {
   if (!uia || typeof uia.focusApp !== "function") {
     return { ok: false, lane: "L0", error: "uia_unavailable", reply: "Window switching is unavailable right now." };
   }
 
-  const res = await uia.focusApp({ query, selfPid });
+  const targetClass = classifyFocusTarget(query, { command, explicitApp });
+  const lookupQuery = targetClass.query || String(query || "").trim();
+  const requireAppIdentity = targetClass.targetType === "app" || targetClass.isExplicitApp;
+
+  if (typeof uia.windows === "function") {
+    const winsRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
+    const hits = findMatchingOpenWindows((winsRes && winsRes.windows) || [], {
+      query: lookupQuery,
+      processHints: (targetClass.plan && targetClass.plan.processHints) || [],
+      explicitApp: requireAppIdentity,
+    });
+    const processHits = hits.filter((h) => h.tierScore >= 90);
+    const candidateHits = requireAppIdentity ? processHits : hits;
+    if (candidateHits.length > 1) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "ambiguous_target",
+        needsClarification: true,
+        targetType: targetClass.targetType,
+        reply: `Multiple open windows match "${lookupQuery}". Please clarify which one to focus.`,
+      };
+    }
+    if (candidateHits.length === 1) {
+      const chosen = candidateHits[0].window;
+      const fg = await uia.focusApp({ hwnd: chosen.hwnd, query: lookupQuery, selfPid }).catch(() => null);
+      if (fg && fg.ok) {
+        if (requireAppIdentity) {
+          const appCheck = doesWindowMatchAppTarget(lookupQuery, {
+            appName: fg.appName || chosen.appName,
+            windowTitle: fg.title || chosen.title,
+            hwnd: fg.hwnd || chosen.hwnd,
+          }, { plan: targetClass.plan });
+          if (!appCheck.matched) {
+            return {
+              ok: false,
+              lane: "L0",
+              error: "window_not_found",
+              targetType: "app",
+              reply: `Couldn't find an open ${lookupQuery} window.`,
+            };
+          }
+        }
+        return {
+          ok: true,
+          lane: "L0",
+          targetType: targetClass.targetType,
+          appName: fg.appName || chosen.appName,
+          windowTitle: fg.title || chosen.title,
+          hwnd: fg.hwnd || chosen.hwnd || 0,
+          reply: `Switched to ${fg.appName || chosen.appName} (${fg.title || chosen.title})`,
+        };
+      }
+    } else if (requireAppIdentity) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "window_not_found",
+        targetType: "app",
+        reply: `Couldn't find an open ${lookupQuery} window.`,
+      };
+    }
+  }
+
+  const res = await uia.focusApp({ query: lookupQuery, selfPid });
   if (res && res.ok) {
+    if (requireAppIdentity) {
+      const appCheck = doesWindowMatchAppTarget(lookupQuery, {
+        appName: res.appName,
+        windowTitle: res.title,
+        hwnd: res.hwnd,
+      }, { plan: targetClass.plan });
+      if (!appCheck.matched) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "window_not_found",
+          targetType: "app",
+          reply: `Couldn't find an open ${lookupQuery} window.`,
+        };
+      }
+    }
     return {
       ok: true,
       lane: "L0",
+      targetType: targetClass.targetType,
       appName: res.appName,
       windowTitle: res.title,
       hwnd: res.hwnd || 0,
@@ -973,9 +1495,15 @@ async function executeVerifiedFocusApp(
     };
   }
 
-  if (!isBrowserQuery(query) && typeof selectTabFn === "function" && query) {
+  const allowTabFallback =
+    !requireAppIdentity &&
+    targetClass.targetType !== "app" &&
+    !isBrowserQuery(lookupQuery) &&
+    typeof selectTabFn === "function" &&
+    lookupQuery;
+  if (allowTabFallback) {
     try {
-      const tabRes = await selectTabFn({ query });
+      const tabRes = await selectTabFn({ query: lookupQuery });
       if (tabRes && tabRes.ok && tabRes.tab) {
         const fg = await focusBrowserOnScreen(uia, tabRes.tab.browser || "chrome", selfPid);
         if (fg && fg.ok && Number(fg.hwnd || 0) > 0) {
@@ -983,6 +1511,7 @@ async function executeVerifiedFocusApp(
             ok: true,
             lane: "L0",
             viaTab: true,
+            targetType: "tab",
             appName: fg.appName || "chrome",
             windowTitle: tabRes.tab.title,
             hwnd: fg.hwnd,
@@ -1003,9 +1532,12 @@ async function executeVerifiedFocusApp(
     ok: false,
     lane: "L0",
     error: "window_not_found",
-    reply: isBrowserQuery(query)
-      ? `No visible ${query} window is open on this screen right now.`
-      : `Couldn't find an open window or browser tab matching "${query}".`,
+    targetType: targetClass.targetType,
+    reply: isBrowserQuery(lookupQuery)
+      ? `No visible ${lookupQuery} window is open on this screen right now.`
+      : requireAppIdentity
+        ? `Couldn't find an open ${lookupQuery} window.`
+        : `Couldn't find an open window or browser tab matching "${lookupQuery}".`,
   };
 }
 
@@ -1014,9 +1546,11 @@ module.exports = {
   PROCESS_ALIASES,
   PROCESS_FAMILY_EQUIVALENTS,
   normalizeProcName,
+  classifyFocusTarget,
   doesUrlMatchExpectedTarget,
   doesWindowMatchAppTarget,
   findMatchingOpenWindow,
+  findMatchingOpenWindows,
   waitForMatchingWindow,
   executeVerifiedOpen,
   executeVerifiedWindowManage,

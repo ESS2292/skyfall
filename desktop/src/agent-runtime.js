@@ -21,6 +21,7 @@ const { computeStateId } = require("./phase7-guard");
 const { LocalResultVerifier, redactActionSummary } = require("./safety-engine");
 const { resolveResourceLocks } = require("./task-queue");
 const { resolveOpenTarget } = require("./customer-intents");
+const { classifyFocusTarget } = require("./verified-actions");
 
 const PROPOSAL_CONTRACT_VERSION = "skyfall.proposal.v1";
 
@@ -300,9 +301,12 @@ function validateActionEnvelope(
   {
     now = Date.now(),
     minInstructionRevision = 1,
+    maxInstructionRevision = null,
     currentObservationVersion = null,
     maxObservationLag = 5,
     maxTtlMs = 120_000,
+    requireIdentity = false,
+    currentTaskId = null,
   } = {}
 ) {
   const errors = [];
@@ -332,6 +336,28 @@ function validateActionEnvelope(
     errors.push("instructionRevision must be a positive integer");
   } else if (instrRev < minInstructionRevision) {
     errors.push(`instructionRevision ${instrRev} is obsolete (min ${minInstructionRevision})`);
+  } else if (
+    maxInstructionRevision !== null &&
+    maxInstructionRevision !== undefined &&
+    Number.isInteger(Number(maxInstructionRevision)) &&
+    instrRev > Number(maxInstructionRevision)
+  ) {
+    errors.push(`instructionRevision ${instrRev} is ahead of current ${maxInstructionRevision}`);
+  }
+
+  if (requireIdentity) {
+    if (!envelope.sessionId || typeof envelope.sessionId !== "string" || !String(envelope.sessionId).trim()) {
+      errors.push("sessionId is required");
+    }
+    const gen = Number(envelope.sessionGeneration);
+    if (!Number.isInteger(gen) || gen < 1) {
+      errors.push("sessionGeneration is required");
+    }
+  }
+  if (currentTaskId !== null && currentTaskId !== undefined && String(currentTaskId).trim()) {
+    if (taskId !== String(currentTaskId).trim()) {
+      errors.push(`taskId ${taskId || "(missing)"} does not match active task ${currentTaskId}`);
+    }
   }
 
   const tgt = envelope.targetIdentity;
@@ -588,9 +614,11 @@ function bindAndValidateBrainCommandBatch(
     sessionId = null,
     sessionGeneration = null,
     minInstructionRevision = 1,
+    maxInstructionRevision = null,
     currentObservationVersion = null,
     maxObservationLag = 5,
     requireProposals = true,
+    currentTaskId = null,
     now = Date.now(),
   } = {}
 ) {
@@ -606,8 +634,11 @@ function bindAndValidateBrainCommandBatch(
     const fed = acc.pushChunk(data.proposalChunk, {
       now,
       minInstructionRevision,
+      maxInstructionRevision,
       currentObservationVersion,
       maxObservationLag,
+      requireIdentity: requireProposals,
+      currentTaskId,
     });
     if (fed.rejected.length > 0 || fed.hasPendingFragment || !fed.validProposals.length) {
       const reason =
@@ -669,8 +700,11 @@ function bindAndValidateBrainCommandBatch(
       : validateActionEnvelope(rawEnv, {
           now,
           minInstructionRevision,
+          maxInstructionRevision,
           currentObservationVersion,
           maxObservationLag,
+          requireIdentity: requireProposals,
+          currentTaskId,
         });
     if (!check.valid) {
       return { ok: false, reason: check.reason || "invalid_envelope", errors: check.errors, derivedCmds: [] };
@@ -680,16 +714,41 @@ function bindAndValidateBrainCommandBatch(
     if (env.contractVersion && env.contractVersion !== PROPOSAL_CONTRACT_VERSION) {
       return { ok: false, reason: `unsupported_contract_version:${env.contractVersion}`, derivedCmds: [] };
     }
-    if (sessionId && env.sessionId && String(env.sessionId) !== String(sessionId)) {
-      return { ok: false, reason: "session_id_mismatch", derivedCmds: [] };
-    }
-    if (
-      sessionGeneration !== null &&
-      sessionGeneration !== undefined &&
-      env.sessionGeneration !== undefined &&
-      Number(env.sessionGeneration) !== Number(sessionGeneration)
-    ) {
-      return { ok: false, reason: "session_generation_mismatch", derivedCmds: [] };
+    if (requireProposals) {
+      if (!env.sessionId || !sessionId || String(env.sessionId) !== String(sessionId)) {
+        return { ok: false, reason: env.sessionId ? "session_id_mismatch" : "missing_session_identity", derivedCmds: [] };
+      }
+      if (
+        sessionGeneration === null ||
+        sessionGeneration === undefined ||
+        env.sessionGeneration === undefined ||
+        Number(env.sessionGeneration) !== Number(sessionGeneration)
+      ) {
+        return {
+          ok: false,
+          reason: env.sessionGeneration === undefined ? "missing_session_identity" : "session_generation_mismatch",
+          derivedCmds: [],
+        };
+      }
+      if (currentTaskId !== null && currentTaskId !== undefined && String(currentTaskId).trim()) {
+        if (String(env.taskId) !== String(currentTaskId).trim()) {
+          return { ok: false, reason: "task_id_mismatch", derivedCmds: [] };
+        }
+      } else {
+        return { ok: false, reason: "missing_active_task", derivedCmds: [] };
+      }
+    } else {
+      if (sessionId && env.sessionId && String(env.sessionId) !== String(sessionId)) {
+        return { ok: false, reason: "session_id_mismatch", derivedCmds: [] };
+      }
+      if (
+        sessionGeneration !== null &&
+        sessionGeneration !== undefined &&
+        env.sessionGeneration !== undefined &&
+        Number(env.sessionGeneration) !== Number(sessionGeneration)
+      ) {
+        return { ok: false, reason: "session_generation_mismatch", derivedCmds: [] };
+      }
     }
 
     const cmdId = String(rawCmd.cmd_id || "").trim();
@@ -786,24 +845,59 @@ function createProductionLocalReplanner({ planner } = {}) {
       const query = String(route.query || route.target || "").trim();
       if (!query) return null;
 
-      const tabs = freshState && Array.isArray(freshState.browserTabs) ? freshState.browserTabs : [];
-      if (tabs.length > 0) {
-        const qLow = query.toLowerCase();
-        const tabHits = tabs.filter(
-          (t) =>
-            String(t.title || "").toLowerCase().includes(qLow) ||
-            String(t.url || "").toLowerCase().includes(qLow)
-        );
-        if (tabHits.length === 1 && Number.isInteger(Number(tabHits[0].index))) {
-          return planner.createPlan(`switch to tab ${Number(tabHits[0].index)}`);
+      const targetClass = classifyFocusTarget(query, { command: failedStep.command || "" });
+      const originalIsApp = targetClass.targetType === "app" || targetClass.isExplicitApp;
+
+      // Explicit tab requests may recover by selecting a uniquely matching tab.
+      // Application requests must never become a browser-tab selection.
+      if (!originalIsApp && route.kind !== "focus_app") {
+        const tabs = freshState && Array.isArray(freshState.browserTabs) ? freshState.browserTabs : [];
+        if (tabs.length > 0) {
+          const qLow = query.toLowerCase();
+          const tabHits = tabs.filter(
+            (t) =>
+              String(t.title || "").toLowerCase().includes(qLow) ||
+              String(t.url || "").toLowerCase().includes(qLow)
+          );
+          if (tabHits.length === 1 && Number.isInteger(Number(tabHits[0].index))) {
+            const replacement = planner.createPlan(`switch to tab ${Number(tabHits[0].index)}`);
+            if (replacement && replacement.ok) {
+              replacement.originalGoal = failedStep.command;
+              replacement.originalRoute = route;
+              replacement.originalTargetType = targetClass.targetType;
+            }
+            return replacement;
+          }
+          if (tabHits.length > 1) return null;
         }
-        if (tabHits.length > 1) return null;
+      }
+
+      if (originalIsApp) {
+        const openWins = freshState && Array.isArray(freshState.openWindows) ? freshState.openWindows : [];
+        const qLow = query.toLowerCase();
+        const processHits = openWins.filter((w) => {
+          const app = String(w.appName || "").toLowerCase();
+          return app && (app === qLow || app.includes(qLow) || qLow.includes(app));
+        });
+        if (processHits.length > 1) return null;
       }
 
       if (errCode === "window_not_found" || errCode === "window_not_open") {
         const openPlan = resolveOpenTarget(query);
         if (openPlan && (openPlan.kind === "builtin_app" || openPlan.kind === "folder" || openPlan.kind === "shortcut")) {
-          return planner.createPlan(`open ${query}`);
+          const replacement = planner.createPlan(`open ${query}`);
+          if (replacement && replacement.ok) {
+            replacement.originalGoal = failedStep.command;
+            replacement.originalRoute = route;
+            replacement.originalTargetType = "app";
+            replacement.steps = (replacement.steps || []).map((s) => ({
+              ...s,
+              originalRoute: route,
+              originalCommand: failedStep.command,
+              originalTargetType: "app",
+            }));
+          }
+          return replacement;
         }
       }
       return null;
@@ -1302,7 +1396,16 @@ class LocalMultiStepPlanner {
           if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
             needsReplan = false;
             replanReason = null;
-            pendingQueue = nextPlan.replacesAllRemaining ? [...nextPlan.steps] : [...nextPlan.steps, ...remainingBefore];
+            const preserveOriginal = Boolean(nextPlan.originalRoute || (nextPlan.steps[0] && nextPlan.steps[0].originalRoute));
+            const tagged = preserveOriginal
+              ? nextPlan.steps.map((s) => ({
+                  ...s,
+                  originalRoute: s.originalRoute || nextPlan.originalRoute || step.route,
+                  originalCommand: s.originalCommand || nextPlan.originalGoal || step.command,
+                  originalTargetType: s.originalTargetType || nextPlan.originalTargetType || null,
+                }))
+              : nextPlan.steps;
+            pendingQueue = nextPlan.replacesAllRemaining ? tagged : [...tagged, ...remainingBefore];
             continue;
           }
         }
@@ -1421,6 +1524,21 @@ class LocalMultiStepPlanner {
         };
       }
 
+      if (step.originalRoute) {
+        const originalVerification = this.verifier.verify({
+          route: step.originalRoute,
+          res,
+          before: beforeState,
+          after: afterState,
+          expected: step.originalRoute
+            ? { query: step.originalRoute.query || step.originalRoute.target || "" }
+            : {},
+        });
+        if (!originalVerification.verified) {
+          verification = originalVerification;
+        }
+      }
+
       const hasPartialInsert = Boolean(res && res.partialProgress && Number(res.partialProgress.insertedChars || 0) > 0 && !(res && res.verified === true));
       const isUncertain = Boolean((res && res.uncertain) || hasPartialInsert || (verification && verification.status === "unknown"));
       const verified = Boolean(res && res.ok && !isUncertain && verification.verified);
@@ -1506,7 +1624,16 @@ class LocalMultiStepPlanner {
           const nextPlan = typeof replacement === "string" ? this.createPlan(replacement) : replacement;
           if (nextPlan && nextPlan.ok && Array.isArray(nextPlan.steps) && nextPlan.steps.length > 0) {
             stepResults[stepResults.length - 1].supersededByReplan = true;
-            pendingQueue = nextPlan.replacesAllRemaining ? [...nextPlan.steps] : [...nextPlan.steps, ...remainingBefore];
+            const preserveOriginal = Boolean(nextPlan.originalRoute || (nextPlan.steps[0] && nextPlan.steps[0].originalRoute));
+            const tagged = preserveOriginal
+              ? nextPlan.steps.map((s) => ({
+                  ...s,
+                  originalRoute: s.originalRoute || nextPlan.originalRoute || step.route,
+                  originalCommand: s.originalCommand || nextPlan.originalGoal || step.command,
+                  originalTargetType: s.originalTargetType || nextPlan.originalTargetType || null,
+                }))
+              : nextPlan.steps;
+            pendingQueue = nextPlan.replacesAllRemaining ? tagged : [...tagged, ...remainingBefore];
             needsReplan = false;
             replanReason = null;
             continue;

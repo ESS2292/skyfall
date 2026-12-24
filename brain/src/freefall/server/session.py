@@ -819,9 +819,16 @@ class Session:
                     self.proposal_generation = s_gen
                 i_rev = d.get("instruction_revision")
                 if type(i_rev) is int and i_rev >= 1:
-                    self.instruction_revision = max(self.instruction_revision, i_rev)
+                    # Desktop is authoritative. Never let a delayed older revision
+                    # rewind the session, and never treat a sender-supplied jump as
+                    # proof that the desktop advanced.
+                    if i_rev >= self.instruction_revision:
+                        self.instruction_revision = i_rev
                 else:
                     self.instruction_revision += 1
+                task_from_desktop = d.get("current_task_id")
+                if isinstance(task_from_desktop, (str, int)) and str(task_from_desktop).strip():
+                    self.current_task_id = str(task_from_desktop).strip()
                 if spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
@@ -852,6 +859,15 @@ class Session:
                     if not self.consent and self.mode == "drive":
                         await self.stop()
                         self.mode = "dry-run"
+                s_gen = d.get("session_generation")
+                if type(s_gen) is int and s_gen >= 1:
+                    self.proposal_generation = s_gen
+                i_rev = d.get("instruction_revision")
+                if type(i_rev) is int and i_rev >= 1 and i_rev >= self.instruction_revision:
+                    self.instruction_revision = i_rev
+                task_from_desktop = d.get("current_task_id")
+                if isinstance(task_from_desktop, (str, int)) and str(task_from_desktop).strip():
+                    self.current_task_id = str(task_from_desktop).strip()
             case "computer.command.results":
                 for r in d["results"]:
                     # A result without a command id answers nothing this
@@ -1169,6 +1185,7 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        self.current_task_id = t.id
         self.turbo_intent_id = None
         self.job = asyncio.create_task(self.plan(b, t, routine, classifier=classifier))
         return self.describe(t)
@@ -1382,6 +1399,7 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        self.current_task_id = t.id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
         return self.describe(t)
 

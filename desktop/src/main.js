@@ -335,6 +335,11 @@ function syncShieldToBrain(snap = lastUiaSnapshot) {
     frontmost_app: (snap && snap.appName) || null,
     pointer: ptr,
     drive_consent: Boolean(cfg.driveConsent),
+    session_generation: sessionManager.state.generation,
+    instruction_revision: Math.max(1, sessionManager.currentRevision()),
+    current_task_id: activeTask
+      ? String(activeTask.task_id ?? activeTask.id ?? activeTask.taskId ?? "")
+      : "",
   };
   if (privacyShieldState.shielded && privacyShieldState.reason) {
     const cleanReason = String(privacyShieldState.reason)
@@ -1477,11 +1482,24 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           return { ok: false, lane: "L0", error: "denied" };
         }
       }
+      const destCtx = sessionManager && sessionManager.state ? sessionManager.state.currentContext : null;
+      const destCheck = await revalidateInputDestination({
+        expectedApp: (destCtx && destCtx.appName) || "",
+        expectedHwnd: (destCtx && destCtx.hwnd) || 0,
+        expectedTabId: destCtx && destCtx.tabId !== undefined ? destCtx.tabId : null,
+      });
+      if (!destCheck.ok) {
+        sendBar({ type: "say", text: destCheck.reply || "Stopped typing because the destination changed." });
+        return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+      }
       const compRes = await ensureTextComposer().compose({
         mode: "user_supplied",
         text: route.text || "",
         allowSensitive: true,
         chunkSize: 24,
+        expectedApp: destCheck.appName || (destCtx && destCtx.appName) || "",
+        expectedHwnd: destCheck.hwnd || (destCtx && destCtx.hwnd) || 0,
+        expectedTabId: destCtx && destCtx.tabId !== undefined ? destCtx.tabId : null,
         shouldStop: () => Boolean(executor && executor.aborted),
       });
       const msg = compRes.ok
@@ -1804,7 +1822,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
 
     if (route.kind === "focus_app") {
       const res = await executeVerifiedFocusApp(
-        { query: route.query },
+        { query: route.query, command: clean, explicitApp: /^(?:focus\s+app|go\s+to\s+app|activate\s+app)\b/i.test(clean) },
         {
           uia,
           selectTabFn: (opts) => handleBridgeSelectTab(opts),
@@ -2461,6 +2479,22 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         } else {
           res = await actActiveTab(port, route, cfg);
         }
+        if (route.action === "goto" && res && res.ok) {
+          const observedUrl = (res.tab && res.tab.url) || res.url || res.observedUrl || "";
+          if (!observedUrl) {
+            res = { ...res, ok: false, verified: false, error: "url_observation_unavailable" };
+          } else {
+            const { doesUrlMatchExpectedTarget } = require("./verified-actions");
+            const urlCheck = doesUrlMatchExpectedTarget(route.url, observedUrl, {
+              redirectChain: res.redirectChain || null,
+            });
+            if (!urlCheck.matched) {
+              res = { ...res, ok: false, verified: false, error: urlCheck.reason, observedUrl, reply: urlCheck.detail };
+            } else {
+              res = { ...res, verified: true, observedUrl };
+            }
+          }
+        }
         sendBar({
           type: "say",
           text: res && res.ok
@@ -2742,15 +2776,28 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
 
   brain.on("msg:computer.commands", async (data) => {
     const rawCmds = data && Array.isArray(data.cmds) ? data.cmds : [];
+    if (brain && brain.brainInfo && brain.brainInfo.proposals_v1 && !activeTask) {
+      const waitUntil = Date.now() + 750;
+      while (!activeTask && Date.now() < waitUntil) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
     const requireProposals = Boolean(brain && brain.brainInfo && brain.brainInfo.proposals_v1);
+    const currentRevision = Math.max(1, sessionManager.currentRevision());
+    const currentTaskId = activeTask
+      ? String(activeTask.task_id ?? activeTask.id ?? activeTask.taskId ?? "")
+      : "";
+    const boundGeneration = sessionManager.state.generation;
     const bound = bindAndValidateBrainCommandBatch(data, {
       accumulator: proposalAccumulator,
       sessionId: brain ? brain.sessionId : null,
       sessionGeneration: sessionManager.state.generation,
-      minInstructionRevision: 1,
+      minInstructionRevision: currentRevision,
+      maxInstructionRevision: currentRevision,
       currentObservationVersion: brain && brain.seq > 1 ? brain.seq - 1 : null,
       maxObservationLag: 24,
       requireProposals,
+      currentTaskId,
       now: Date.now(),
     });
     if (!bound.ok) {
@@ -2805,6 +2852,58 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
           brain.sendCommandResults(cmds.map((x) => ({ cmd_id: x.cmd_id, ok: false, error: ok ? "cancelled_epoch" : "denied" })));
           return;
         }
+        const postApprovalRevision = Math.max(1, sessionManager.currentRevision());
+        const postApprovalTaskId = activeTask
+          ? String(activeTask.task_id ?? activeTask.id ?? activeTask.taskId ?? "")
+          : "";
+        if (
+          postApprovalRevision !== currentRevision ||
+          String(postApprovalTaskId) !== String(currentTaskId) ||
+          Number(sessionManager.state.generation) !== Number(boundGeneration)
+        ) {
+          brain.sendCommandResults(cmds.map((x) => ({ cmd_id: x.cmd_id, ok: false, error: "stale_after_approval" })));
+          return;
+        }
+        if (requireProposals) {
+          const rebound = bindAndValidateBrainCommandBatch(data, {
+            accumulator: new StreamedProposalAccumulator(),
+            sessionId: brain ? brain.sessionId : null,
+            sessionGeneration: sessionManager.state.generation,
+            minInstructionRevision: postApprovalRevision,
+            maxInstructionRevision: postApprovalRevision,
+            currentObservationVersion: brain && brain.seq > 1 ? brain.seq - 1 : null,
+            maxObservationLag: 24,
+            requireProposals,
+            currentTaskId: postApprovalTaskId,
+            now: Date.now(),
+          });
+          if (!rebound.ok) {
+            brain.sendCommandResults(cmds.map((x) => ({ cmd_id: x.cmd_id, ok: false, error: `invalid_proposal:${rebound.reason}` })));
+            return;
+          }
+        }
+      }
+    }
+    const preExecRevision = Math.max(1, sessionManager.currentRevision());
+    const preExecTaskId = activeTask
+      ? String(activeTask.task_id ?? activeTask.id ?? activeTask.taskId ?? "")
+      : "";
+    if (requireProposals) {
+      const liveBound = bindAndValidateBrainCommandBatch(data, {
+        accumulator: new StreamedProposalAccumulator(),
+        sessionId: brain ? brain.sessionId : null,
+        sessionGeneration: sessionManager.state.generation,
+        minInstructionRevision: preExecRevision,
+        maxInstructionRevision: preExecRevision,
+        currentObservationVersion: brain && brain.seq > 1 ? brain.seq - 1 : null,
+        maxObservationLag: 24,
+        requireProposals,
+        currentTaskId: preExecTaskId,
+        now: Date.now(),
+      });
+      if (!liveBound.ok) {
+        brain.sendCommandResults(cmds.map((c) => ({ cmd_id: c.cmd_id, ok: false, error: `invalid_proposal:${liveBound.reason}` })));
+        return;
       }
     }
     if (visionBudget) {
@@ -3241,12 +3340,23 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
         const verification = wasCancelled
           ? { verified: false, status: "cancelled", signal: "cancelled", detail: "Cancelled during execution" }
           : resultVerifier.verify({
-              route,
+              route:
+                route && route.kind === "open"
+                  ? { ...route, target: (res && (res.url || res.observedUrl)) || route.target }
+                  : route,
               res,
               before: beforeSnap,
               after: afterSnap,
-              domAfter: activeTabObj && activeTabObj.url ? { url: activeTabObj.url, title: activeTabObj.title || "" } : null,
-              expected: route ? { query: route.query || route.target || "" } : {},
+              domAfter:
+                (activeTabObj && activeTabObj.url) || (res && (res.observedUrl || res.url))
+                  ? {
+                      url: (activeTabObj && activeTabObj.url) || res.observedUrl || res.url,
+                      title: (activeTabObj && activeTabObj.title) || (res && res.windowTitle) || "",
+                    }
+                  : null,
+              expected: route
+                ? { query: route.query || (res && res.url) || route.target || "" }
+                : {},
             });
         const actionSucceeded = Boolean(res && res.ok && !wasCancelled && verification.status !== "failed");
         if (!/^(?:clear|demo|showcase|tour|preview)/i.test(command)) {
@@ -4441,6 +4551,89 @@ function handleBridgeAudit({ limit = 40 } = {}) {
   };
 }
 
+async function revalidateInputDestination({
+  expectedApp = "",
+  expectedHwnd = 0,
+  expectedTabId = null,
+} = {}) {
+  const shield = getEffectiveShieldState();
+  if (shield && shield.shielded) {
+    return {
+      ok: false,
+      error: "privacy_shielded",
+      reply: `Blocked input while Privacy Shield is active (${shield.reason || "protected window"}).`,
+    };
+  }
+  if (expectedTabId !== null && expectedTabId !== undefined && extensionBridge && extensionBridge.isConnected()) {
+    const tabsRes = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 1200).catch(() => null);
+    const active = tabsRes && tabsRes.ok && Array.isArray(tabsRes.tabs) ? tabsRes.tabs.find((t) => t.selected) : null;
+    if (!active || (active.id ?? active.index) !== expectedTabId) {
+      return {
+        ok: false,
+        error: "destination_tab_mismatch",
+        reply: "Active browser tab changed before input; stopped safely.",
+      };
+    }
+  }
+  if (!uia || typeof uia.focused !== "function") {
+    if (expectedApp || expectedHwnd) {
+      return {
+        ok: false,
+        error: "missing_destination_evidence",
+        reply: "Couldn't verify the intended input destination.",
+      };
+    }
+    return { ok: true };
+  }
+  let focusInfo = null;
+  try {
+    focusInfo = await uia.focused({ selfPid: process.pid });
+  } catch {
+    focusInfo = null;
+  }
+  if (!focusInfo || !focusInfo.ok) {
+    return {
+      ok: false,
+      error: "missing_destination_evidence",
+      reply: "Couldn't verify the focused input destination.",
+    };
+  }
+  if (focusInfo.isSelf) {
+    return { ok: false, error: "off_target_window", reply: "Refused to type into Skyfall's own window." };
+  }
+  if (focusInfo.focus && focusInfo.focus.isPassword) {
+    return { ok: false, error: "password_field_blocked", reply: "Blocked by Privacy Shield: focused control is a password field." };
+  }
+  if (expectedHwnd && Number(focusInfo.hwnd || 0) !== Number(expectedHwnd)) {
+    return {
+      ok: false,
+      error: "destination_window_mismatch",
+      reply: `Destination window changed before input (expected hwnd ${expectedHwnd}, saw ${focusInfo.hwnd || 0}).`,
+    };
+  }
+  if (expectedApp) {
+    const { doesWindowMatchAppTarget } = require("./verified-actions");
+    const appCheck = doesWindowMatchAppTarget(expectedApp, {
+      appName: focusInfo.appName,
+      windowTitle: focusInfo.windowTitle,
+      hwnd: focusInfo.hwnd,
+    });
+    if (!appCheck.matched) {
+      return {
+        ok: false,
+        error: "destination_app_mismatch",
+        reply: appCheck.detail || `Destination app mismatch: expected "${expectedApp}".`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    appName: focusInfo.appName || "",
+    windowTitle: focusInfo.windowTitle || "",
+    hwnd: Number(focusInfo.hwnd || 0),
+  };
+}
+
 function ensureTextComposer() {
   if (!textComposer) {
     textComposer = new TextComposer({
@@ -5526,32 +5719,60 @@ function registerIpc() {
 }
 
 async function runSmokeCheck() {
+  const failures = [];
+  const fail = (reason, detail = "") => {
+    failures.push({ reason, detail: String(detail || reason) });
+  };
+  let ping = null;
+  let wins = null;
+  let tabs = null;
+  let snap = null;
+  let info = null;
+  let demoRes = null;
+  let shellBlocked = null;
+  let overlayProtection = [];
+  let approvalProtected = false;
+  let taskOutcome = { timedOut: true };
+  let expectedTaskId = null;
   try {
-    const ping = await uia.ping();
-    const wins = await uia.windows({ selfPid: process.pid });
-    const tabs = await uia.browserTabs({ selfPid: process.pid });
-    const snap = await refreshUiaSnapshot();
+    ping = await uia.ping();
+    if (!ping || ping.ok !== true) fail("uia_ping_failed", ping && ping.error);
+    wins = await uia.windows({ selfPid: process.pid });
+    if (!wins || wins.ok !== true || !Array.isArray(wins.windows)) fail("uia_windows_unready");
+    tabs = await uia.browserTabs({ selfPid: process.pid });
+    snap = await refreshUiaSnapshot();
+    if (!snap) fail("uia_snapshot_unready");
     const subs = await detectSubscriptionsCoalesced();
     const autoPatch = resolveAutoConnectProvider(store.getAll(), subs);
     if (autoPatch) store.update(autoPatch);
-    const info = await connectBrainFromSettings({ modeOverride: "dry-run" });
+    info = await connectBrainFromSettings({ modeOverride: "dry-run" });
+    if (!brain || brain.verified !== true) fail("owner_proof_unverified");
     const brainErrors = [];
     brain.on("msg:error", (e) => brainErrors.push(e));
 
-    const overlayProtection = [];
+    overlayProtection = [];
     for (const [id, { win }] of overlayWindows) {
       overlayProtection.push({ displayId: id, excluded: win32.excludeWindowFromCapture(win.getNativeWindowHandle()) });
     }
-    const approvalProtected = win32.excludeWindowFromCapture(approvalWin.getNativeWindowHandle());
+    approvalProtected = Boolean(approvalWin && win32.excludeWindowFromCapture(approvalWin.getNativeWindowHandle()));
+    if (!overlayProtection.length) fail("overlay_protection_absent");
+    if (overlayProtection.some((o) => o.excluded !== true)) fail("overlay_protection_failed");
+    if (!approvalProtected) fail("approval_overlay_unprotected");
 
-    // Verify showcase demo + Lane 0 metrics + Lane 3 hard-deny safety + subscription detection!
-    const demoRes = await runShowcaseDemo();
-    const shellBlocked = checkShellCommand("Remove-Item -Recurse -Force C:\\");
+    demoRes = await runShowcaseDemo();
+    if (!demoRes || demoRes.ok !== true) fail("showcase_demo_failed", demoRes && demoRes.error);
+    shellBlocked = checkShellCommand("Remove-Item -Recurse -Force C:\\");
+    if (!shellBlocked || shellBlocked.hardBlocked !== true) fail("shell_safety_check_failed");
 
     const donePromise = new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ timedOut: true }), 25000);
       brain.on("msg:task.updated", (d) => {
-        if (d.state === "done" || d.state === "stopped") {
+        const state = d && d.state;
+        const taskId = d && (d.task_id ?? d.id ?? d.taskId);
+        if (expectedTaskId === null && taskId !== undefined && taskId !== null) {
+          expectedTaskId = taskId;
+        }
+        if (state === "done" || state === "stopped" || state === "failed" || state === "cancelled" || state === "error") {
           clearTimeout(timer);
           resolve({ timedOut: false, task: d });
         }
@@ -5570,56 +5791,79 @@ async function runSmokeCheck() {
       session_generation: sessionManager.state.generation,
       instruction_revision: Math.max(1, sessionManager.currentRevision()),
     });
-    const taskOutcome = await donePromise;
-    if (brainErrors.length) {
-      throw new Error(`Unexpected brain errors during smoke: ${JSON.stringify(brainErrors)}`);
+    taskOutcome = await donePromise;
+    if (brainErrors.length) fail("brain_errors", JSON.stringify(brainErrors));
+    if (!taskOutcome || taskOutcome.timedOut) fail("task_timed_out");
+    const task = taskOutcome && taskOutcome.task;
+    const taskState = task && task.state;
+    const finishedTaskId = task && (task.task_id ?? task.id ?? task.taskId);
+    if (taskState !== "done") fail("task_not_completed", taskState || "missing");
+    if (expectedTaskId !== null && finishedTaskId !== undefined && String(finishedTaskId) !== String(expectedTaskId)) {
+      fail("unrelated_task_completion", `${finishedTaskId} != ${expectedTaskId}`);
+    }
+    if (task && (taskState === "stopped" || taskState === "failed" || taskState === "cancelled" || taskState === "error")) {
+      fail("task_unsuccessful", taskState);
     }
 
     const activeCfg = store.getAll();
-    console.log(
-      JSON.stringify({
-        smoke: "PASS",
-        version: app.getVersion(),
-        displaysCount: overlayWindows.size,
-        overlayProtection,
-        approvalExcludedFromCapture: approvalProtected,
-        uiaPing: ping,
-        visibleWindows: wins.ok ? wins.windows.length : 0,
-        browserTabsCount: tabs && tabs.ok && Array.isArray(tabs.tabs) ? tabs.tabs.length : 0,
-        browserTabsElapsedMs: tabs ? tabs.elapsedMs : null,
-        uiaElements: snap ? (snap.elements || []).length : 0,
-        voiceSilenced: true,
-        micCaptureEnabled: false,
-        barVisibleOnStart: Boolean(barWin && !barWin.isDestroyed() && barWin.isVisible()),
-        brainSession: info.session,
-        activeProvider: activeCfg.provider,
-        planLabel: formatPlanLabel(activeCfg.provider),
-        ownerProofVerified: brain.verified,
-        demoOk: demoRes.ok,
-        shellHardBlocked: shellBlocked.hardBlocked,
-        detectedSubscriptions: subs.plans.map((p) => ({
-          id: p.id,
-          installed: p.installed,
-          signedIn: p.signedIn,
-          connected: p.connected,
-          backend: p.backend || null,
-          planLabel: p.planLabel,
-        })),
-        metrics: metrics.snapshot(),
-        taskOutcome,
-      })
-    );
+    const payload = {
+      smoke: failures.length ? "FAIL" : "PASS",
+      ok: failures.length === 0,
+      failures,
+      version: app.getVersion(),
+      displaysCount: overlayWindows.size,
+      overlayProtection,
+      approvalExcludedFromCapture: approvalProtected,
+      uiaPing: ping,
+      uiaWindowsReady: Boolean(wins && wins.ok),
+      visibleWindows: wins && wins.ok ? wins.windows.length : 0,
+      browserTabsCount: tabs && tabs.ok && Array.isArray(tabs.tabs) ? tabs.tabs.length : 0,
+      browserTabsElapsedMs: tabs ? tabs.elapsedMs : null,
+      uiaElements: snap ? (snap.elements || []).length : 0,
+      uiaSnapshotReady: Boolean(snap),
+      voiceSilenced: true,
+      micCaptureEnabled: false,
+      barVisibleOnStart: Boolean(barWin && !barWin.isDestroyed() && barWin.isVisible()),
+      brainSession: info && info.session,
+      activeProvider: activeCfg.provider,
+      planLabel: formatPlanLabel(activeCfg.provider),
+      ownerProofVerified: Boolean(brain && brain.verified),
+      demoOk: Boolean(demoRes && demoRes.ok),
+      shellHardBlocked: Boolean(shellBlocked && shellBlocked.hardBlocked),
+      detectedSubscriptions: ((subs && subs.plans) || []).map((p) => ({
+        id: p.id,
+        installed: p.installed,
+        signedIn: p.signedIn,
+        connected: p.connected,
+        backend: p.backend || null,
+        planLabel: p.planLabel,
+      })),
+      metrics: metrics.snapshot(),
+      taskOutcome,
+    };
+    console.log(JSON.stringify(payload));
     if (brain) await brain.stop();
     if (uia) uia.close();
-    app.exit(0);
+    app.exit(failures.length ? 1 : 0);
   } catch (err) {
+    const payload = {
+      smoke: "FAIL",
+      ok: false,
+      failures: failures.concat([{ reason: "smoke_exception", detail: String((err && err.message) || err) }]),
+      taskOutcome,
+    };
+    console.log(JSON.stringify(payload));
     console.error("SMOKE_FAIL:", err);
     if (brain) {
       try {
         await brain.stop();
       } catch {}
     }
-    if (uia) uia.close();
+    if (uia) {
+      try {
+        uia.close();
+      } catch {}
+    }
     app.exit(1);
   }
 }

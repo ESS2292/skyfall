@@ -763,7 +763,10 @@ class LocalResultVerifier {
         const expectedUrl = openPlan.url || rawTarget;
         const observedDomUrl = (domAfter && domAfter.url) || (after && (after.url || after.tabUrl)) || (res && res.observedUrl) || "";
         if (observedDomUrl) {
-          const urlCheck = doesUrlMatchExpectedTarget(expectedUrl, observedDomUrl);
+          const urlCheck = doesUrlMatchExpectedTarget(expectedUrl, observedDomUrl, {
+            redirectChain: (res && res.redirectChain) || (domAfter && domAfter.redirectChain) || null,
+            permittedRedirects: (res && res.permittedRedirects) || null,
+          });
           return {
             verified: urlCheck.matched,
             status: urlCheck.matched ? "verified" : "failed",
@@ -783,40 +786,38 @@ class LocalResultVerifier {
               detail: `Expected browser navigation to "${expectedUrl}", but foreground is "${after.appName}".`,
             };
           }
-          const afterTitle = String(after.windowTitle || after.title || "").trim();
-          const siteLabel = String(openPlan.label || (route && route.label) || "").trim();
-          let hostToken = "";
-          try {
-            hostToken = new URL(/^https?:\/\//i.test(expectedUrl) ? expectedUrl : `https://${expectedUrl}`).hostname
-              .replace(/^www\./i, "")
-              .split(".")[0];
-          } catch {}
-          const candidates = [siteLabel, hostToken].filter((t) => t && t.length >= 3);
-          const titleMatched =
-            afterTitle &&
-            candidates.some((tok) => new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(afterTitle));
-          if (BROWSER_PROCESS_SET.has(afterProc) && titleMatched) {
-            return {
-              verified: true,
-              status: "verified",
-              uncertain: false,
-              signal: "window_metadata",
-              detail: `Browser window title matched requested destination ("${afterTitle}")`,
-            };
-          }
           return {
             verified: false,
             status: "unknown",
             uncertain: true,
             signal: "url_observation_unavailable",
-            detail: `Browser "${after.appName || "window"}" is active, but URL/title could not confirm "${expectedUrl}".`,
+            detail: `Browser "${after.appName || "window"}" is active, but the observed URL is unavailable to confirm "${expectedUrl}".`,
           };
         }
-        if (res && res.verified === true && res.url && res.windowTitle) {
-          const resProc = normalizeProcName(res.appName);
-          if (BROWSER_PROCESS_SET.has(resProc)) {
-            return { verified: true, status: "verified", uncertain: false, signal: "sub_verifier", detail: res.reply || "Verified browser tab open" };
+        if (res && (res.observedUrl || (res.url && res.urlVerified))) {
+          const observed = res.observedUrl || "";
+          if (observed) {
+            const urlCheck = doesUrlMatchExpectedTarget(expectedUrl, observed, {
+              redirectChain: res.redirectChain || null,
+              permittedRedirects: res.permittedRedirects || null,
+            });
+            return {
+              verified: urlCheck.matched,
+              status: urlCheck.matched ? "verified" : "failed",
+              uncertain: false,
+              signal: urlCheck.matched ? "sub_verifier" : "dom_target_mismatch",
+              detail: urlCheck.detail,
+            };
           }
+        }
+        if (res && res.verified === true && res.url && !res.observedUrl) {
+          return {
+            verified: false,
+            status: "unknown",
+            uncertain: true,
+            signal: "url_observation_unavailable",
+            detail: `Open reported success for "${expectedUrl}", but no observed destination URL was available.`,
+          };
         }
         return {
           verified: false,
@@ -940,9 +941,7 @@ class LocalResultVerifier {
     if (domAfter && typeof domAfter === "object") {
       if (expected.urlIncludes) {
         const urlCheck = doesUrlMatchExpectedTarget(expected.urlIncludes, domAfter.url || "");
-        const matched =
-          urlCheck.matched ||
-          String(domAfter.url || "").toLowerCase().includes(String(expected.urlIncludes).toLowerCase());
+        const matched = Boolean(urlCheck.matched);
         return {
           verified: matched,
           status: matched ? "verified" : "failed",
