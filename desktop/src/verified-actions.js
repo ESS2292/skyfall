@@ -213,6 +213,58 @@ function extractMeaningfulQueryParams(urlObj, { stripTracking = false, preserveK
   return out;
 }
 
+function compareExplicitResourceSelectors(expUrl, obsUrl, { ignoreKeys = [] } = {}) {
+  const ignored = new Set(ignoreKeys.map((key) => String(key).toLowerCase()));
+  const collect = (urlObj) => {
+    const out = new Map();
+    for (const [rawKey, value] of urlObj.searchParams.entries()) {
+      const key = String(rawKey);
+      if (ignored.has(key.toLowerCase()) || HARMLESS_TRACKING_PARAMS.has(key.toLowerCase())) continue;
+      if (!out.has(key)) out.set(key, []);
+      out.get(key).push(value);
+    }
+    return out;
+  };
+  const expMap = collect(expUrl);
+  const obsMap = collect(obsUrl);
+  for (const [key, expVals] of expMap.entries()) {
+    const obsVals = obsMap.get(key) || [];
+    const uniqueObs = [...new Set(obsVals)];
+    if (uniqueObs.length > 1) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Observed contradictory duplicate values for "${key}"`,
+      };
+    }
+    if (obsVals.length !== expVals.length || expVals.some((value, idx) => obsVals[idx] !== value)) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Query parameter "${key}" mismatch: expected "${expVals.join(",")}", observed "${obsVals.join(",") || "(missing)"}"`,
+      };
+    }
+  }
+  for (const [key, obsVals] of obsMap.entries()) {
+    const uniqueObs = [...new Set(obsVals)];
+    if (uniqueObs.length > 1) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Observed contradictory duplicate values for "${key}"`,
+      };
+    }
+    if (!expMap.has(key)) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Unexpected resource query parameter "${key}" on observed URL`,
+      };
+    }
+  }
+  return { matched: true };
+}
+
 function compareResourceQueryParams(expUrl, obsUrl) {
   const expMap = extractMeaningfulQueryParams(expUrl, { stripTracking: false });
   const expKeys = new Set(expMap.keys());
@@ -410,15 +462,8 @@ function doesUrlMatchExpectedTarget(expectedTarget, observedUrl, { redirectChain
         detail: `Expected YouTube video "${videoId}" on a supported watch/shorts/embed route, but observed "${obsUrl.href}"`,
       };
     }
-    const expList = expUrl.searchParams.get("list");
-    const obsList = obsUrl.searchParams.get("list");
-    if (expList && expList !== obsList) {
-      return {
-        matched: false,
-        reason: "url_query_mismatch",
-        detail: `Expected playlist "${expList}", but observed "${obsList || "(none)"}"`,
-      };
-    }
+    const selectorCheck = compareExplicitResourceSelectors(expUrl, obsUrl, { ignoreKeys: ["v"] });
+    if (!selectorCheck.matched) return selectorCheck;
     const fCheck = compareFragments(expUrl, obsUrl);
     if (!fCheck.matched) return fCheck;
     return {
