@@ -54,7 +54,7 @@ function desktopHarness(t, mutate) {
       getForegroundTitle: () => state.windowTitle,
       getForegroundHwnd: () => state.hwnd,
       getCursorPos: () => ({ x: state.pointerX || 12, y: 12 }),
-      windowFromPoint: () => state.recipientAvailable ? (state.recipientHwnd || state.hwnd) : 0,
+      windowFromPoint: (x) => state.recipientAvailable ? (x > 200 ? 99 : (state.recipientHwnd || state.hwnd)) : 0,
       getRootHwnd: (hwnd) => hwnd,
       clickAt: (x, y, button, count) => state.effects.push({ kind: "mouse", button, count, hwnd: state.recipientHwnd || state.hwnd }),
       scroll: (dx, dy) => state.effects.push({ kind: "scroll", dx, dy, hwnd: (state.pointerX || 12) > 200 ? 99 : (state.recipientHwnd || state.hwnd) }),
@@ -105,7 +105,7 @@ test("stable scrolling produces exactly one wheel effect on HWND 11", async (t) 
 test("cursor movement during the last authorization await produces zero wheel effects", async (t) => {
   const { result, effects } = await runScroll(t, (state) => {
     state.onFocusedRead = (current) => {
-      if (current.reads === 2) current.pointerX = 212;
+      if (current.reads === 4) current.pointerX = 212;
     };
   });
   assert.equal(result.ok, false);
@@ -116,7 +116,7 @@ test("cursor movement during the last authorization await produces zero wheel ef
 test("recipient replacement under a stationary cursor produces zero wheel effects", async (t) => {
   const { result, effects } = await runScroll(t, (state) => {
     state.onFocusedRead = (current) => {
-      if (current.reads === 2) current.recipientHwnd = 99;
+      if (current.reads === 4) current.recipientHwnd = 99;
     };
   });
   assert.equal(result.ok, false);

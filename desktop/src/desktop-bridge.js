@@ -26,9 +26,27 @@ const path = require("node:path");
 
 const { redactErrorText } = require("./resilience");
 const { formatReceipt } = require("./metrics");
+const { validateExpectedTarget } = require("./destination-binding");
 
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_BRIDGE_FILE = path.join(os.homedir(), ".freefall", "skyfall-desktop-bridge.json");
+
+function parseTargetFromBody(body) {
+  const hasTarget = body && Object.prototype.hasOwnProperty.call(body, "target") && body.target !== undefined && body.target !== null;
+  const hasExpected =
+    body && Object.prototype.hasOwnProperty.call(body, "expectedDestination") && body.expectedDestination !== undefined && body.expectedDestination !== null;
+  if (!hasTarget && !hasExpected) {
+    return { ok: true, target: null };
+  }
+  if (hasTarget && hasExpected) {
+    return {
+      ok: false,
+      error: "invalid_target",
+      reply: "Specify either target or expectedDestination, not both.",
+    };
+  }
+  return validateExpectedTarget(hasTarget ? body.target : body.expectedDestination);
+}
 
 function constantTimeBearerMatch(authHeader, expectedToken) {
   if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) return false;
@@ -368,8 +386,18 @@ class DesktopBridge {
           if (!command || command.length > 2000) {
             return send(400, { ok: false, error: "command must be 1..2000 characters" });
           }
+          const targetCheck = parseTargetFromBody(body);
+          if (!targetCheck.ok) {
+            return send(400, { ok: false, error: targetCheck.error, reply: targetCheck.reply, targetedWindow: null });
+          }
           const mode = typeof body.mode === "string" && body.mode.trim() ? body.mode.trim() : null;
-          const out = this.handlers.onDo ? await this.handlers.onDo({ command, mode }) : { ok: false, error: "unhandled" };
+          const out = this.handlers.onDo
+            ? await this.handlers.onDo({
+                command,
+                mode,
+                ...(targetCheck.target ? { expectedDestination: targetCheck.target } : {}),
+              })
+            : { ok: false, error: "unhandled" };
           return send(200, out);
         }
         if (pathname === "/v1/stop") {
@@ -449,15 +477,35 @@ class DesktopBridge {
           return send(200, out);
         }
         if (pathname === "/v1/workflows") {
-          const out = this.handlers.onWorkflows ? await this.handlers.onWorkflows({ method, ...body }) : { ok: true, workflows: [] };
+          const targetCheck = parseTargetFromBody(body);
+          if (!targetCheck.ok) {
+            return send(400, { ok: false, error: targetCheck.error, reply: targetCheck.reply, targetedWindow: null });
+          }
+          const out = this.handlers.onWorkflows
+            ? await this.handlers.onWorkflows({
+                method,
+                ...body,
+                ...(targetCheck.target ? { expectedDestination: targetCheck.target } : {}),
+              })
+            : { ok: true, workflows: [] };
           return send(200, out);
         }
         if (pathname === "/v1/batch") {
           if (!Array.isArray(body.commands) || !body.commands.length || body.commands.length > 12) {
             return send(400, { ok: false, error: "commands must be an array of 1..12 commands" });
           }
+          const targetCheck = parseTargetFromBody(body);
+          if (!targetCheck.ok) {
+            return send(400, { ok: false, error: targetCheck.error, reply: targetCheck.reply, targetedWindow: null });
+          }
           const mode = typeof body.mode === "string" && body.mode.trim() ? body.mode.trim() : null;
-          const out = this.handlers.onBatch ? await this.handlers.onBatch({ commands: body.commands, mode }) : { ok: false, error: "unhandled" };
+          const out = this.handlers.onBatch
+            ? await this.handlers.onBatch({
+                commands: body.commands,
+                mode,
+                ...(targetCheck.target ? { expectedDestination: targetCheck.target } : {}),
+              })
+            : { ok: false, error: "unhandled" };
           return send(200, out);
         }
         if (pathname === "/v1/workspaces") {

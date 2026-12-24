@@ -21,6 +21,10 @@ const DEPENDENT_WRITE_KINDS = new Set([
   "browser_dom",
   "set_value",
   "scroll",
+  "uia_number",
+  "uia_drag",
+  "key_hold",
+  "media_key",
 ]);
 
 const DESTINATION_ESTABLISHING_KINDS = new Set([
@@ -300,6 +304,129 @@ function compareDestinationBinding(bound, current, extras = {}) {
   return { ok: true, reason: "destination_bound" };
 }
 
+function isPositiveSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegSafeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Strictly validate an externally supplied target binding from HTTP/MCP callers.
+ * Rejects malformed or conflicting targets instead of ignoring them.
+ */
+function validateExpectedTarget(raw, { allowEmptyOptionals = false } = {}) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, target: null };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: "invalid_target",
+      reply: "Expected target must be an object containing positive integer hwnd and pid.",
+    };
+  }
+  if (!isPositiveSafeInt(raw.hwnd)) {
+    return {
+      ok: false,
+      error: "invalid_target",
+      reply: "Expected target.hwnd must be a positive integer.",
+    };
+  }
+  if (!isPositiveSafeInt(raw.pid)) {
+    return {
+      ok: false,
+      error: "invalid_target",
+      reply: "Expected target.pid must be a positive integer.",
+    };
+  }
+  const optionalStrings = ["appName", "processName", "windowTitle", "documentId", "url", "elementId", "runtimeId", "automationId", "browser"];
+  for (const key of optionalStrings) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      if (typeof raw[key] !== "string") {
+        return { ok: false, error: "invalid_target", reply: `Expected target.${key} must be a string.` };
+      }
+      if (!allowEmptyOptionals && (key === "documentId" || key === "url") && !raw[key].trim()) {
+        return { ok: false, error: "invalid_target", reply: `Expected target.${key} must be a non-empty string.` };
+      }
+    }
+  }
+  if (raw.url && raw.documentId && raw.url.trim() && raw.documentId.trim() && raw.url.trim() !== raw.documentId.trim()) {
+    return {
+      ok: false,
+      error: "conflicting_document_identity",
+      reply: "Expected target.url and expected target.documentId conflict.",
+    };
+  }
+  if (raw.windowId !== undefined && raw.windowId !== null) {
+    const validWinId =
+      (typeof raw.windowId === "string" && raw.windowId.trim().length > 0) || isPositiveSafeInt(raw.windowId);
+    if (!validWinId) {
+      return { ok: false, error: "invalid_target", reply: "Expected target.windowId must be a non-empty string or positive integer." };
+    }
+  }
+  if (raw.tabId !== undefined && raw.tabId !== null) {
+    const validTabId =
+      (typeof raw.tabId === "string" && raw.tabId.trim().length > 0) || isNonNegSafeInt(raw.tabId);
+    if (!validTabId) {
+      return { ok: false, error: "invalid_target", reply: "Expected target.tabId must be a non-empty string or non-negative integer." };
+    }
+  }
+  if (raw.activeTab !== undefined && raw.activeTab !== null) {
+    if (typeof raw.activeTab !== "object" || Array.isArray(raw.activeTab)) {
+      return { ok: false, error: "invalid_target", reply: "Expected target.activeTab must be an object." };
+    }
+  }
+  const normalized = normalizeDestinationObservation(raw);
+  if (!normalized.ok || !normalized.observation) {
+    return {
+      ok: false,
+      error: normalized.error || "invalid_target",
+      reply: "Expected target contains conflicting or incomplete identity fields.",
+    };
+  }
+  const obs = normalized.observation;
+  return {
+    ok: true,
+    target: {
+      ...obs,
+      hwnd: raw.hwnd,
+      pid: raw.pid,
+      sessionGeneration: null,
+      instructionRevision: null,
+      cancellationEpoch: null,
+    },
+  };
+}
+
+function formatTargetedWindow(obs) {
+  if (!obs || typeof obs !== "object") return null;
+  const hwnd = Number(obs.hwnd || 0) || 0;
+  const pid = Number(obs.pid || 0) || 0;
+  const appName = String(obs.appName || "").trim();
+  const windowTitle = String(obs.windowTitle || obs.title || "").trim();
+  if (!hwnd && !pid && !appName) return null;
+  const out = {
+    hwnd,
+    pid,
+    appName,
+    windowTitle,
+  };
+  if (obs.windowId !== undefined && obs.windowId !== null && obs.windowId !== "") {
+    out.windowId = String(obs.windowId);
+  } else if (hwnd) {
+    out.windowId = String(hwnd);
+  }
+  if (obs.tabId !== undefined && obs.tabId !== null && obs.tabId !== "") {
+    out.tabId = obs.tabId;
+  }
+  const docId = String(obs.documentId || obs.url || "").trim();
+  if (docId) out.documentId = docId;
+  if (obs.browser) out.browser = String(obs.browser);
+  return out;
+}
+
 module.exports = {
   DEPENDENT_WRITE_KINDS,
   DESTINATION_ESTABLISHING_KINDS,
@@ -310,4 +437,6 @@ module.exports = {
   authorizeDestinationEffect,
   captureDestinationBinding,
   compareDestinationBinding,
+  validateExpectedTarget,
+  formatTargetedWindow,
 };

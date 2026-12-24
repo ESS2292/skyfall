@@ -382,14 +382,16 @@ test("Upgrade 25 + Adversarial #8, #9, #11 & #12: HumanTakeoverDetector, Protect
 
   const backoff = new ReconnectBackoff({ baseMs: 10, maxMs: 40, maxAttempts: 3 });
   let attempts = 0;
-  await new Promise((resolve) => {
+  await new Promise((resolve, reject) => {
+    const keepAlive = setTimeout(() => reject(new Error("ReconnectBackoff did not retry")), 2000);
     const tick = async () => {
       attempts++;
       if (attempts >= 2) {
+        clearTimeout(keepAlive);
         resolve();
         return true;
       }
-      setImmediate(() => backoff.schedule(tick));
+      setTimeout(() => backoff.schedule(tick), 5);
       return false;
     };
     backoff.schedule(tick);

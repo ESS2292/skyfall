@@ -1012,10 +1012,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return res
 
     @m.tool()
-    async def skyfall_batch(commands: list[str], mode: Mode | None = None) -> dict:
+    async def skyfall_batch(commands: list[str], mode: Mode | None = None, target: dict | None = None) -> dict:
         """Execute up to 12 Skyfall commands in parallel across independent lanes (Browser Companion DOM/tabs,
         3-monitor workspaces, Windows audio, clipboard intelligence, UIA tabs, routines) while keeping
-        foreground-exclusive steps ordered and the user's mouse free."""
+        foreground-exclusive steps ordered and the user's mouse free. Pass `target` from `skyfall_windows`
+        to bind all dependent commands to a specific window/process/tab/document."""
         clean = [str(c).strip() for c in (commands or []) if str(c).strip()]
         if not clean or len(clean) > 12:
             raise ValueError("commands must contain 1..12 non-empty commands")
@@ -1023,6 +1024,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         payload: dict[str, object] = {"commands": clean}
         if mode is not None:
             payload["mode"] = mode
+        if target is not None:
+            payload["target"] = target
         res = await _call_desktop_bridge("/v1/batch", payload, method="POST", timeout=35.0)
         if not res:
             raise ValueError("Could not reach Skyfall Desktop bridge.")
@@ -1265,7 +1268,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return res
 
     @m.tool()
-    async def skyfall_do(command: str, mode: Mode | None = None) -> dict:
+    async def skyfall_do(command: str, mode: Mode | None = None, target: dict | None = None) -> dict:
         """Execute a plain-English Windows desktop command immediately through Skyfall's 5-Lane Hybrid Engine.
         Handles instant app/site/search launching ('open YouTube', 'open Gmail', 'open Spotify',
         'search YouTube for lofi', 'google flights'), window management ('switch to Chrome',
@@ -1277,9 +1280,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         'click #4', 'show numbers'), Spotlight highlighting ('point to Export'), live Chrome/Edge DOM
         actions, confirmed PowerShell ('! ...'), per-app queued multitasking, and escalates visual
         multi-step tasks to Skyfall's Vision Brain. Verifies opened/closed windows and returns `ok: false`
-        with an honest plain-English `reply` if a target failed to open or isn't installed. When `mode`
-        is omitted, executes live immediately in drive/background instead of dry-run preview.
-        Auto-launches Skyfall Desktop if it is not running yet."""
+        with an honest plain-English `reply` if a target failed to open or isn't installed. Pass `target`
+        (from `skyfall_windows().target`, containing at least `hwnd` and `pid`, plus `tabId`/`documentId`
+        when relevant) to bind execution to a specific window/document; malformed or stale targets are
+        rejected without sending input. When `mode` is omitted, executes live immediately in
+        drive/background instead of dry-run preview. Auto-launches Skyfall Desktop if it is not running yet."""
         clean = str(command or "").strip()
         if not clean:
             raise ValueError("command cannot be empty")
@@ -1287,6 +1292,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         payload: dict[str, object] = {"command": clean}
         if mode is not None:
             payload["mode"] = mode
+        if target is not None:
+            payload["target"] = target
         res = await _call_desktop_bridge("/v1/do", payload, method="POST", timeout=35.0)
         if not res:
             raise ValueError("Could not reach Skyfall Desktop bridge.")
@@ -1335,8 +1342,10 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     @m.tool()
     async def skyfall_windows() -> dict:
         """Inspect the user's live Windows desktop state in ~20ms without vision tokens: active app,
-        window title, top 40 clickable #1..#40 UIA controls on the active window, all open windows,
-        native Chrome/Edge/Brave browser tabs, and Privacy Shield status. Auto-launches Skyfall Desktop if closed."""
+        window title, `target` identity (`hwnd`, `pid`, `appName`, `windowTitle`, optional `tabId`/`documentId`)
+        ready to pass to `skyfall_do(..., target=...)`, top 40 clickable #1..#40 UIA controls on the active window,
+        all open windows, native Chrome/Edge/Brave browser tabs, and Privacy Shield status.
+        Auto-launches Skyfall Desktop if closed."""
         await _ensure_desktop_running()
         res = await _call_desktop_bridge("/v1/windows", method="GET", timeout=10.0)
         if not res:

@@ -93,10 +93,13 @@ const {
 } = require("./verified-actions");
 const {
   isDependentWrite,
+  isDestinationEstablishing,
   compareDestinationBinding,
   authorizeDestinationEffect,
   reconcileDestinationEvidence,
   captureDestinationBinding,
+  validateExpectedTarget,
+  formatTargetedWindow,
 } = require("./destination-binding");
 const {
   applyShowNumbers,
@@ -1829,7 +1832,19 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const msg = `${route.label} (${Date.now() - t0} ms)`;
       sendBar({ type: "say", text: msg });
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: route.label });
-      return { ok: true, lane: "L0" };
+      const targetedWindow = formatTargetedWindow({
+        ...destCheck,
+        hwnd: clickFinal.pointer?.root || clickFinal.pointer?.hwnd || destCheck.hwnd || 0,
+      });
+      return {
+        ok: true,
+        lane: "L0",
+        hwnd: targetedWindow ? targetedWindow.hwnd : 0,
+        pid: targetedWindow ? targetedWindow.pid : 0,
+        appName: targetedWindow ? targetedWindow.appName : "",
+        windowTitle: targetedWindow ? targetedWindow.windowTitle : "",
+        targetedWindow,
+      };
     }
 
     if (route.kind === "window_manage") {
@@ -1912,7 +1927,20 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const res = await executor.executeOne({ cmd_id: `l0_${Date.now()}`, line: `press ${route.chord}` }, activeMode);
       sendBar({ type: "say", text: res.ok ? `${route.label} — done instantly (${Date.now() - t0} ms)` : `Blocked: ${res.error}` });
       recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: route.chord });
-      return { ok: res.ok, lane: "L0" };
+      const targetedWindow = res.ok ? formatTargetedWindow(chordStillValid) : null;
+      return {
+        ok: res.ok,
+        lane: "L0",
+        ...(res.ok
+          ? {
+              hwnd: targetedWindow ? targetedWindow.hwnd : 0,
+              pid: targetedWindow ? targetedWindow.pid : 0,
+              appName: targetedWindow ? targetedWindow.appName : "",
+              windowTitle: targetedWindow ? targetedWindow.windowTitle : "",
+              targetedWindow,
+            }
+          : { error: res.error || "chord_failed", targetedWindow: null }),
+      };
     }
 
     if (route.kind === "scroll") {
@@ -1936,7 +1964,19 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       }
       win32.scroll(route.dx, route.dy);
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Scrolled` });
-      return { ok: true, lane: "L0" };
+      const targetedWindow = formatTargetedWindow({
+        ...destCheck,
+        hwnd: scrollFinal.pointer?.root || scrollFinal.pointer?.hwnd || destCheck.hwnd || 0,
+      });
+      return {
+        ok: true,
+        lane: "L0",
+        hwnd: targetedWindow ? targetedWindow.hwnd : 0,
+        pid: targetedWindow ? targetedWindow.pid : 0,
+        appName: targetedWindow ? targetedWindow.appName : "",
+        windowTitle: targetedWindow ? targetedWindow.windowTitle : "",
+        targetedWindow,
+      };
     }
 
     if (route.kind === "open") {
@@ -3242,6 +3282,19 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
   const t0 = Date.now();
   const cfg = store.getAll();
   const route = classifyCommand(command);
+  if (expectedDestination !== undefined && expectedDestination !== null) {
+    const validatedTarget = validateExpectedTarget(expectedDestination, { allowEmptyOptionals: true });
+    if (!validatedTarget.ok) {
+      return {
+        ok: false,
+        error: validatedTarget.error,
+        reply: validatedTarget.reply,
+        targetedWindow: null,
+        elapsedMs: Date.now() - t0,
+      };
+    }
+    expectedDestination = validatedTarget.target;
+  }
   if (!fromHook && !allowDuplicate && instructionStream && !(route && route.kind === "followup_repeat")) {
     const hookHit = instructionStream.findRecentHookDispatch(command);
     if (hookHit) {
@@ -3261,6 +3314,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
       ok: false,
       error: "privacy_shield_paused",
       reply: "Skyfall is paused by Privacy Shield. Resume Privacy Shield to run desktop actions.",
+      targetedWindow: null,
       elapsedMs: Date.now() - t0,
     };
   }
@@ -3268,10 +3322,11 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
     return {
       ok: false,
       error: "Full Control (drive) mode is off in Skyfall Privacy & Settings. Use Hands-Free mode or enable Allow Full Control in Skyfall.",
+      targetedWindow: null,
     };
   }
   if (mode && !["dry-run", "background", "drive", "guide"].includes(mode)) {
-    return { ok: false, error: `Invalid mode: ${mode}` };
+    return { ok: false, error: `Invalid mode: ${mode}`, targetedWindow: null };
   }
 
   const lockKeys = resolveResourceLocks(route, {
@@ -3283,6 +3338,52 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
     command,
   });
   sessionManager.updateGoal(command);
+  const requiresBinding =
+    !isDestinationEstablishing(route) &&
+    !(route && (route.kind === "correction_stop" || route.kind === "browser_tabs_list" || route.kind === "followup_list"));
+
+  if (requiresBinding) {
+    if (expectedDestination) {
+      const arrivalCheck = await authorizeBoundDestination(expectedDestination, {
+        routeKind: (route && route.kind) || "bridge_do",
+      });
+      if (!arrivalCheck.ok) {
+        return {
+          ok: false,
+          error: arrivalCheck.error || "destination_changed",
+          reply: arrivalCheck.reply || "Authorized target window is closed, replaced, or no longer active.",
+          targetedWindow: null,
+          elapsedMs: Date.now() - t0,
+        };
+      }
+    } else if (isDependentWrite(route)) {
+      const arrivalFresh = await readFreshDestinationEvidence();
+      if (!arrivalFresh.ok) {
+        return {
+          ok: false,
+          error: arrivalFresh.error || "missing_destination_evidence",
+          reply: arrivalFresh.reply || "Active target window could not be verified before executing command.",
+          targetedWindow: null,
+          elapsedMs: Date.now() - t0,
+        };
+      }
+      expectedDestination = captureDestinationBinding(arrivalFresh.observation || arrivalFresh, {
+        sessionGeneration: sessionManager && sessionManager.state ? sessionManager.state.generation : null,
+        instructionRevision:
+          sessionManager && typeof sessionManager.currentRevision === "function" ? sessionManager.currentRevision() : null,
+        cancellationEpoch: cancellationController ? cancellationController.currentEpoch() : null,
+      });
+      if (!expectedDestination) {
+        return {
+          ok: false,
+          error: "missing_destination_evidence",
+          reply: "Could not bind to the active target window before executing command.",
+          targetedWindow: null,
+          elapsedMs: Date.now() - t0,
+        };
+      }
+    }
+  }
   const sessionActionId = sessionManager.enqueuePendingAction({ command, lockKeys });
 
   const runCore = async () => {
@@ -3393,6 +3494,20 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
             win32 && typeof win32.getCursorPos === "function" ? win32.getCursorPos() : null,
             armRes && armRes.ok ? armRes.baselineSeq : null
           );
+        }
+        if (requiresBinding && expectedDestination && isDependentWrite(route)) {
+          const queuedCheck = await authorizeBoundDestination(expectedDestination, {
+            routeKind: (route && route.kind) || "bridge_do",
+          });
+          if (!queuedCheck.ok) {
+            return {
+              ok: false,
+              error: queuedCheck.error || "destination_changed",
+              reply: queuedCheck.reply || "Target window changed or closed while queued.",
+              targetedWindow: null,
+              elapsedMs: Date.now() - t0,
+            };
+          }
         }
         let res;
         try {
@@ -3546,6 +3661,21 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           verifyDetail: verification.detail || replyText,
         });
         actionCompletedInSession = true;
+        const targetedWindow = actionSucceeded
+          ? (res && res.targetedWindow) ||
+            formatTargetedWindow(
+              res && (res.hwnd || res.pid)
+                ? {
+                    hwnd: res.hwnd || (expectedDestination && expectedDestination.hwnd) || 0,
+                    pid: res.pid || (expectedDestination && expectedDestination.pid) || 0,
+                    appName: res.appName || (expectedDestination && expectedDestination.appName) || "",
+                    windowTitle: res.windowTitle || (expectedDestination && expectedDestination.windowTitle) || "",
+                    tabId: res.tabId !== undefined ? res.tabId : expectedDestination && expectedDestination.tabId,
+                    documentId: res.documentId || (expectedDestination && expectedDestination.documentId) || "",
+                  }
+                : expectedDestination || afterSnap
+            )
+          : null;
         return {
           ...res,
           ok: actionSucceeded,
@@ -3562,7 +3692,11 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           reply: verification.status === "failed" && verification.detail && (!res || res.ok !== false)
             ? verification.detail
             : replyText,
-          appName: (res && res.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+          appName: (res && res.appName) || (targetedWindow && targetedWindow.appName) || (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+          windowTitle: (res && res.windowTitle) || (targetedWindow && targetedWindow.windowTitle) || "",
+          hwnd: (res && res.hwnd) || (targetedWindow && targetedWindow.hwnd) || 0,
+          pid: (res && res.pid) || (targetedWindow && targetedWindow.pid) || 0,
+          targetedWindow,
         };
       } finally {
         if (!actionCompletedInSession) {
@@ -3601,6 +3735,7 @@ async function handleBridgeWindows() {
     discoverTabs(store.getAll().cdpPort || 9222).catch(() => ({ ok: false, tabs: [] })),
   ]);
   const cfg = store.getAll();
+  const activeTarget = formatTargetedWindow(snap);
   return {
     ok: true,
     mode: activeMode,
@@ -3613,6 +3748,10 @@ async function handleBridgeWindows() {
     shield: getEffectiveShieldState(),
     activeApp: (snap && snap.appName) || "",
     windowTitle: (snap && snap.windowTitle) || "",
+    hwnd: activeTarget ? activeTarget.hwnd : 0,
+    pid: activeTarget ? activeTarget.pid : 0,
+    activeWindow: activeTarget,
+    target: activeTarget && activeTarget.hwnd > 0 && activeTarget.pid > 0 ? activeTarget : null,
     topControls: ((snap && snap.elements) || []).slice(0, 40).map((e) => ({
       n: e.n,
       role: e.role,
@@ -3961,7 +4100,11 @@ async function handleBridgeWorkflows(body = {}) {
   if (action === "run") {
     const t0 = Date.now();
     const cmd = body.args ? `run ${body.name} ${body.args}` : `run ${body.name}`;
-    const res = await handleBridgeDo({ command: cmd, mode: body.mode || null });
+    const res = await handleBridgeDo({
+      command: cmd,
+      mode: body.mode || null,
+      expectedDestination: body.expectedDestination || body.target || null,
+    });
     if (res && res.ok && workflows && body.name) {
       workflows.recordRunTiming(body.name, Date.now() - t0);
     }
@@ -4024,7 +4167,13 @@ async function handleBridgeIngest(body = {}) {
   }
   return instructionStream.ingest(body, {
     classify: classifyCommand,
-    executeCommand: (cmd) => handleBridgeDo({ command: cmd, mode: body.mode || null, allowDuplicate: true }),
+    executeCommand: (cmd) =>
+      handleBridgeDo({
+        command: cmd,
+        mode: body.mode || null,
+        allowDuplicate: true,
+        expectedDestination: body.expectedDestination || body.target || null,
+      }),
     onCancelPending: async () => {
       const q = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0 };
       const cancelledPending = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
@@ -4056,14 +4205,32 @@ async function handleBridgeHealth() {
   };
 }
 
-async function handleBridgeBatch({ commands = [], mode = null } = {}) {
+async function handleBridgeBatch({ commands = [], mode = null, expectedDestination = null } = {}) {
   const prevMode = activeMode;
   if (mode && ["dry-run", "background", "drive", "guide"].includes(mode)) {
     activeMode = mode;
   }
   try {
-    const batchFresh = await readFreshDestinationEvidence();
-    const batchDestination = batchFresh && batchFresh.ok ? captureDestinationBinding(batchFresh.observation || batchFresh) : null;
+    let batchDestination = null;
+    if (expectedDestination !== undefined && expectedDestination !== null) {
+      const validated = validateExpectedTarget(expectedDestination, { allowEmptyOptionals: true });
+      if (!validated.ok) {
+        return { ok: false, error: validated.error, reply: validated.reply, targetedWindow: null };
+      }
+      batchDestination = validated.target;
+      const arrivalCheck = await authorizeBoundDestination(batchDestination, { routeKind: "batch" });
+      if (!arrivalCheck.ok) {
+        return {
+          ok: false,
+          error: arrivalCheck.error || "destination_changed",
+          reply: arrivalCheck.reply || "Authorized target window is closed, replaced, or no longer active.",
+          targetedWindow: null,
+        };
+      }
+    } else {
+      const batchFresh = await readFreshDestinationEvidence();
+      batchDestination = batchFresh && batchFresh.ok ? captureDestinationBinding(batchFresh.observation || batchFresh) : null;
+    }
     const result = await runParallelBatch(commands, {
       classify: classifyCommand,
       executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: batchDestination }),
@@ -4071,7 +4238,11 @@ async function handleBridgeBatch({ commands = [], mode = null } = {}) {
       taskQueue: appTaskQueue,
       activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
     });
-    return commandFeedback(commands, result, result.elapsedMs, { mode: activeMode });
+    const fb = commandFeedback(commands, result, result.elapsedMs, { mode: activeMode });
+    return {
+      ...fb,
+      targetedWindow: fb && fb.ok ? formatTargetedWindow(batchDestination) : null,
+    };
   } finally {
     if (mode && prevMode !== activeMode) activeMode = prevMode;
   }
