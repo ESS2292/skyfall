@@ -682,10 +682,19 @@ function verifyIndependentCommandEffect({
       return afterObs.textValue !== beforeObs.textValue
         ? { verified: true, outcome: "verified", reason: "ctrl_z_reverted_textbox_edit" }
         : { verified: false, outcome: "failed", reason: "undo_did_not_change_textbox" };
-    case "do that again":
-      return afterObs.saveClicks === beforeObs.saveClicks + 1
-        ? { verified: true, outcome: "verified", reason: "followup_replayed_verified_save_click" }
-        : { verified: false, outcome: "failed", reason: "followup_repeat_did_not_click_save" };
+    case "do that again": {
+      const replayed = String((execRes && execRes.replayedCommand) || "").trim().toLowerCase();
+      if (!replayed) {
+        return { verified: false, outcome: "failed", reason: "followup_repeat_missing_replayed_command" };
+      }
+      return verifyIndependentCommandEffect({
+        command: replayed,
+        beforeObs,
+        afterObs,
+        execRes,
+        callbackCount: 1,
+      });
+    }
     case "go back to that":
       return Number(afterObs.foregroundHwnd) === Number(afterObs.leftHwnd) &&
         Number(beforeObs.foregroundHwnd) !== Number(afterObs.leftHwnd)
@@ -731,28 +740,76 @@ async function runBenchmarks({ writeReport = true } = {}) {
   });
   const idleGpuPumpRunning = capturePump.running;
 
-  // Instrument outbound remote HTTP/HTTPS/fetch boundaries during benchmark suite
+  // Instrument outbound remote HTTP/HTTPS/fetch boundaries during benchmark suite.
+  // Request counts stay separate from measured payload bytes. Loopback is not cloud egress.
   let providerBoundaryModelCalls = 0;
   let providerBoundaryDecisionCalls = 0;
   let outboundCloudNetworkBytes = 0;
+  let outboundCloudBytesAvailable = true;
   const origHttpsReq = https.request;
   const origHttpReq = http.request;
-  https.request = function (...args) {
-    providerBoundaryModelCalls++;
-    outboundCloudNetworkBytes += 1;
-    return origHttpsReq.apply(this, args);
+  const origFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null;
+
+  function hostOf(urlOrOpts) {
+    try {
+      if (typeof urlOrOpts === "string") return new URL(urlOrOpts).hostname;
+      if (urlOrOpts && typeof urlOrOpts === "object") {
+        if (urlOrOpts.hostname) return String(urlOrOpts.hostname);
+        if (urlOrOpts.host) return String(urlOrOpts.host).replace(/:\d+$/, "");
+        if (urlOrOpts.href) return new URL(urlOrOpts.href).hostname;
+      }
+    } catch {}
+    return "127.0.0.1";
+  }
+  function isLoopbackHost(host) {
+    return /^(?:127\.0\.0\.1|localhost|::1)$/i.test(String(host || "").replace(/^\[|\]$/g, ""));
+  }
+  function byteLen(chunk) {
+    if (chunk == null) return 0;
+    if (Buffer.isBuffer(chunk)) return chunk.length;
+    if (chunk instanceof Uint8Array) return chunk.byteLength;
+    return Buffer.byteLength(String(chunk));
+  }
+  function instrumentClientRequest(req, { decision = false } = {}) {
+    if (decision) providerBoundaryDecisionCalls++;
+    else providerBoundaryModelCalls++;
+    const origWrite = req.write.bind(req);
+    const origEnd = req.end.bind(req);
+    req.write = (chunk, encoding, cb) => {
+      outboundCloudNetworkBytes += byteLen(chunk);
+      return origWrite(chunk, encoding, cb);
+    };
+    req.end = (chunk, encoding, cb) => {
+      if (typeof chunk !== "function") outboundCloudNetworkBytes += byteLen(chunk);
+      return origEnd(chunk, encoding, cb);
+    };
+    return req;
+  }
+
+  https.request = function (urlOrOpts, ...rest) {
+    const req = origHttpsReq.call(this, urlOrOpts, ...rest);
+    if (!isLoopbackHost(hostOf(urlOrOpts))) instrumentClientRequest(req);
+    return req;
   };
   http.request = function (urlOrOpts, ...rest) {
-    const host =
-      typeof urlOrOpts === "string"
-        ? new URL(urlOrOpts).hostname
-        : (urlOrOpts && (urlOrOpts.hostname || urlOrOpts.host)) || "127.0.0.1";
-    if (!/^(?:127\.0\.0\.1|localhost|::1)(?::\d+)?$/i.test(String(host))) {
-      providerBoundaryModelCalls++;
-      outboundCloudNetworkBytes += 1;
-    }
-    return origHttpReq.call(this, urlOrOpts, ...rest);
+    const req = origHttpReq.call(this, urlOrOpts, ...rest);
+    if (!isLoopbackHost(hostOf(urlOrOpts))) instrumentClientRequest(req);
+    return req;
   };
+  if (origFetch) {
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input && input.url;
+      let host = "127.0.0.1";
+      try {
+        host = new URL(url, "http://127.0.0.1").hostname;
+      } catch {}
+      if (!isLoopbackHost(host)) {
+        providerBoundaryModelCalls++;
+        outboundCloudNetworkBytes += byteLen(init && init.body);
+      }
+      return origFetch(input, init);
+    };
+  }
 
   try {
     // 1. Local Deterministic Routing (n = 2,000)
@@ -960,7 +1017,6 @@ async function runBenchmarks({ writeReport = true } = {}) {
     settingsStore.update({ zeroCloudMode: false });
     const wsManager = new WorkspaceManager(tmpBridgeDir);
     const followUpMem = new FollowUpMemory({ maxEntries: 8 });
-    followUpMem.record({ command: "click Save", lane: "L1", kind: "uia_click_named", ok: true, verified: true, reply: "Clicked Save" });
     const overlayState = { numbersVisible: true, drawingsCount: 3 };
     const coachNotesStore = { notesCount: 2 };
 
@@ -982,15 +1038,19 @@ async function runBenchmarks({ writeReport = true } = {}) {
       ],
     });
 
-    // Save & restore user clipboard around clipboard tests
+    // Never read or overwrite the owner's everyday clipboard. Clipboard corpus
+    // commands are skipped unless an isolated session is explicitly provided.
     let savedUserClipboard = null;
+    const clipboardIsolated = process.env.SKYFALL_BENCH_ISOLATED_CLIPBOARD === "1";
     try {
-      const clipOut = spawnSync("powershell.exe", ["-NoProfile", "-Command", "Get-Clipboard -Raw"], {
-        encoding: "utf8",
-        timeout: 3000,
-        windowsHide: true,
-      });
-      if (clipOut.status === 0) savedUserClipboard = clipOut.stdout;
+      const clipOut = clipboardIsolated
+        ? spawnSync("powershell.exe", ["-NoProfile", "-Command", "Get-Clipboard -Raw"], {
+            encoding: "utf8",
+            timeout: 3000,
+            windowsHide: true,
+          })
+        : null;
+      if (clipOut && clipOut.status === 0) savedUserClipboard = clipOut.stdout;
     } catch {}
 
     const setOsClipboard = (val) => {
@@ -1100,7 +1160,39 @@ async function runBenchmarks({ writeReport = true } = {}) {
       const low = String(rawCommand || "").trim().toLowerCase();
       let res = null;
 
-      if (low === "show numbers") {
+      if (route.kind === "followup_repeat" || low === "do that again") {
+        const last = followUpMem.latest(
+          (e) => Boolean(e && e.ok && e.replayCommand && e.kind !== "followup_repeat" && e.kind !== "followup_list")
+        );
+        if (!last || !last.replayCommand) {
+          res = { ok: false, lane: "L0", error: "no_recent_task" };
+        } else {
+          const replayed = await executeRealProductionHandler(last.replayCommand, { countCorrelation: false });
+          res = { ...replayed, replayedCommand: last.replayCommand, lane: replayed.lane || "L0" };
+        }
+      } else if (route.kind === "open") {
+        if (low === "open notepad" || low === "open calculator") {
+          // Disposable launch fixtures below keep independent OS observation.
+        } else {
+          return {
+            ok: false,
+            skipped: true,
+            skipReason: "skipped_preserves_live_user_environment",
+            elapsedMs: hrMs(tStart),
+          };
+        }
+      } else if (route.kind === "focus_app") {
+        return {
+          ok: false,
+          skipped: true,
+          skipReason: "skipped_preserves_live_user_environment",
+          elapsedMs: hrMs(tStart),
+        };
+      }
+
+      if (res) {
+        // Follow-up repeat already resolved through production memory.
+      } else if (low === "show numbers") {
         overlayState.numbersVisible = true;
         res = { ok: true, lane: "L0" };
       } else if (low === "hide numbers") {
@@ -1254,22 +1346,32 @@ async function runBenchmarks({ writeReport = true } = {}) {
         await win32.typeText("hello from skyfall", { charDelayMs: 4 });
         await new Promise((r) => setTimeout(r, 35));
         res = { ok: true, lane: "L0" };
-      } else if (low === "copy") {
-        setOsClipboard("OldValue");
-        await winFormsPair.query("SET_TEXT:SelectedSeedText");
-        await winFormsPair.query("FOCUS_TB");
-        await new Promise((r) => setTimeout(r, 25));
-        win32.pressChord("ctrl+c");
-        await new Promise((r) => setTimeout(r, 45));
-        res = { ok: true, lane: "L0" };
-      } else if (low === "paste") {
-        setOsClipboard("PastePayload42");
-        await winFormsPair.query("SET_TEXT:");
-        await winFormsPair.query("FOCUS_TB");
-        await new Promise((r) => setTimeout(r, 25));
-        win32.pressChord("ctrl+v");
-        await new Promise((r) => setTimeout(r, 45));
-        res = { ok: true, lane: "L0" };
+      } else if (low === "copy" || low === "paste") {
+        if (!clipboardIsolated) {
+          return {
+            ok: false,
+            skipped: true,
+            skipReason: "skipped_preserves_user_clipboard",
+            elapsedMs: hrMs(tStart),
+          };
+        }
+        if (low === "paste") {
+          setOsClipboard("PastePayload42");
+          await winFormsPair.query("SET_TEXT:");
+          await winFormsPair.query("FOCUS_TB");
+          await new Promise((r) => setTimeout(r, 25));
+          win32.pressChord("ctrl+v");
+          await new Promise((r) => setTimeout(r, 45));
+          res = { ok: true, lane: "L0" };
+        } else {
+          setOsClipboard("OldValue");
+          await winFormsPair.query("SET_TEXT:SelectedSeedText");
+          await winFormsPair.query("FOCUS_TB");
+          await new Promise((r) => setTimeout(r, 25));
+          win32.pressChord("ctrl+c");
+          await new Promise((r) => setTimeout(r, 45));
+          res = { ok: true, lane: "L0" };
+        }
       } else if (low === "undo") {
         await winFormsPair.query("SET_TEXT:Base");
         await winFormsPair.query("FOCUS_TB");
@@ -1279,18 +1381,20 @@ async function runBenchmarks({ writeReport = true } = {}) {
         win32.pressChord("ctrl+z");
         await new Promise((r) => setTimeout(r, 40));
         res = { ok: true, lane: "L0" };
-      } else if (low === "do that again") {
-        res = await executeRealProductionHandler("click Save", { countCorrelation: false });
       } else if (low === "go back to that") {
         const wf = await winFormsPair.query("STATE");
         const fg = await uia.focusApp({ hwnd: wf.leftHwnd, selfPid: process.pid });
         await new Promise((r) => setTimeout(r, 25));
         res = { ok: Boolean(fg && fg.ok), lane: "L0" };
       } else if (low === "no, the other one") {
-        const wf = await winFormsPair.query("STATE");
-        const fg = await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
-        await new Promise((r) => setTimeout(r, 25));
-        res = { ok: Boolean(fg && fg.ok), lane: "L0" };
+        const alt = followUpMem.nextAlternative();
+        if (!alt || !alt.candidate || !alt.candidate.hwnd) {
+          res = { ok: false, lane: "L0", error: "no_alternative" };
+        } else {
+          const fg = await uia.focusApp({ hwnd: alt.candidate.hwnd, selfPid: process.pid });
+          await new Promise((r) => setTimeout(r, 25));
+          res = { ok: Boolean(fg && fg.ok), lane: "L0", hwnd: alt.candidate.hwnd };
+        }
       } else if (low === "wait, stop typing") {
         cancelCtrl.cancelAll("live_correction_stop");
         res = { ok: true, lane: "L0" };
@@ -1495,6 +1599,13 @@ async function runBenchmarks({ writeReport = true } = {}) {
         if (proc.status === 0 && !proc.timedOut && check.verified) {
           hookCallbacksVerified++;
           hookSamples.push(dt);
+          followUpMem.record({
+            command: cmd,
+            lane: "L0",
+            kind: (classifyCommand(cmd) && classifyCommand(cmd).kind) || "",
+            ok: true,
+            reply: check.reason,
+          });
         } else {
           hookFailures++;
         }
@@ -1763,13 +1874,25 @@ async function runBenchmarks({ writeReport = true } = {}) {
         await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
         await new Promise((r) => setTimeout(r, 20));
       }
-      if (lowCmd === "go back to that") {
+      if (lowCmd === "go back to that" || lowCmd === "do that again") {
         const wf = await winFormsPair.query("STATE");
         await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
         await new Promise((r) => setTimeout(r, 20));
       }
       if (lowCmd === "no, the other one") {
         const wf = await winFormsPair.query("STATE");
+        followUpMem.record({
+          command: "switch to the window on the left",
+          lane: "L0",
+          kind: "spatial_window",
+          ok: true,
+          hwnd: wf.leftHwnd,
+          alternatives: [
+            { kind: "window", hwnd: wf.leftHwnd, appName: "powershell", title: "SkyfallBenchLeft" },
+            { kind: "window", hwnd: wf.rightHwnd, appName: "powershell", title: "SkyfallBenchRight" },
+          ],
+          selectedIndex: 0,
+        });
         await uia.focusApp({ hwnd: wf.leftHwnd, selfPid: process.pid });
         await new Promise((r) => setTimeout(r, 20));
       }
@@ -1820,6 +1943,16 @@ async function runBenchmarks({ writeReport = true } = {}) {
         callbackCount: cbCount,
       });
 
+      if (execRes && execRes.ok && route.kind !== "followup_repeat") {
+        followUpMem.record({
+          command: item.cmd,
+          lane: route.lane,
+          kind: route.kind,
+          ok: true,
+          reply: check.reason,
+        });
+      }
+
       if (check.outcome === "verified") verifiedCompletedCount++;
       else if (check.outcome === "acknowledged") acknowledgedOnlyCount++;
       else if (check.outcome === "unknown") unknownCount++;
@@ -1841,6 +1974,39 @@ async function runBenchmarks({ writeReport = true } = {}) {
       });
     }
     currentCorrelationId = null;
+
+    // Repeat-after-two-different-commands and ambiguous-correction controls.
+    const repeatControls = [];
+    {
+      followUpMem.clear();
+      await executeRealProductionHandler("click Save");
+      followUpMem.record({ command: "click Save", lane: "L1", kind: "uia_click_named", ok: true, reply: "save" });
+      const beforeSave = await readIndependentState();
+      const repeatSave = await executeRealProductionHandler("do that again");
+      const afterSave = await readIndependentState();
+      repeatControls.push({
+        name: "repeat_after_click_save",
+        replayed: repeatSave && repeatSave.replayedCommand,
+        verified: afterSave.saveClicks === beforeSave.saveClicks + 1,
+      });
+      await executeRealProductionHandler("hover over Save");
+      followUpMem.record({ command: "hover over Save", lane: "L1", kind: "uia_hover", ok: true, reply: "hover" });
+      const beforeHover = await readIndependentState();
+      const repeatHover = await executeRealProductionHandler("do that again");
+      const afterHover = await readIndependentState();
+      repeatControls.push({
+        name: "repeat_after_hover_save",
+        replayed: repeatHover && repeatHover.replayedCommand,
+        verified: afterHover.hoverCount > beforeHover.hoverCount && afterHover.saveClicks === beforeHover.saveClicks,
+      });
+      followUpMem.clear();
+      const ambiguous = await executeRealProductionHandler("no, the other one");
+      repeatControls.push({
+        name: "ambiguous_correction_without_alternatives",
+        verified: Boolean(ambiguous && ambiguous.ok === false),
+        error: ambiguous && (ambiguous.error || ambiguous.skipReason || ""),
+      });
+    }
 
     // Clean up all disposable fixtures, processes, clipboard, cursor, bridge, and temp directories
     try {
@@ -1900,7 +2066,12 @@ async function runBenchmarks({ writeReport = true } = {}) {
         cpuSystemMs,
         idleGpuCaptureTimers: idleGpuPumpRunning ? 1 : 0,
         outboundCloudNetworkBytes,
+        outboundCloudBytesAvailable,
         providerBoundaryInstrumented: true,
+        providerBoundaryModelRequestCount: providerBoundaryModelCalls,
+        providerBoundaryDecisionRequestCount: providerBoundaryDecisionCalls,
+        pythonProviderTelemetry: "instrumented_at_httpx_boundary_when_brain_runs",
+        antigravityHostUsage: "separate_unmeasured_in_this_suite",
         skyfallModelRequestsDuringSuite: metricSnap.modelRequests + providerBoundaryModelCalls,
         skyfallDecisionRequestsDuringSuite: metricSnap.decisionRequests + providerBoundaryDecisionCalls,
       },
@@ -1959,6 +2130,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
         },
         deterministicSuiteModelRequests: metricSnap.modelRequests + providerBoundaryModelCalls,
         outcomes: corpusBreakdown,
+        repeatAndCorrectionControls: repeatControls,
       },
       unsupportedMeasurements: {
         physicalHardwareTakeoverE2E:
@@ -1979,6 +2151,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
   } finally {
     https.request = origHttpsReq;
     http.request = origHttpReq;
+    if (origFetch) globalThis.fetch = origFetch;
   }
 }
 

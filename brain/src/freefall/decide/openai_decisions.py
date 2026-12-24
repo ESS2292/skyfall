@@ -49,6 +49,8 @@ class OpenAIDecisions:
             headers={"Authorization": f"Bearer {key}"},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
+        from ..usage_telemetry import note_decision_request
+        note_decision_request(len(str(body)), len(response.content or b""))
         response.raise_for_status()
         return answers(questions, response.json()["answers"], self.name, start)
 

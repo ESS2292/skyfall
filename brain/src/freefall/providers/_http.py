@@ -10,7 +10,17 @@ import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
+from ..usage_telemetry import note_model_request
 from .base import ProviderError, StreamTiming, parse_retry_after
+
+
+def _payload_bytes(payload: dict[str, Any] | None) -> int:
+    if not payload:
+        return 0
+    try:
+        return len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    except Exception:
+        return 0
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -137,11 +147,13 @@ async def sse_json(
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
+    req_bytes = _payload_bytes(payload)
     async with c.stream("POST", url, headers=headers, json=payload) as resp:
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
             body = await resp.aread()
+            note_model_request(req_bytes, len(body or b""))
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
@@ -172,13 +184,16 @@ async def sse_json(
                 continue
             if isinstance(event, dict):
                 yield event
+        note_model_request(req_bytes, 0)
 
 
 async def post_json(
     url: str, *, headers: dict[str, str], payload: dict[str, Any], base_url: str = "", timeout: float | None = None
 ) -> dict[str, Any]:
     c = client(base_url or _origin(url))
+    req_bytes = _payload_bytes(payload)
     resp = await c.post(url, headers=headers, json=payload, timeout=timeout or timeout_for(url))
+    note_model_request(req_bytes, len(resp.content or b""))
     if resp.status_code >= 400:
         raise ProviderError(
             f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(resp.content)}",

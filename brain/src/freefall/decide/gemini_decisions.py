@@ -280,6 +280,8 @@ class GeminiDecider:
             headers={"x-goog-api-key": key},
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
+        from ..usage_telemetry import note_decision_request
+        note_decision_request(len(str(body)), len(response.content or b""))
         if response.status_code in (408, 429) or response.status_code >= 500:
             # Busy, rate limited or down: a failed decider, not an answer.
             raise RuntimeError(f"Gemini Decisions answered HTTP {response.status_code}")

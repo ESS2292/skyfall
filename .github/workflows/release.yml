@@ -164,8 +164,37 @@ jobs:
             $env:USERPROFILE = $homeDir
             $env:SKYFALL_BRIDGE_FILE = Join-Path $verifyRoot "bridge.json"
             $smokeOut = & $skyfallExe --smoke "--user-data-dir=$dataDir" 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0 -or $smokeOut -notmatch '"smoke"\s*:\s*"PASS"') {
-              throw "Final distributed bytes smoke verification failed (exit=$LASTEXITCODE): $smokeOut"
+            $smokeExit = $LASTEXITCODE
+            $jsonLine = ($smokeOut -split "`r?`n" | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1)
+            if (-not $jsonLine) { throw "Final smoke produced no structured JSON result: $smokeOut" }
+            $smoke = $jsonLine | ConvertFrom-Json
+            $required = @(
+              "smoke","ok","ownerProofVerified","demoOk","shellHardBlocked",
+              "uiaWindowsReady","uiaSnapshotReady","approvalExcludedFromCapture",
+              "overlayProtection","taskOutcome"
+            )
+            foreach ($field in $required) {
+              if (-not ($smoke.PSObject.Properties.Name -contains $field)) {
+                throw "Smoke result missing required field '$field': $jsonLine"
+              }
+            }
+            $task = $smoke.taskOutcome
+            $taskDone = $task -and ($task.timedOut -ne $true) -and $task.task -and ($task.task.state -eq "done")
+            $overlaysOk = @($smoke.overlayProtection).Count -gt 0 -and (@($smoke.overlayProtection | Where-Object { $_.excluded -ne $true }).Count -eq 0)
+            if (
+              $smokeExit -ne 0 -or
+              $smoke.smoke -ne "PASS" -or
+              $smoke.ok -ne $true -or
+              $smoke.ownerProofVerified -ne $true -or
+              $smoke.demoOk -ne $true -or
+              $smoke.shellHardBlocked -ne $true -or
+              $smoke.uiaWindowsReady -ne $true -or
+              $smoke.uiaSnapshotReady -ne $true -or
+              $smoke.approvalExcludedFromCapture -ne $true -or
+              -not $overlaysOk -or
+              -not $taskDone
+            ) {
+              throw "Final distributed bytes smoke verification failed (exit=$smokeExit): $jsonLine"
             }
             Write-Host "Verified final distributed installer bytes smoke PASS ($actualSha256)" -ForegroundColor Green
           } finally {
