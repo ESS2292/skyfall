@@ -355,6 +355,8 @@ class Session:
         self.proposal_generation = 1
         self.instruction_revision = 1
         self.current_task_id = None
+        self.current_request_id = None
+        self.task_request_ids = {}
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -829,6 +831,11 @@ class Session:
                 task_from_desktop = d.get("current_task_id")
                 if isinstance(task_from_desktop, (str, int)) and str(task_from_desktop).strip():
                     self.current_task_id = str(task_from_desktop).strip()
+                req_id = d.get("request_id") or d.get("correlation_id")
+                if isinstance(req_id, str) and req_id.strip():
+                    self.current_request_id = req_id.strip()
+                else:
+                    self.current_request_id = None
                 if spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
@@ -953,7 +960,7 @@ class Session:
     def describe(self, t):
         if t is None:
             raise ValueError("unknown task")
-        return dict(
+        data = dict(
             task_id=t.id,
             title=t.title,
             state="stopped" if t.id in self.stopped else t.status,
@@ -962,6 +969,12 @@ class Session:
             # memory keeps only these, never a task the model added.
             origin="user" if t.id in self.user_tasks else "model",
         )
+        req = self.task_request_ids.get(t.id) or (self.current_request_id if t.id == self.current else None)
+        if req:
+            data["request_id"] = req
+            data["session_generation"] = self.proposal_generation
+            data["instruction_revision"] = self.instruction_revision
+        return data
 
     def describe_mcp(self, t):
         """`describe` plus `outcome`, for MCP clients only (the app's
@@ -1186,6 +1199,8 @@ class Session:
         self.asked.discard(t.id)
         self.current = t.id
         self.current_task_id = t.id
+        if self.current_request_id:
+            self.task_request_ids[t.id] = self.current_request_id
         self.turbo_intent_id = None
         self.job = asyncio.create_task(self.plan(b, t, routine, classifier=classifier))
         return self.describe(t)
@@ -1400,6 +1415,8 @@ class Session:
         self.asked.discard(t.id)
         self.current = t.id
         self.current_task_id = t.id
+        if self.current_request_id:
+            self.task_request_ids[t.id] = self.current_request_id
         self.job = asyncio.create_task(self.run_instant(t, intent, decider))
         return self.describe(t)
 

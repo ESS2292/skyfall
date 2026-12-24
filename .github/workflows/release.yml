@@ -171,7 +171,7 @@ jobs:
             $required = @(
               "smoke","ok","ownerProofVerified","demoOk","shellHardBlocked",
               "uiaWindowsReady","uiaSnapshotReady","approvalExcludedFromCapture",
-              "overlayProtection","taskOutcome"
+              "overlayProtection","taskOutcome","requestId","correlatedTaskId"
             )
             foreach ($field in $required) {
               if (-not ($smoke.PSObject.Properties.Name -contains $field)) {
@@ -179,7 +179,7 @@ jobs:
               }
             }
             $task = $smoke.taskOutcome
-            $taskDone = $task -and ($task.timedOut -ne $true) -and $task.task -and ($task.task.state -eq "done")
+            $taskDone = $task -and ($task.timedOut -ne $true) -and $task.task -and ($task.task.state -eq "done") -and $smoke.requestId -and $smoke.correlatedTaskId -and ($task.task.request_id -eq $smoke.requestId) -and ([string]$task.task.task_id -eq [string]$smoke.correlatedTaskId)
             $overlaysOk = @($smoke.overlayProtection).Count -gt 0 -and (@($smoke.overlayProtection | Where-Object { $_.excluded -ne $true }).Count -eq 0)
             if (
               $smokeExit -ne 0 -or

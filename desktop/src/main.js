@@ -92,6 +92,14 @@ const {
   executeVerifiedFocusApp,
 } = require("./verified-actions");
 const {
+  isDependentWrite,
+  compareDestinationBinding,
+} = require("./destination-binding");
+const {
+  applyShowNumbers,
+  applyClearOverlay,
+} = require("./local-ui-commands");
+const {
   ensureAntigravityPluginInstalled,
   resolveExtensionDir,
   resolveNativeHostExe,
@@ -1482,12 +1490,23 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           return { ok: false, lane: "L0", error: "denied" };
         }
       }
-      const destCtx = sessionManager && sessionManager.state ? sessionManager.state.currentContext : null;
+      const destCtx = expectedDestination || (sessionManager && sessionManager.state ? sessionManager.state.currentContext : null);
       const destCheck = await revalidateInputDestination({
         expectedApp: (destCtx && destCtx.appName) || "",
         expectedHwnd: (destCtx && destCtx.hwnd) || 0,
         expectedTabId: destCtx && destCtx.tabId !== undefined ? destCtx.tabId : null,
       });
+      if (destCheck.ok && expectedDestination) {
+        const boundCheck = compareDestinationBinding(expectedDestination, {
+          appName: destCheck.appName,
+          hwnd: destCheck.hwnd,
+          windowTitle: destCheck.windowTitle,
+        });
+        if (!boundCheck.ok) {
+          sendBar({ type: "say", text: boundCheck.reply || "Stopped typing because the destination changed." });
+          return { ok: false, lane: "L0", error: boundCheck.error || "destination_changed", reply: boundCheck.reply };
+        }
+      }
       if (!destCheck.ok) {
         sendBar({ type: "say", text: destCheck.reply || "Stopped typing because the destination changed." });
         return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
@@ -1724,8 +1743,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
 
     if (route.kind === "show_numbers") {
       const snap = await refreshUiaSnapshot();
-      numbersVisible = true;
+      const overlayAdapter = { numbersVisible };
       const elems = (snap && snap.elements ? snap.elements : []).slice(0, 48);
+      applyShowNumbers(overlayAdapter, elems);
+      numbersVisible = overlayAdapter.numbersVisible;
       sendOverlay({ kind: "numbers", elements: elems });
       sendBar({ type: "say", text: `Labeled ${elems.length} buttons on screen. Type "click 3" or press Esc to hide.` });
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${elems.length} buttons` });
@@ -1733,7 +1754,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "clear_overlay") {
-      numbersVisible = false;
+      const overlayAdapter = { numbersVisible, drawingsCount: 1 };
+      applyClearOverlay(overlayAdapter);
+      numbersVisible = overlayAdapter.numbersVisible;
       sendOverlay({ kind: "draw", op: "clear" });
       sendOverlay({ kind: "numbers", elements: [] });
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: "Cleared screen" });
@@ -1761,6 +1784,14 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "mouse_local") {
+      if (expectedDestination) {
+        const snap = (await getUiaSnapshotFast(80).catch(() => null)) || {};
+        const current = (snap && snap.snapshot) || lastUiaSnapshot || {};
+        const destCheck = compareDestinationBinding(expectedDestination, current);
+        if (!destCheck.ok) {
+          return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+        }
+      }
       const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
       if (activeMode === "guide" || activeMode === "dry-run") {
         sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true, label: route.label });
@@ -1848,6 +1879,14 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "chord") {
+      if (expectedDestination) {
+        const snap = (await getUiaSnapshotFast(80).catch(() => null)) || {};
+        const current = (snap && snap.snapshot) || lastUiaSnapshot || {};
+        const destCheck = compareDestinationBinding(expectedDestination, current);
+        if (!destCheck.ok) {
+          return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+        }
+      }
       if (activeMode === "guide" || activeMode === "dry-run") {
         const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
         sendBar({ type: "say", text: `${modeWord}: would press ${route.chord} (${route.label})` });
@@ -3098,7 +3137,7 @@ async function executeLiveUndo({ onlyIfRecentMs = 0 } = {}) {
   };
 }
 
-async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate = false }) {
+async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate = false, expectedDestination = null }) {
   const t0 = Date.now();
   const cfg = store.getAll();
   const route = classifyCommand(command);
@@ -4802,7 +4841,13 @@ async function handleBridgeSession(body = {}) {
             browserTabs: (tabsRes && Array.isArray(tabsRes.tabs) ? tabsRes.tabs : []),
           };
         },
-        executeStep: (step) => handleBridgeDo({ command: step.command, mode: body.mode || null, allowDuplicate: true }),
+        executeStep: (step, meta) =>
+          handleBridgeDo({
+            command: step.command,
+            mode: body.mode || null,
+            allowDuplicate: true,
+            expectedDestination: (meta && meta.destinationBinding) || null,
+          }),
       });
     } finally {
       if (activeCancellationToken === token) activeCancellationToken = null;
@@ -5733,7 +5778,12 @@ async function runSmokeCheck() {
   let overlayProtection = [];
   let approvalProtected = false;
   let taskOutcome = { timedOut: true };
+  const smokeRequestId = `smoke_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const smokeSessionGeneration = sessionManager.state.generation;
+  const smokeInstructionRevision = Math.max(1, sessionManager.currentRevision());
   let expectedTaskId = null;
+  let correlatedCompletion = null;
+  let sawCorrelatedEvent = false;
   try {
     ping = await uia.ping();
     if (!ping || ping.ok !== true) fail("uia_ping_failed", ping && ping.error);
@@ -5767,12 +5817,22 @@ async function runSmokeCheck() {
     const donePromise = new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ timedOut: true }), 25000);
       brain.on("msg:task.updated", (d) => {
+        const corr = d && (d.request_id ?? d.correlation_id ?? d.smokeRequestId);
+        if (!corr || String(corr) !== String(smokeRequestId)) {
+          return;
+        }
+        if (d.session_generation !== undefined && Number(d.session_generation) !== Number(smokeSessionGeneration)) {
+          return;
+        }
+        sawCorrelatedEvent = true;
         const state = d && d.state;
         const taskId = d && (d.task_id ?? d.id ?? d.taskId);
         if (expectedTaskId === null && taskId !== undefined && taskId !== null) {
           expectedTaskId = taskId;
         }
         if (state === "done" || state === "stopped" || state === "failed" || state === "cancelled" || state === "error") {
+          if (correlatedCompletion) return;
+          correlatedCompletion = d;
           clearTimeout(timer);
           resolve({ timedOut: false, task: d });
         }
@@ -5788,8 +5848,9 @@ async function runSmokeCheck() {
     brainTaskEpoch = cancellationController.currentEpoch();
     brain.sendFrame(validJpeg, { width: 1280, height: 720, display: smokeDisplayId, scale: 1 });
     brain.sendText("scroll down", {
-      session_generation: sessionManager.state.generation,
-      instruction_revision: Math.max(1, sessionManager.currentRevision()),
+      session_generation: smokeSessionGeneration,
+      instruction_revision: smokeInstructionRevision,
+      request_id: smokeRequestId,
     });
     taskOutcome = await donePromise;
     if (brainErrors.length) fail("brain_errors", JSON.stringify(brainErrors));
@@ -5797,7 +5858,15 @@ async function runSmokeCheck() {
     const task = taskOutcome && taskOutcome.task;
     const taskState = task && task.state;
     const finishedTaskId = task && (task.task_id ?? task.id ?? task.taskId);
+    const finishedCorr = task && (task.request_id ?? task.correlation_id ?? task.smokeRequestId);
+    if (!sawCorrelatedEvent || !finishedCorr || String(finishedCorr) !== String(smokeRequestId)) {
+      fail("missing_request_correlation", finishedCorr || "absent");
+    }
+    if (finishedTaskId === undefined || finishedTaskId === null || finishedTaskId === "") {
+      fail("missing_task_id");
+    }
     if (taskState !== "done") fail("task_not_completed", taskState || "missing");
+    if (expectedTaskId === null) fail("missing_task_id");
     if (expectedTaskId !== null && finishedTaskId !== undefined && String(finishedTaskId) !== String(expectedTaskId)) {
       fail("unrelated_task_completion", `${finishedTaskId} != ${expectedTaskId}`);
     }
@@ -5840,6 +5909,8 @@ async function runSmokeCheck() {
       })),
       metrics: metrics.snapshot(),
       taskOutcome,
+      requestId: smokeRequestId,
+      correlatedTaskId: expectedTaskId,
     };
     console.log(JSON.stringify(payload));
     if (brain) await brain.stop();
