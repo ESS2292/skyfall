@@ -1778,6 +1778,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
         return { ok: true, lane: "L0" };
       }
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "media_key" });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+      }
       const repeats = Math.max(1, Math.min(10, Number(route.repeats) || 1));
       if (win32 && typeof win32.pressChord === "function") {
         for (let i = 0; i < repeats; i++) {
@@ -2098,6 +2102,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     if (route.kind === "uia_number") {
       numbersVisible = false;
       sendOverlay({ kind: "numbers", elements: [] });
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "uia_number" });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+      }
       const res = await executor.executeOne({ cmd_id: `num_${Date.now()}`, line: `${route.action} #${route.n}` }, activeMode);
       sendBar({ type: "say", text: res.ok ? `Clicked #${route.n} (${Date.now() - t0} ms)` : `Couldn't click #${route.n}: ${res.error}` });
       recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: res.observed?.via || res.error });
@@ -2116,6 +2124,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
         sendOverlay({ kind: "cursor", state: "working", x: top.cx, y: top.cy, label: `Hover: "${top.title}"` });
         if (activeMode === "drive" && cfg.driveConsent && win32) {
+          const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "uia_hover", pointer: true, x: top.cx, y: top.cy });
+          if (!destCheck.ok) {
+            return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+          }
           await win32.hover(top.cx, top.cy, { speed: cfg.cursorSpeed || "fast", shouldStop: () => Boolean(executor && executor.aborted) });
         }
         const msg = `Hovered over "${top.title}" (${Date.now() - t0} ms)`;
@@ -2140,6 +2152,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         const msg = `${activeMode === "guide" ? "Guide Me" : "Preview"}: would drag "${src.title}" to "${dst.title}"`;
         sendBar({ type: "say", text: msg });
         return { ok: true, lane: "L1", reply: msg };
+      }
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "uia_drag", pointer: true, x: src.cx, y: src.cy });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
       const dragRes = await executor.executeOne({ cmd_id: `drag_${Date.now()}`, line: `drag #${src.n} #${dst.n}` }, activeMode);
       const msg = dragRes.ok
