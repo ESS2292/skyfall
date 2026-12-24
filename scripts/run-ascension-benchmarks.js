@@ -49,6 +49,13 @@ const { OnDemandCapturePump, WorkspaceManager } = require(path.join(DESKTOP_SRC,
 const { applyCleanup, planCleanup } = require(path.join(DESKTOP_SRC, "folder-organizer"));
 const { SettingsStore } = require(path.join(DESKTOP_SRC, "secrets"));
 const { FollowUpMemory } = require(path.join(DESKTOP_SRC, "followup-memory"));
+const {
+  applyShowNumbers,
+  applyHideNumbers,
+  applyClearOverlay,
+  applyClearNotes,
+  applyZeroCloudMode,
+} = require(path.join(DESKTOP_SRC, "local-ui-commands"));
 const { CommandExecutor } = require(path.join(DESKTOP_SRC, "executor"));
 const {
   doesWindowMatchAppTarget,
@@ -750,8 +757,28 @@ async function runBenchmarks({ writeReport = true } = {}) {
   const origHttpReq = http.request;
   const origFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null;
 
+  function resolveRequestUrl(urlOrOpts) {
+    try {
+      if (typeof urlOrOpts === "string") return urlOrOpts;
+      if (typeof URL !== "undefined" && urlOrOpts instanceof URL) return urlOrOpts.href;
+      if (typeof urlOrOpts.url === "string" && (typeof urlOrOpts.arrayBuffer === "function" || typeof urlOrOpts.clone === "function")) {
+        return urlOrOpts.url;
+      }
+      if (urlOrOpts && typeof urlOrOpts === "object") {
+        if (urlOrOpts.href) return String(urlOrOpts.href);
+        if (urlOrOpts.url) return String(urlOrOpts.url);
+        if (urlOrOpts.hostname || urlOrOpts.host) {
+          const proto = urlOrOpts.protocol || "https:";
+          return `${proto}//${urlOrOpts.host || urlOrOpts.hostname}${urlOrOpts.path || urlOrOpts.pathname || "/"}`;
+        }
+      }
+    } catch {}
+    return "";
+  }
   function hostOf(urlOrOpts) {
     try {
+      const resolved = resolveRequestUrl(urlOrOpts);
+      if (resolved) return new URL(resolved, "http://127.0.0.1").hostname;
       if (typeof urlOrOpts === "string") return new URL(urlOrOpts).hostname;
       if (urlOrOpts && typeof urlOrOpts === "object") {
         if (urlOrOpts.hostname) return String(urlOrOpts.hostname);
@@ -760,6 +787,27 @@ async function runBenchmarks({ writeReport = true } = {}) {
       }
     } catch {}
     return "127.0.0.1";
+  }
+  function classifyProviderUrl(url) {
+    const href = String(url || "");
+    if (/\/decisions(?:\/|$|\?)/i.test(href)) return "decision";
+    if (/\/(?:chat\/completions|completions|responses|messages)(?:\/|$|\?)|generateContent|:generateContent|\/v1\/chat\b/i.test(href)) {
+      return "model";
+    }
+    return "http";
+  }
+  async function measureFetchBody(input, init) {
+    if (init && init.body != null) return { bytes: byteLen(init.body), available: true };
+    if (input && typeof input === "object" && typeof input.clone === "function" && typeof input.arrayBuffer === "function") {
+      try {
+        const clone = input.clone();
+        const buf = await clone.arrayBuffer();
+        return { bytes: buf.byteLength, available: true };
+      } catch {
+        return { bytes: 0, available: false };
+      }
+    }
+    return { bytes: 0, available: true };
   }
   function isLoopbackHost(host) {
     return /^(?:127\.0\.0\.1|localhost|::1)$/i.test(String(host || "").replace(/^\[|\]$/g, ""));
@@ -798,14 +846,18 @@ async function runBenchmarks({ writeReport = true } = {}) {
   };
   if (origFetch) {
     globalThis.fetch = async (input, init = {}) => {
-      const url = typeof input === "string" ? input : input && input.url;
+      const url = resolveRequestUrl(input);
       let host = "127.0.0.1";
       try {
         host = new URL(url, "http://127.0.0.1").hostname;
       } catch {}
       if (!isLoopbackHost(host)) {
-        providerBoundaryModelCalls++;
-        outboundCloudNetworkBytes += byteLen(init && init.body);
+        const kind = classifyProviderUrl(url);
+        if (kind === "decision") providerBoundaryDecisionCalls++;
+        else if (kind === "model") providerBoundaryModelCalls++;
+        const measured = await measureFetchBody(input, init);
+        if (!measured.available) outboundCloudBytesAvailable = false;
+        else outboundCloudNetworkBytes += measured.bytes;
       }
       return origFetch(input, init);
     };
@@ -1192,24 +1244,18 @@ async function runBenchmarks({ writeReport = true } = {}) {
 
       if (res) {
         // Follow-up repeat already resolved through production memory.
-      } else if (low === "show numbers") {
-        overlayState.numbersVisible = true;
-        res = { ok: true, lane: "L0" };
+      } else if (route.kind === "show_numbers" || low === "show numbers") {
+        res = applyShowNumbers(overlayState, []);
       } else if (low === "hide numbers") {
-        overlayState.numbersVisible = false;
-        res = { ok: true, lane: "L0" };
+        res = applyHideNumbers(overlayState);
       } else if (low === "clear notes") {
-        coachNotesStore.notesCount = 0;
-        res = { ok: true, lane: "L0" };
-      } else if (low === "clear drawings" || low === "clear") {
-        overlayState.drawingsCount = 0;
-        res = { ok: true, lane: "L0" };
+        res = applyClearNotes(coachNotesStore);
+      } else if (route.kind === "clear_overlay" || low === "clear drawings" || low === "clear") {
+        res = applyClearOverlay(overlayState);
       } else if (low === "turn on zero cloud mode") {
-        settingsStore.update({ zeroCloudMode: true });
-        res = { ok: true, lane: "L0" };
+        res = applyZeroCloudMode(settingsStore, true);
       } else if (low === "turn off zero cloud mode") {
-        settingsStore.update({ zeroCloudMode: false });
-        res = { ok: true, lane: "L0" };
+        res = applyZeroCloudMode(settingsStore, false);
       } else if (low === "preview desktop cleanup") {
         const plan = planCleanup(disposableDesktopDir);
         res = { ok: true, lane: "L0", plannedMoves: plan.moves.length };
