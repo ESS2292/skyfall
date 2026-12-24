@@ -72,6 +72,13 @@ function createFakeKoffi() {
       return 1;
     },
     "int SetWindowDisplayAffinity(void *hwnd, uint32_t affinity)": () => 1,
+    "void * __stdcall WindowFromPoint(int x, int y)": () => 1,
+    "void * __stdcall GetAncestor(void *hwnd, uint32_t flags)": (hwnd) => hwnd,
+    "uint32_t GetWindowThreadProcessId(void *hwnd, _Out_ uint32_t *pid)": (_h, out) => {
+      out[0] = 50;
+      return 1;
+    },
+    "int IsWindow(void *hwnd)": () => 1,
   };
 
   return {

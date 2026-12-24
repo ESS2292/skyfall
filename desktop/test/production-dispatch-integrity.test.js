@@ -47,7 +47,10 @@ function desktopHarness(t) {
     metrics = new MetricsTracker();
     win32 = {
       getForegroundTitle: () => state.windowTitle,
+      getForegroundHwnd: () => state.hwnd,
       getCursorPos: () => ({ x: 12, y: 12 }),
+      windowFromPoint: () => state.hwnd,
+      getRootHwnd: (hwnd) => hwnd,
       clickAt: (x, y, button, count) => state.effects.push({ kind: "mouse", button, count, hwnd: state.hwnd }),
       scroll: (dx, dy) => state.effects.push({ kind: "scroll", dx, dy, hwnd: state.hwnd }),
     };

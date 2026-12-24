@@ -1506,7 +1506,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         expectedApp: (expectedDestination && expectedDestination.appName) || destCheck.appName || "",
         expectedHwnd: (expectedDestination && expectedDestination.hwnd) || destCheck.hwnd || 0,
         expectedTabId: expectedDestination && expectedDestination.tabId !== undefined ? expectedDestination.tabId : destCheck.tabId,
-        expectedElementId: (expectedDestination && expectedDestination.elementId) || destCheck.elementId || "",
+        expectedDocumentId: (expectedDestination && expectedDestination.documentId) || destCheck.documentId || "",
+        expectedElementId: (expectedDestination && (expectedDestination.runtimeId || expectedDestination.elementId)) || destCheck.runtimeId || destCheck.elementId || "",
+        expectedRuntimeId: (expectedDestination && expectedDestination.runtimeId) || destCheck.runtimeId || "",
         shouldStop: () => Boolean(executor && executor.aborted),
       });
       const msg = compRes.ok
@@ -1574,7 +1576,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         expectedApp: (expectedDestination && expectedDestination.appName) || destCheck.appName || "",
         expectedHwnd: (expectedDestination && expectedDestination.hwnd) || destCheck.hwnd || 0,
         expectedTabId: expectedDestination && expectedDestination.tabId !== undefined ? expectedDestination.tabId : destCheck.tabId,
-        expectedElementId: (expectedDestination && expectedDestination.elementId) || destCheck.elementId || "",
+        expectedDocumentId: (expectedDestination && expectedDestination.documentId) || destCheck.documentId || "",
+        expectedElementId: (expectedDestination && (expectedDestination.runtimeId || expectedDestination.elementId)) || destCheck.runtimeId || destCheck.elementId || "",
+        expectedRuntimeId: (expectedDestination && expectedDestination.runtimeId) || destCheck.runtimeId || "",
         shouldStop: () => Boolean(executor && executor.aborted),
       });
       sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
@@ -4614,7 +4618,7 @@ async function readFreshDestinationEvidence() {
   if ((!focusInfo || !focusInfo.ok) && typeof refreshUiaSnapshotRaw === "function") {
     snapshot = await refreshUiaSnapshotRaw().catch(() => null);
   }
-  const live = focusInfo && focusInfo.ok ? focusInfo : snapshot && snapshot.ok ? snapshot : null;
+  let live = focusInfo && focusInfo.ok ? focusInfo : snapshot && snapshot.ok ? snapshot : null;
   if (!live) {
     return {
       ok: false,
@@ -4623,19 +4627,41 @@ async function readFreshDestinationEvidence() {
     };
   }
   let extensionTab = null;
-  if (extensionBridge && extensionBridge.isConnected()) {
+  const needsBrowserEvidence = Boolean(
+    (live && (live.tabId !== undefined && live.tabId !== null)) ||
+      (live && live.activeTab) ||
+      /^(?:chrome|msedge|brave|firefox)$/i.test(String((live && live.appName) || ""))
+  );
+  if (needsBrowserEvidence && extensionBridge && extensionBridge.isConnected()) {
     const tabsRes = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 1200).catch(() => null);
     const active = tabsRes && tabsRes.ok && Array.isArray(tabsRes.tabs) ? tabsRes.tabs.find((t) => t.selected) : null;
     if (active) {
       extensionTab = {
         tabId: active.id ?? active.tabId,
         url: active.url || "",
-        activeTab: { id: active.id ?? active.tabId, url: active.url || "" },
+        documentId: active.documentId || active.url || "",
+        activeTab: { id: active.id ?? active.tabId, url: active.url || "", documentId: active.documentId || active.url || "" },
         appName: live.appName,
         hwnd: live.hwnd,
         pid: live.pid,
       };
     }
+    let refreshed = null;
+    if (uia && typeof uia.focused === "function") {
+      try {
+        refreshed = await uia.focused({ selfPid: process.pid });
+      } catch {
+        refreshed = null;
+      }
+    }
+    if (!refreshed || !refreshed.ok) {
+      return {
+        ok: false,
+        error: "missing_destination_evidence",
+        reply: "Destination could not be revalidated after the browser observation.",
+      };
+    }
+    live = refreshed;
   }
   const reconciled = reconcileDestinationEvidence(live, extensionTab);
   if (!reconciled.ok) {
@@ -4659,19 +4685,47 @@ async function authorizeBoundDestination(expectedDestination, extras = {}) {
   }
   const fresh = await readFreshDestinationEvidence();
   if (!fresh.ok) return fresh;
-  if (extras.pointer && win32 && typeof win32.getCursorPos === "function" && typeof win32.windowFromPoint === "function") {
-    const ptr = win32.getCursorPos();
+  if (extras.pointer) {
+    if (!win32 || typeof win32.windowFromPoint !== "function" || typeof win32.getRootHwnd !== "function") {
+      return {
+        ok: false,
+        error: "pointer_recipient_unavailable",
+        reply: "Pointer recipient verification is unavailable; refused unbound global pointer input.",
+      };
+    }
+    const ptr = typeof extras.x === "number" && typeof extras.y === "number"
+      ? { x: extras.x, y: extras.y }
+      : (typeof win32.getCursorPos === "function" ? win32.getCursorPos() : null);
+    if (!ptr) {
+      return { ok: false, error: "pointer_recipient_unavailable", reply: "Pointer coordinates are unavailable." };
+    }
     const under = win32.windowFromPoint(ptr.x, ptr.y);
     const underHwnd = Number((under && (under.hwnd || under)) || 0);
-    if (expectedDestination && expectedDestination.hwnd && underHwnd && underHwnd !== Number(expectedDestination.hwnd)) {
-      const root = typeof win32.getRootHwnd === "function" ? Number(win32.getRootHwnd(underHwnd) || 0) : underHwnd;
-      if (root !== Number(expectedDestination.hwnd)) {
-        return {
-          ok: false,
-          error: "pointer_recipient_mismatch",
-          reply: "Pointer recipient is not the authorized destination window.",
-        };
-      }
+    if (!underHwnd) {
+      return {
+        ok: false,
+        error: "pointer_recipient_unknown",
+        reply: "Pointer recipient could not be established.",
+      };
+    }
+    const root = Number(win32.getRootHwnd(underHwnd) || 0);
+    const expectedHwnd = Number((expectedDestination && expectedDestination.hwnd) || fresh.hwnd || 0);
+    if (expectedHwnd && root !== expectedHwnd && underHwnd !== expectedHwnd) {
+      return {
+        ok: false,
+        error: "pointer_recipient_mismatch",
+        reply: "Pointer recipient is not the authorized destination window.",
+      };
+    }
+  }
+  if (win32 && typeof win32.getForegroundHwnd === "function" && expectedDestination && expectedDestination.hwnd) {
+    const foreground = Number(win32.getForegroundHwnd() || 0);
+    if (foreground && foreground !== Number(expectedDestination.hwnd)) {
+      return {
+        ok: false,
+        error: "destination_window_mismatch",
+        reply: "Foreground window changed before input.",
+      };
     }
   }
   const current = {
@@ -4792,7 +4846,7 @@ function ensureTextComposer() {
         if (extensionBridge && extensionBridge.isConnected()) {
           const res = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 1200).catch(() => null);
           const active = res && res.ok && Array.isArray(res.tabs) ? res.tabs.find((t) => t.selected) : null;
-          if (active) return { tabId: active.id ?? active.index, title: active.title || "" };
+          if (active) return { tabId: active.id ?? active.tabId, title: active.title || "", url: active.url || "", documentId: active.documentId || active.url || "" };
         }
         return null;
       },

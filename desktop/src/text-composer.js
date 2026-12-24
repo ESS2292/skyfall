@@ -74,6 +74,8 @@ class TextComposer {
     expectedElementId = "",
     expectedElementIds = null,
     expectedTabId = null,
+    expectedDocumentId = "",
+    expectedRuntimeId = "",
     requireEditable = false,
     sensitive = false,
   } = {}) {
@@ -99,6 +101,25 @@ class TextComposer {
           error: "destination_tab_mismatch",
           reply: "Active browser tab changed during text composition; stopped safely.",
         };
+      }
+      if (expectedDocumentId) {
+        const observedDoc = String(liveTab.documentId || liveTab.url || "");
+        if (!observedDoc) {
+          return {
+            ok: false,
+            verified: false,
+            error: "missing_destination_evidence",
+            reply: "Authorized document identity is no longer observable.",
+          };
+        }
+        if (observedDoc !== String(expectedDocumentId)) {
+          return {
+            ok: false,
+            verified: false,
+            error: "destination_document_mismatch",
+            reply: "Active document changed during text composition; stopped safely.",
+          };
+        }
       }
     }
 
@@ -166,16 +187,34 @@ class TextComposer {
       };
     }
 
-    const observedIds = focusInfo.focus
-      ? [focusInfo.focus.elementId, focusInfo.focus.automationId, focusInfo.focus.id]
-          .filter((value) => value !== undefined && value !== null && value !== "")
-          .map((value) => String(value))
-      : [];
+    const observedRuntimeId = focusInfo.focus && (focusInfo.focus.id || focusInfo.focus.runtimeId)
+      ? String(focusInfo.focus.id || focusInfo.focus.runtimeId)
+      : "";
+    const observedIds = [observedRuntimeId, focusInfo.focus && focusInfo.focus.elementId]
+      .filter((value) => value !== undefined && value !== null && value !== "")
+      .map((value) => String(value));
     const observedElementId = observedIds[0] || "";
     const expectedIds = [
+      expectedRuntimeId,
       ...(Array.isArray(expectedElementIds) ? expectedElementIds : []),
       ...(Array.isArray(expectedElementId) ? expectedElementId : expectedElementId ? [expectedElementId] : []),
     ].map(String).filter(Boolean);
+    if (expectedRuntimeId && !observedRuntimeId) {
+      return {
+        ok: false,
+        verified: false,
+        error: "missing_destination_evidence",
+        reply: "Previously bound runtime control identity is no longer observable.",
+      };
+    }
+    if (expectedRuntimeId && observedRuntimeId && observedRuntimeId !== String(expectedRuntimeId)) {
+      return {
+        ok: false,
+        verified: false,
+        error: "focused_element_changed",
+        reply: "Focused field runtime identity changed; stopped before writing to a different control.",
+      };
+    }
     if (expectedIds.length && !observedIds.length) {
       return {
         ok: false,
@@ -242,6 +281,8 @@ class TextComposer {
     expectedElementId = "",
     expectedElementIds = null,
     expectedTabId = null,
+    expectedDocumentId = "",
+    expectedRuntimeId = "",
     requireEditable = true,
     allowSensitive = false,
     chunkSize = 24,
@@ -260,6 +301,8 @@ class TextComposer {
       expectedElementId,
       expectedElementIds,
       expectedTabId,
+      expectedDocumentId,
+      expectedRuntimeId,
       requireEditable,
       sensitive: isSensitive,
     });
@@ -279,14 +322,16 @@ class TextComposer {
     const boundHwnd = expectedHwnd || dest.hwnd || 0;
     const boundApp = expectedApp || dest.appName || "";
     const destFocus = dest.focusedControl || {};
+    const boundRuntimeId = expectedRuntimeId || destFocus.id || destFocus.runtimeId || "";
     const boundElementIds = [
+      boundRuntimeId,
       ...(Array.isArray(expectedElementIds) ? expectedElementIds : []),
       ...(expectedElementId ? [expectedElementId] : []),
       destFocus.elementId,
-      destFocus.automationId,
       destFocus.id,
     ].filter((value) => value !== undefined && value !== null && value !== "").map(String);
     const boundElementId = boundElementIds[0] || "";
+    const boundDocumentId = expectedDocumentId || "";
     const boundTabId = expectedTabId !== null && expectedTabId !== undefined ? expectedTabId : dest.tabId;
 
     const isStopped = () =>
@@ -317,6 +362,8 @@ class TextComposer {
         boundHwnd,
         boundApp,
         boundElementId,
+        boundRuntimeId,
+        boundDocumentId,
         boundTabId,
         requireEditable,
         containsSecret,
@@ -342,6 +389,8 @@ class TextComposer {
         boundHwnd,
         boundApp,
         boundElementId,
+        boundRuntimeId,
+        boundDocumentId,
         boundTabId,
         requireEditable,
         containsSecret,
@@ -372,6 +421,8 @@ class TextComposer {
           expectedHwnd: boundHwnd,
           expectedElementId: boundElementId,
           expectedElementIds: boundElementIds,
+          expectedRuntimeId: boundRuntimeId,
+          expectedDocumentId: boundDocumentId,
           expectedTabId: boundTabId,
           requireEditable,
           sensitive: isSensitive,
@@ -470,6 +521,8 @@ class TextComposer {
     boundHwnd = 0,
     boundApp = "",
     boundElementId = "",
+    boundRuntimeId = "",
+    boundDocumentId = "",
     boundTabId = null,
     requireEditable = true,
     containsSecret = false,
@@ -567,6 +620,8 @@ class TextComposer {
         expectedApp: boundApp,
         expectedHwnd: boundHwnd,
         expectedElementId: boundElementId,
+        expectedRuntimeId: boundRuntimeId,
+        expectedDocumentId: boundDocumentId,
         expectedTabId: boundTabId,
         requireEditable,
       });
@@ -604,6 +659,8 @@ class TextComposer {
         expectedApp: boundApp,
         expectedHwnd: boundHwnd,
         expectedElementId: boundElementId,
+        expectedRuntimeId: boundRuntimeId,
+        expectedDocumentId: boundDocumentId,
         expectedTabId: boundTabId,
         requireEditable,
         allowSensitive: true,

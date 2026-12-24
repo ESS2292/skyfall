@@ -86,15 +86,12 @@ function normalizeDestinationObservation(state) {
   if (nestedUrl && topUrl && nestedUrl !== topUrl) {
     return { ok: false, error: "conflicting_document_identity", observation: null };
   }
-  const nestedElement = focus ? firstDefined(focus.elementId, focus.automationId, focus.id) : undefined;
+  const runtimeId = focus ? firstDefined(focus.id, focus.runtimeId) : firstDefined(state.runtimeId);
+  const automationId = focus ? firstDefined(focus.automationId) : firstDefined(state.automationId);
+  const nestedElement = firstDefined(focus && focus.elementId, runtimeId);
   const topElement = firstDefined(state.elementId);
-  if (nestedElement && topElement && String(nestedElement) !== String(topElement)) {
-    const aliases = focus
-      ? [focus.elementId, focus.automationId, focus.id].filter((value) => value !== undefined && value !== null && value !== "").map(String)
-      : [];
-    if (!aliases.includes(String(topElement))) {
-      return { ok: false, error: "conflicting_element_identity", observation: null };
-    }
+  if (nestedElement && topElement && String(nestedElement) !== String(topElement) && String(runtimeId || "") !== String(topElement)) {
+    return { ok: false, error: "conflicting_element_identity", observation: null };
   }
   return {
     ok: true,
@@ -109,7 +106,9 @@ function normalizeDestinationObservation(state) {
       tabId: firstDefined(topTabId, nestedTabId),
       documentId: topUrl || nestedUrl || "",
       elementId: firstDefined(topElement, nestedElement) || "",
-      editable: focus ? focus.editable !== false : state.editable ?? null,
+      runtimeId: runtimeId || "",
+      automationId: automationId || "",
+      editable: focus ? focus.editable !== false && focus.isEditable !== false : state.editable ?? null,
       isPassword: Boolean((focus && focus.isPassword) || state.isPassword),
       observationVersion: state.version ?? null,
     },
@@ -283,14 +282,18 @@ function compareDestinationBinding(bound, current, extras = {}) {
       return { ok: false, error: "destination_document_mismatch", reply: "Active document or resource changed before the dependent write." };
     }
   }
-  if (bound.elementId) {
-    if (!obs.elementId) {
+  if (bound.runtimeId) {
+    if (!obs.runtimeId) {
+      return { ok: false, error: "missing_destination_evidence", reply: "Previously bound runtime control identity is no longer observable." };
+    }
+    if (String(obs.runtimeId) !== String(bound.runtimeId)) {
+      return { ok: false, error: "destination_element_mismatch", reply: "Focused control runtime identity changed before the dependent write." };
+    }
+  } else if (bound.elementId) {
+    if (!obs.elementId && !obs.runtimeId) {
       return { ok: false, error: "missing_destination_evidence", reply: "Previously bound focused control is no longer observable." };
     }
-    const currentAliases = [obs.elementId, current.elementId, current.focus && current.focus.elementId, current.focus && current.focus.automationId, current.focus && current.focus.id]
-      .filter((value) => value !== undefined && value !== null && value !== "")
-      .map(String);
-    if (!currentAliases.includes(String(bound.elementId))) {
+    if (String(obs.runtimeId || obs.elementId) !== String(bound.elementId)) {
       return { ok: false, error: "destination_element_mismatch", reply: "Focused control changed before the dependent write." };
     }
   }

@@ -171,6 +171,10 @@ function createWin32Driver(koffiModule) {
   const ClipCursor = user32.func("int ClipCursor(const void *rect)");
   const GetWindowDisplayAffinity = user32.func("int GetWindowDisplayAffinity(void *hwnd, _Out_ uint32_t *affinity)");
   const SetWindowDisplayAffinity = user32.func("int SetWindowDisplayAffinity(void *hwnd, uint32_t affinity)");
+  const WindowFromPoint = user32.func("void * __stdcall WindowFromPoint(int x, int y)");
+  const GetAncestor = user32.func("void * __stdcall GetAncestor(void *hwnd, uint32_t flags)");
+  const GetWindowThreadProcessId = user32.func("uint32_t GetWindowThreadProcessId(void *hwnd, _Out_ uint32_t *pid)");
+  const IsWindow = user32.func("int IsWindow(void *hwnd)");
 
   // INPUT struct on x64 Windows is 40 bytes.
   const INPUT_SIZE = 40;
@@ -706,6 +710,42 @@ function createWin32Driver(koffiModule) {
         return typeof koffi.address === "function" ? Number(koffi.address(p)) : 0;
       } catch {
         return 0;
+      }
+    },
+    windowFromPoint: (x, y) => {
+      try {
+        const p = WindowFromPoint(Number(x) || 0, Number(y) || 0);
+        if (!p) return 0;
+        return typeof koffi.address === "function" ? Number(koffi.address(p)) : 0;
+      } catch {
+        return 0;
+      }
+    },
+    getRootHwnd: (hwnd) => {
+      try {
+        if (!hwnd) return 0;
+        const root = GetAncestor(hwnd, 2);
+        if (!root) return 0;
+        return typeof koffi.address === "function" ? Number(koffi.address(root)) : 0;
+      } catch {
+        return 0;
+      }
+    },
+    getWindowPid: (hwnd) => {
+      try {
+        if (!hwnd) return 0;
+        const out = [0];
+        GetWindowThreadProcessId(hwnd, out);
+        return Number(out[0] || 0);
+      } catch {
+        return 0;
+      }
+    },
+    isWindow: (hwnd) => {
+      try {
+        return Boolean(hwnd) && Boolean(IsWindow(hwnd));
+      } catch {
+        return false;
       }
     },
     setForegroundWindow: (hwnd) => SetForegroundWindow(hwnd),
