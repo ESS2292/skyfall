@@ -54,6 +54,10 @@
   - Destination comparison now normalizes nested `activeTab` fields and fails closed when previously bound identity disappears.
   - Exact YouTube URLs match; changed playlists and `/watch/other` routes fail; ordinary HTTPS is not a model call; five-byte Blobs measure 5 bytes.
   - Evidence: `docs/ascension-production-integrity-report.md`.
+- [x] **Execution safety final correction (`6ed02b1` → tested production `7fa0c72`)**
+  - Fresh destination evidence now authorizes typing, chords, mouse, and scroll. Stale snapshots cannot authorize writes.
+  - Wrong-field typing stops before input. Nested browser tab identity succeeds. Duplicate URL selectors fail. UTF-16LE payloads measure correctly.
+  - Evidence: `docs/ascension-execution-safety-final-report.md`.
 
 ---
 

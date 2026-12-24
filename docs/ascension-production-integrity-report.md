@@ -143,3 +143,5 @@ cd ..\brain
 | 30 | FIXED AND VERIFIED |
 
 Upgrade 14 evidence is the production dispatcher tests, destination identity tests, and `drift.cjs`. Upgrade 24 evidence is `urls.cjs` and `url-controls.cjs`. Upgrade 30 evidence is `meter.cjs`, `transport.cjs`, and the rerun benchmark corpus. Packaged OS-level typing remains untested on this host.
+
+A later integrity review of `6ed02b1637be93823c4d490b80ce71b938b17d7a` found wrong-field typing, stale-snapshot authorization, unbound scrolling, nested browser rejection, URL selector gaps, and UTF-16LE measurement errors. Those corrections are recorded in `docs/ascension-execution-safety-final-report.md`.
