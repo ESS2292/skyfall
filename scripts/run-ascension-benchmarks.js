@@ -788,16 +788,13 @@ async function runBenchmarks({ writeReport = true } = {}) {
     } catch {}
     return "127.0.0.1";
   }
-  function classifyProviderUrl(url) {
-    const href = String(url || "");
-    if (/\/decisions(?:\/|$|\?)/i.test(href)) return "decision";
-    if (/\/(?:chat\/completions|completions|responses|messages)(?:\/|$|\?)|generateContent|:generateContent|\/v1\/chat\b/i.test(href)) {
-      return "model";
-    }
+  function classifyProviderUrl(_url) {
+    // Transport observation never infers AI usage from URL shape.
+    // Model and decision counts come from explicit provider adapters.
     return "http";
   }
   async function measureFetchBody(input, init) {
-    if (init && init.body != null) return { bytes: byteLen(init.body), available: true };
+    if (init && init.body != null) return measurePayload(init.body);
     if (input && typeof input === "object" && typeof input.clone === "function" && typeof input.arrayBuffer === "function") {
       try {
         const clone = input.clone();
@@ -809,26 +806,43 @@ async function runBenchmarks({ writeReport = true } = {}) {
     }
     return { bytes: 0, available: true };
   }
+  function measurePayload(chunk) {
+    if (chunk == null) return { bytes: 0, available: true };
+    if (typeof chunk === "string") return { bytes: Buffer.byteLength(chunk), available: true };
+    if (Buffer.isBuffer(chunk)) return { bytes: chunk.length, available: true };
+    if (chunk instanceof Uint8Array) return { bytes: chunk.byteLength, available: true };
+    if (typeof ArrayBuffer !== "undefined" && chunk instanceof ArrayBuffer) return { bytes: chunk.byteLength, available: true };
+    if (typeof Blob !== "undefined" && chunk instanceof Blob) return { bytes: Number(chunk.size) || 0, available: true };
+    if (chunk && typeof chunk === "object" && typeof chunk.size === "number" && typeof chunk.arrayBuffer === "function") {
+      return { bytes: Number(chunk.size) || 0, available: true };
+    }
+    if (typeof URLSearchParams !== "undefined" && chunk instanceof URLSearchParams) {
+      return { bytes: Buffer.byteLength(String(chunk)), available: true };
+    }
+    return { bytes: 0, available: false };
+  }
   function isLoopbackHost(host) {
     return /^(?:127\.0\.0\.1|localhost|::1)$/i.test(String(host || "").replace(/^\[|\]$/g, ""));
   }
   function byteLen(chunk) {
-    if (chunk == null) return 0;
-    if (Buffer.isBuffer(chunk)) return chunk.length;
-    if (chunk instanceof Uint8Array) return chunk.byteLength;
-    return Buffer.byteLength(String(chunk));
+    const measured = measurePayload(chunk);
+    return measured.available ? measured.bytes : 0;
   }
-  function instrumentClientRequest(req, { decision = false } = {}) {
-    if (decision) providerBoundaryDecisionCalls++;
-    else providerBoundaryModelCalls++;
+  function instrumentClientRequest(req) {
     const origWrite = req.write.bind(req);
     const origEnd = req.end.bind(req);
     req.write = (chunk, encoding, cb) => {
-      outboundCloudNetworkBytes += byteLen(chunk);
+      const measured = measurePayload(chunk);
+      if (!measured.available) outboundCloudBytesAvailable = false;
+      else outboundCloudNetworkBytes += measured.bytes;
       return origWrite(chunk, encoding, cb);
     };
     req.end = (chunk, encoding, cb) => {
-      if (typeof chunk !== "function") outboundCloudNetworkBytes += byteLen(chunk);
+      if (typeof chunk !== "function") {
+        const measured = measurePayload(chunk);
+        if (!measured.available) outboundCloudBytesAvailable = false;
+        else outboundCloudNetworkBytes += measured.bytes;
+      }
       return origEnd(chunk, encoding, cb);
     };
     return req;
@@ -852,9 +866,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
         host = new URL(url, "http://127.0.0.1").hostname;
       } catch {}
       if (!isLoopbackHost(host)) {
-        const kind = classifyProviderUrl(url);
-        if (kind === "decision") providerBoundaryDecisionCalls++;
-        else if (kind === "model") providerBoundaryModelCalls++;
+        classifyProviderUrl(url);
         const measured = await measureFetchBody(input, init);
         if (!measured.available) outboundCloudBytesAvailable = false;
         else outboundCloudNetworkBytes += measured.bytes;
