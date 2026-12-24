@@ -380,45 +380,72 @@ function doesUrlMatchExpectedTarget(expectedTarget, observedUrl, { redirectChain
     };
   }
 
-  // 3) Specialized resource-preserving canonical shortlink / site landing rules
-  if (canonicalRule && canonicalHostMatch && !directHostMatch) {
-    if (canonicalRule.mode === "youtube_shortlink") {
-      const videoId = expSegs[0] || "";
-      const obsVid = obsUrl.searchParams.get("v") || (obsSegs[0] === "shorts" ? obsSegs[1] : "");
-      if (videoId && obsVid !== videoId) {
-        return {
-          matched: false,
-          reason: "url_resource_id_mismatch",
-          detail: `Expected YouTube video "${videoId}", but observed "${obsVid || obsUrl.href}"`,
-        };
-      }
-      return { matched: true, reason: "legitimate_redirect_matched", detail: `Verified YouTube redirect to ${obsUrl.href}` };
+  const expectedHasResourceIdentity = Boolean(
+    expSegs.length > 0 ||
+      [...expUrl.searchParams.keys()].some((k) => !HARMLESS_TRACKING_PARAMS.has(String(k).toLowerCase())) ||
+      String(expUrl.hash || "").replace(/^#/, "")
+  );
+
+  // 3) Specialized canonical rules may rewrite the expected resource, but they
+  // never skip query, fragment, account, or route identity checks.
+  if (canonicalRule && canonicalRule.mode === "youtube_shortlink") {
+    const videoId = expSegs[0] || "";
+    const obsRoute = obsSegs[0] || "";
+    const obsVid = obsUrl.searchParams.get("v") || "";
+    const supportedVideo =
+      (obsRoute === "watch" && obsVid === videoId) ||
+      ((obsRoute === "shorts" || obsRoute === "embed" || obsRoute === "live") && obsSegs[1] === videoId);
+    if (!videoId || !supportedVideo) {
+      return {
+        matched: false,
+        reason: "url_resource_id_mismatch",
+        detail: `Expected YouTube video "${videoId}" on a supported watch/shorts/embed route, but observed "${obsUrl.href}"`,
+      };
     }
-    if (canonicalRule.mode === "reddit_shortlink") {
-      const postId = expSegs[0] || "";
-      if (postId && !obsSegs.includes(postId)) {
-        return {
-          matched: false,
-          reason: "url_resource_id_mismatch",
-          detail: `Expected Reddit post "${postId}", but observed "${obsUrl.href}"`,
-        };
-      }
-      return { matched: true, reason: "legitimate_redirect_matched", detail: `Verified Reddit redirect to ${obsUrl.href}` };
-    }
-    if (canonicalRule.mode === "site_root_landing" && expSegs.length === 0) {
-      const prefixes = canonicalRule.allowedRootPrefixes || [];
-      if (obsSegs.length === 0 || prefixes.some((p) => obsUrl.pathname.startsWith(p))) {
-        return { matched: true, reason: "legitimate_redirect_matched", detail: `Verified canonical site landing at ${obsUrl.href}` };
-      }
+    const fCheck = compareFragments(expUrl, obsUrl);
+    if (!fCheck.matched) return fCheck;
+    return {
+      matched: true,
+      reason: "legitimate_redirect_matched",
+      detail: `Verified YouTube redirect to ${obsUrl.href}`,
+    };
+  }
+
+  if (canonicalRule && canonicalRule.mode === "reddit_shortlink") {
+    const postId = expSegs[0] || "";
+    if (postId && !obsSegs.includes(postId)) {
+      return {
+        matched: false,
+        reason: "url_resource_id_mismatch",
+        detail: `Expected Reddit post "${postId}", but observed "${obsUrl.href}"`,
+      };
     }
   }
 
-  // Also allow canonical same-host root landing for mail.google.com -> mail.google.com/mail/u/0/
-  if (directHostMatch && canonicalRule && canonicalRule.mode === "site_root_landing" && expSegs.length === 0) {
+  if (
+    canonicalRule &&
+    canonicalRule.mode === "site_root_landing" &&
+    !expectedHasResourceIdentity
+  ) {
     const prefixes = canonicalRule.allowedRootPrefixes || [];
-    if (obsSegs.length === 0 || prefixes.some((p) => obsUrl.pathname.startsWith(p))) {
-      return { matched: true, reason: "url_canonical_matched", detail: `Verified canonical landing at ${obsUrl.href}` };
+    const landed =
+      obsSegs.length === 0 || prefixes.some((p) => String(obsUrl.pathname || "").startsWith(p));
+    if (!landed) {
+      return {
+        matched: false,
+        reason: "url_path_mismatch",
+        detail: `Expected canonical landing for "${expHost}", but observed "${obsUrl.pathname}"`,
+      };
     }
+    const qCheck = compareResourceQueryParams(expUrl, obsUrl);
+    if (!qCheck.matched) return qCheck;
+    const fCheck = compareFragments(expUrl, obsUrl);
+    if (!fCheck.matched) return fCheck;
+    return {
+      matched: true,
+      reason: directHostMatch ? "url_canonical_matched" : "legitimate_redirect_matched",
+      detail: `Verified canonical landing at ${obsUrl.href}`,
+    };
   }
 
   // 4) Complete meaningful path comparison (case-sensitive resource identifiers!)
