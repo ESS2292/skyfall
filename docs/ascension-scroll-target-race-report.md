@@ -34,4 +34,4 @@ These are isolated adapter effects. Real Windows wheel delivery was not tested.
 ## Artifacts
 
 - Installer: `C:\Users\emili\.gemini\antigravity\scratch\skyfall\desktop\dist\Skyfall-Setup-3.2.0-x64.exe`
-- SHA-256: `7b8650565debdff09bb386560a759ff72d632b4acac70d6b0197ff78d0f3beeef`
+- SHA-256: `7b8650565dedbff09bb386560a759ff72d632b4acac70d6b0197ff78d0f3beef`
