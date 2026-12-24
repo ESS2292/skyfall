@@ -77,7 +77,11 @@ These figures are not claimed identical to earlier reports.
 
 ## 12. Packaged hashes
 
-Recorded after the final rebuild in the delivery report. Unpacked `Skyfall.exe --smoke` with an isolated profile returned PASS with matching `requestId` and `correlatedTaskId`. That is an unpacked smoke, not a clean install/upgrade/uninstall.
+- Installer `Skyfall-Setup-3.2.0-x64.exe`: 164,456,006 bytes, SHA-256 `c4a7b966c738f9dc699e4c8a1beb0591a18e06f6efdb8c837b79e2dc908df3e9`
+- SHA-512 matches `latest.yml`: `augoFKK22a8wzTjDqmgnVTnQwVj0QtGwy8DELMoHSc621J2PXwH/trPY0nff1BbjNAzck7fbFEbidNQOih5vvg==`
+- Blockmap SHA-256 `0d4a05dcb3974e0277ee1c9b5b23bc344525e9e1e81a9d1f59ffe701d1edd40f`
+- Unpacked `Skyfall.exe` SHA-256 `0111cb861b56c3a68b6495eac2c57cb8d42c0976abe6e9cddd498f9cfeb92837`
+- Unpacked smoke PASS with matching `requestId` and `correlatedTaskId`. This is unpacked smoke, not a clean install/upgrade/uninstall.
 
 ## 13. Remaining external dependencies
 
