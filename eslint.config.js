@@ -1,0 +1,86 @@
+"use strict";
+
+const nodeGlobals = {
+  Buffer: "readonly",
+  console: "readonly",
+  process: "readonly",
+  require: "readonly",
+  module: "readonly",
+  exports: "readonly",
+  __dirname: "readonly",
+  __filename: "readonly",
+  global: "readonly",
+  globalThis: "readonly",
+  setTimeout: "readonly",
+  clearTimeout: "readonly",
+  setInterval: "readonly",
+  clearInterval: "readonly",
+  setImmediate: "readonly",
+  queueMicrotask: "readonly",
+  URL: "readonly",
+  URLSearchParams: "readonly",
+  TextEncoder: "readonly",
+  TextDecoder: "readonly",
+  AbortController: "readonly",
+  fetch: "readonly",
+  Blob: "readonly",
+  Request: "readonly",
+  Response: "readonly",
+  structuredClone: "readonly",
+  performance: "readonly",
+  WebSocket: "readonly",
+};
+
+const browserGlobals = {
+  window: "readonly",
+  document: "readonly",
+  navigator: "readonly",
+  location: "readonly",
+  chrome: "readonly",
+  self: "readonly",
+  MutationObserver: "readonly",
+  getComputedStyle: "readonly",
+  requestAnimationFrame: "readonly",
+  cancelAnimationFrame: "readonly",
+  HTMLElement: "readonly",
+  Node: "readonly",
+  Event: "readonly",
+  CustomEvent: "readonly",
+  DOMParser: "readonly",
+  CSS: "readonly",
+  InputEvent: "readonly",
+  HTMLTextAreaElement: "readonly",
+  HTMLInputElement: "readonly",
+  KeyboardEvent: "readonly",
+  requestIdleCallback: "readonly",
+};
+
+module.exports = [
+  {
+    ignores: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/build-resources/**",
+      "desktop/ui/vendor/**",
+      "brain/**",
+    ],
+  },
+  {
+    files: [
+      "desktop/src/**/*.js",
+      "desktop/test/**/*.js",
+      "scripts/**/*.js",
+      "extension/**/*.js",
+      "plugin/**/*.js",
+      "sample.js",
+    ],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: "commonjs",
+      globals: { ...nodeGlobals, ...browserGlobals },
+    },
+    rules: {
+      "no-undef": "error",
+    },
+  },
+];

@@ -1,60 +1,70 @@
 "use strict";
 
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
-const TARGETS = [
-  "desktop/src/main.js",
-  "desktop/src/agent-runtime.js",
-  "desktop/src/destination-binding.js",
-  "desktop/src/verified-actions.js",
-  "desktop/src/safety-engine.js",
-  "desktop/src/executor.js",
-  "desktop/src/text-composer.js",
-  "desktop/src/local-ui-commands.js",
-];
+const eslintBin = path.join(ROOT, "desktop", "node_modules", "eslint", "bin", "eslint.js");
 
-function extractFunctions(src) {
-  const out = [];
-  const rx = /(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{/g;
-  let m;
-  while ((m = rx.exec(src))) {
-    let i = m.index + m[0].length;
-    let depth = 1;
-    while (i < src.length && depth > 0) {
-      const ch = src[i++];
-      if (ch === "{") depth++;
-      else if (ch === "}") depth--;
-    }
-    out.push({ name: m[1], params: m[2], body: src.slice(m.index + m[0].length, i - 1) });
-  }
-  return out;
+function runEslint(cwd) {
+  const result = spawnSync(process.execPath, [eslintBin, "--config", path.join(ROOT, "eslint.config.js"), "desktop/src", "scripts", "extension"], {
+    cwd: cwd || ROOT,
+    encoding: "utf8",
+  });
+  return result;
 }
 
-function declaredIn(params, body) {
-  const names = new Set();
-  for (const raw of String(params || "").split(",")) {
-    const ids = raw.match(/[A-Za-z_$][\w$]*/g) || [];
-    for (const id of ids) names.add(id);
+function proveDetector() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-undef-"));
+  const sample = path.join(dir, "sample.js");
+  fs.writeFileSync(
+    sample,
+    [
+      "async function outer(okParam) {",
+      "  const known = 1;",
+      "  undeclaredArbitraryName;",
+      "  async function inner() { undeclaredInsideAsync(); }",
+      "  setTimeout(() => { undeclaredInsideCallback(); }, 0);",
+      "  knwon;",
+      "  missingDestructured;",
+      "  return okParam + known;",
+      "}",
+      "function usesMissing({ present }) { return present + missingDestructured; }",
+    ].join("\n")
+  );
+  fs.copyFileSync(path.join(ROOT, "eslint.config.js"), path.join(dir, "eslint.config.js"));
+  const result = spawnSync(process.execPath, [eslintBin, "--config", path.join(dir, "eslint.config.js"), sample], {
+    encoding: "utf8",
+    cwd: dir,
+  });
+  const output = `${result.stdout || ""}${result.stderr || ""}`;
+  const required = [
+    "undeclaredArbitraryName",
+    "undeclaredInsideAsync",
+    "undeclaredInsideCallback",
+    "knwon",
+    "missingDestructured",
+  ];
+  const missing = required.filter((name) => !output.includes(name));
+  fs.rmSync(dir, { recursive: true, force: true });
+  if (result.status === 0 || missing.length) {
+    throw new Error("static analysis failed to detect undeclared identifiers: " + missing.join(", ") + "\n" + output);
   }
-  const declRx = /\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g;
-  let m;
-  while ((m = declRx.exec(body))) names.add(m[1]);
-  return names;
 }
 
-let failed = false;
-for (const rel of TARGETS) {
-  const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
-  for (const fn of extractFunctions(src)) {
-    const declared = declaredIn(fn.params, fn.body);
-    const bodyWithoutKeys = fn.body.replace(/\bexpectedDestination\s*:/g, "");
-    if (/\bexpectedDestination\b/.test(bodyWithoutKeys) && !declared.has("expectedDestination")) {
-      failed = true;
-      console.error(rel + ": " + fn.name + " reads expectedDestination without declaring it");
-    }
-  }
+if (!fs.existsSync(eslintBin)) {
+  console.error("eslint is not installed in desktop/node_modules");
+  process.exit(1);
 }
-if (failed) process.exit(1);
-console.log("undefined-var check passed");
+
+if (process.argv.includes("--prove")) {
+  proveDetector();
+  console.log("undefined-var detector proved against isolated fixtures");
+}
+
+const lint = runEslint();
+if (lint.stdout) process.stdout.write(lint.stdout);
+if (lint.stderr) process.stderr.write(lint.stderr);
+process.exit(lint.status || 0);

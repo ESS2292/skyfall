@@ -59,6 +59,10 @@ jobs:
         working-directory: desktop
         run: node --test --test-concurrency=1 "test/*.test.js"
 
+      - name: Static analysis for undeclared variables
+        shell: powershell
+        run: node scripts/check-undefined-vars.js --prove
+
       - name: Validate plugin & extension manifests
         shell: powershell
         run: |
