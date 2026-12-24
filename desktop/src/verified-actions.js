@@ -288,6 +288,11 @@ function doesUrlMatchExpectedTarget(expectedTarget, observedUrl, { redirectChain
     return { matched: false, reason: "unparseable_observed_url", detail: `Observed URL "${obsRaw}" is not a valid HTTP(S) destination` };
   }
 
+  const stripTrailingSlash = (href) => String(href || "").replace(/\/+$/, "");
+  if (stripTrailingSlash(expUrl.href) === stripTrailingSlash(obsUrl.href)) {
+    return { matched: true, reason: "url_exact_matched", detail: `Verified exact navigation to ${obsUrl.href}` };
+  }
+
   // Reject sign-in / auth walls unless the user explicitly requested a sign-in URL
   if (!isAuthSigninUrl(expUrl) && isAuthSigninUrl(obsUrl)) {
     return {
@@ -391,15 +396,27 @@ function doesUrlMatchExpectedTarget(expectedTarget, observedUrl, { redirectChain
   if (canonicalRule && canonicalRule.mode === "youtube_shortlink") {
     const videoId = expSegs[0] || "";
     const obsRoute = obsSegs[0] || "";
-    const obsVid = obsUrl.searchParams.get("v") || "";
+    const obsVids = obsUrl.searchParams.getAll("v");
+    const obsVid = obsVids[0] || "";
     const supportedVideo =
-      (obsRoute === "watch" && obsVid === videoId) ||
-      ((obsRoute === "shorts" || obsRoute === "embed" || obsRoute === "live") && obsSegs[1] === videoId);
+      (obsRoute === "watch" && obsSegs.length === 1 && obsVids.length === 1 && obsVid === videoId) ||
+      ((obsRoute === "shorts" || obsRoute === "embed" || obsRoute === "live") &&
+        obsSegs.length === 2 &&
+        obsSegs[1] === videoId);
     if (!videoId || !supportedVideo) {
       return {
         matched: false,
         reason: "url_resource_id_mismatch",
         detail: `Expected YouTube video "${videoId}" on a supported watch/shorts/embed route, but observed "${obsUrl.href}"`,
+      };
+    }
+    const expList = expUrl.searchParams.get("list");
+    const obsList = obsUrl.searchParams.get("list");
+    if (expList && expList !== obsList) {
+      return {
+        matched: false,
+        reason: "url_query_mismatch",
+        detail: `Expected playlist "${expList}", but observed "${obsList || "(none)"}"`,
       };
     }
     const fCheck = compareFragments(expUrl, obsUrl);
