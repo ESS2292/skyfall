@@ -2,13 +2,9 @@
 
 /**
  * Destination-binding contract for dependent writes.
- * A verified prerequisite retains the minimum identity required by later
- * typing, paste, click, shortcut, DOM, and UIA mutations. Drift, ambiguity,
- * missing evidence, password fields, shield, cancellation, or takeover
- * must stop the write before dispatch.
+ * Capture and comparison share one canonical observation normalizer so nested
+ * browser/UIA fields cannot silently disagree with top-level fields.
  */
-
-const { doesWindowMatchAppTarget } = require("./verified-actions");
 
 const DEPENDENT_WRITE_KINDS = new Set([
   "type_text",
@@ -36,6 +32,17 @@ const DESTINATION_ESTABLISHING_KINDS = new Set([
   "monitor_window_focus",
 ]);
 
+const PROCESS_ALIASES = Object.freeze({
+  chrome: "chrome",
+  msedge: "msedge",
+  edge: "msedge",
+  notepad: "notepad",
+  calculatorapp: "calculatorapp",
+  calc: "calculatorapp",
+  calculator: "calculatorapp",
+  explorer: "explorer",
+});
+
 function isDependentWrite(route) {
   return Boolean(route && DEPENDENT_WRITE_KINDS.has(String(route.kind || "")));
 }
@@ -44,29 +51,83 @@ function isDestinationEstablishing(route) {
   return Boolean(route && DESTINATION_ESTABLISHING_KINDS.has(String(route.kind || "")));
 }
 
-function captureDestinationBinding(state, extras = {}) {
-  if (!state || typeof state !== "object") return null;
-  const hwnd = Number(state.hwnd || 0);
-  const appName = String(state.appName || "").trim();
-  if (!hwnd && !appName) return null;
+function normalizeProcName(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.exe$/i, "");
+}
+
+function canonicalProcess(raw) {
+  const proc = normalizeProcName(raw);
+  return PROCESS_ALIASES[proc] || proc;
+}
+
+function firstDefined(...values) {
+  for (const value of values) {
+    if (value !== undefined && value !== null && value !== "") return value;
+  }
+  return undefined;
+}
+
+function normalizeDestinationObservation(state) {
+  if (!state || typeof state !== "object") {
+    return { ok: false, error: "missing_destination_evidence", observation: null };
+  }
+  const activeTab = state.activeTab && typeof state.activeTab === "object" ? state.activeTab : null;
   const focus = state.focus && typeof state.focus === "object" ? state.focus : null;
+  const nestedTabId = activeTab ? firstDefined(activeTab.tabId, activeTab.id, activeTab.index) : undefined;
+  const topTabId = firstDefined(state.tabId);
+  if (nestedTabId !== undefined && topTabId !== undefined && String(nestedTabId) !== String(topTabId)) {
+    return { ok: false, error: "conflicting_tab_identity", observation: null };
+  }
+  const nestedUrl = activeTab && activeTab.url ? String(activeTab.url) : "";
+  const topUrl = String(state.documentId || state.url || "");
+  if (nestedUrl && topUrl && nestedUrl !== topUrl) {
+    return { ok: false, error: "conflicting_document_identity", observation: null };
+  }
+  const nestedElement = focus ? firstDefined(focus.elementId, focus.automationId) : undefined;
+  const topElement = firstDefined(state.elementId);
+  if (nestedElement && topElement && String(nestedElement) !== String(topElement)) {
+    return { ok: false, error: "conflicting_element_identity", observation: null };
+  }
   return {
-    appName,
-    pid: Number(state.pid || 0) || 0,
-    hwnd,
-    windowTitle: String(state.windowTitle || state.title || ""),
-    windowId: state.windowId || null,
-    browser: state.browser || null,
-    tabId: state.tabId !== undefined ? state.tabId : state.activeTab && (state.activeTab.tabId ?? state.activeTab.id ?? state.activeTab.index),
-    documentId: state.documentId || state.url || (state.activeTab && state.activeTab.url) || "",
-    elementId: (focus && (focus.elementId || focus.automationId)) || state.elementId || "",
-    editable: focus ? focus.editable !== false : null,
-    isPassword: Boolean(focus && focus.isPassword),
+    ok: true,
+    observation: {
+      appName: String(state.appName || "").trim(),
+      processName: canonicalProcess(state.appName || state.exe || ""),
+      pid: Number(state.pid || 0) || 0,
+      hwnd: Number(state.hwnd || 0) || 0,
+      windowTitle: String(state.windowTitle || state.title || ""),
+      windowId: state.windowId || null,
+      browser: state.browser || (activeTab && activeTab.browser) || null,
+      tabId: firstDefined(topTabId, nestedTabId),
+      documentId: topUrl || nestedUrl || "",
+      elementId: firstDefined(topElement, nestedElement) || "",
+      editable: focus ? focus.editable !== false : state.editable ?? null,
+      isPassword: Boolean((focus && focus.isPassword) || state.isPassword),
+      observationVersion: state.version ?? null,
+    },
+  };
+}
+
+function captureDestinationBinding(state, extras = {}) {
+  const normalized = normalizeDestinationObservation(state);
+  if (!normalized.ok || !normalized.observation) return null;
+  const obs = normalized.observation;
+  if (!obs.hwnd && !obs.appName) return null;
+  return {
+    ...obs,
     sessionGeneration: extras.sessionGeneration ?? null,
     instructionRevision: extras.instructionRevision ?? null,
     cancellationEpoch: extras.cancellationEpoch ?? null,
-    observationVersion: state.version ?? extras.observationVersion ?? null,
+    observationVersion: obs.observationVersion ?? extras.observationVersion ?? null,
   };
+}
+
+function missingRequired(boundValue, currentValue) {
+  if (boundValue === undefined || boundValue === null || boundValue === "" || boundValue === 0) return false;
+  return currentValue === undefined || currentValue === null || currentValue === "" || currentValue === 0;
 }
 
 function compareDestinationBinding(bound, current, extras = {}) {
@@ -109,83 +170,70 @@ function compareDestinationBinding(bound, current, extras = {}) {
     return { ok: false, error: "cancelled_epoch", reply: "Cancellation epoch changed before the dependent write." };
   }
 
-  const currentHwnd = Number(current.hwnd || 0);
-  if (bound.hwnd && currentHwnd !== Number(bound.hwnd)) {
+  const normalized = normalizeDestinationObservation(current);
+  if (!normalized.ok) {
     return {
       ok: false,
-      error: "destination_window_mismatch",
-      reply: "Destination window changed before input (expected hwnd " + bound.hwnd + ", saw " + (currentHwnd || 0) + ").",
+      error: normalized.error,
+      reply: "Destination observation is conflicting or incomplete.",
+    };
+  }
+  const obs = normalized.observation;
+
+  if (obs.isPassword) {
+    return { ok: false, error: "password_field_blocked", reply: "Blocked by Privacy Shield: focused control is a password field." };
+  }
+
+  if (bound.hwnd && obs.hwnd !== Number(bound.hwnd)) {
+    return {
+      ok: false,
+      error: obs.hwnd ? "destination_window_mismatch" : "missing_destination_evidence",
+      reply: "Destination window changed or disappeared before input.",
       expectedHwnd: bound.hwnd,
-      observedHwnd: currentHwnd,
+      observedHwnd: obs.hwnd,
     };
   }
-  if (bound.hwnd && !currentHwnd) {
-    return {
-      ok: false,
-      error: "missing_destination_evidence",
-      reply: "Bound window handle is no longer observable.",
-    };
-  }
-  if (bound.appName) {
-    const appCheck = doesWindowMatchAppTarget(bound.appName, {
-      appName: current.appName,
-      windowTitle: current.windowTitle || current.title,
-      hwnd: current.hwnd,
-    });
-    if (!appCheck.matched) {
-      const boundProc = String(bound.appName || "").trim().toLowerCase();
-      const curProc = String(current.appName || "").trim().toLowerCase();
-      if (!curProc || (boundProc && curProc !== boundProc && !curProc.includes(boundProc) && !boundProc.includes(curProc))) {
-        return {
-          ok: false,
-          error: "destination_app_mismatch",
-          reply: appCheck.detail || ("Destination app changed from \"" + bound.appName + "\" to \"" + (current.appName || "unknown") + "\"."),
-        };
-      }
+  if (bound.processName || bound.appName) {
+    const expectedProc = canonicalProcess(bound.processName || bound.appName);
+    if (!obs.processName) {
+      return { ok: false, error: "missing_destination_evidence", reply: "Destination process identity is no longer observable." };
     }
-  }
-  if (bound.pid && current.pid && Number(bound.pid) !== Number(current.pid)) {
-    return {
-      ok: false,
-      error: "destination_pid_mismatch",
-      reply: "Destination process identity changed before the dependent write.",
-    };
-  }
-  if (bound.tabId !== undefined && bound.tabId !== null && current.tabId !== undefined && current.tabId !== null) {
-    if (String(bound.tabId) !== String(current.tabId)) {
+    if (expectedProc && obs.processName !== expectedProc) {
       return {
         ok: false,
-        error: "destination_tab_mismatch",
-        reply: "Active browser tab changed before the dependent write.",
+        error: "destination_app_mismatch",
+        reply: "Destination app changed from \"" + (bound.appName || expectedProc) + "\" to \"" + (obs.appName || obs.processName) + "\".",
       };
     }
   }
-  if (bound.documentId && (current.documentId || current.url)) {
-    const observedDoc = String(current.documentId || current.url || "");
-    if (observedDoc && observedDoc !== String(bound.documentId)) {
-      return {
-        ok: false,
-        error: "destination_document_mismatch",
-        reply: "Active document or resource changed before the dependent write.",
-      };
+  if (missingRequired(bound.pid, obs.pid)) {
+    return { ok: false, error: "missing_destination_evidence", reply: "Previously bound process ID is no longer observable." };
+  }
+  if (bound.pid && obs.pid && Number(bound.pid) !== Number(obs.pid)) {
+    return { ok: false, error: "destination_pid_mismatch", reply: "Destination process identity changed before the dependent write." };
+  }
+  if (bound.tabId !== undefined && bound.tabId !== null) {
+    if (obs.tabId === undefined || obs.tabId === null) {
+      return { ok: false, error: "missing_destination_evidence", reply: "Previously bound browser tab identity is no longer observable." };
+    }
+    if (String(bound.tabId) !== String(obs.tabId)) {
+      return { ok: false, error: "destination_tab_mismatch", reply: "Active browser tab changed before the dependent write." };
     }
   }
-  const focus = current.focus && typeof current.focus === "object" ? current.focus : null;
-  if ((focus && focus.isPassword) || current.isPassword) {
-    return {
-      ok: false,
-      error: "password_field_blocked",
-      reply: "Blocked by Privacy Shield: focused control is a password field.",
-    };
+  if (bound.documentId) {
+    if (!obs.documentId) {
+      return { ok: false, error: "missing_destination_evidence", reply: "Previously bound document identity is no longer observable." };
+    }
+    if (String(obs.documentId) !== String(bound.documentId)) {
+      return { ok: false, error: "destination_document_mismatch", reply: "Active document or resource changed before the dependent write." };
+    }
   }
-  if (bound.elementId && focus && (focus.elementId || focus.automationId)) {
-    const observedEl = String(focus.elementId || focus.automationId);
-    if (observedEl !== String(bound.elementId)) {
-      return {
-        ok: false,
-        error: "destination_element_mismatch",
-        reply: "Focused control changed before the dependent write.",
-      };
+  if (bound.elementId) {
+    if (!obs.elementId) {
+      return { ok: false, error: "missing_destination_evidence", reply: "Previously bound focused control is no longer observable." };
+    }
+    if (String(obs.elementId) !== String(bound.elementId)) {
+      return { ok: false, error: "destination_element_mismatch", reply: "Focused control changed before the dependent write." };
     }
   }
   return { ok: true, reason: "destination_bound" };
@@ -196,6 +244,7 @@ module.exports = {
   DESTINATION_ESTABLISHING_KINDS,
   isDependentWrite,
   isDestinationEstablishing,
+  normalizeDestinationObservation,
   captureDestinationBinding,
   compareDestinationBinding,
 };

@@ -89,7 +89,8 @@ test("Phase 1: destination binding rejects hwnd, tab, document, password, missin
   assert.equal(compareDestinationBinding(bound, { appName: "notepad", hwnd: 11 }, { shielded: true }).error, "privacy_shielded");
   assert.equal(compareDestinationBinding(bound, { appName: "notepad", hwnd: 11 }, { cancelled: true }).error, "cancelled");
   assert.equal(compareDestinationBinding(bound, { appName: "notepad", hwnd: 11 }, { takeover: true }).error, "human_takeover");
-  assert.equal(compareDestinationBinding(bound, { appName: "notepad", hwnd: 11, pid: 50, tabId: 2, documentId: "doc-a" }).ok, true);
+  assert.equal(compareDestinationBinding(bound, { appName: "notepad", hwnd: 11, pid: 50, tabId: 2, documentId: "doc-a", focus: { elementId: "edit1" } }).ok, true);
+  assert.equal(compareDestinationBinding(bound, { appName: "notepad", hwnd: 11, pid: 50, tabId: 2, documentId: "doc-a" }).error, "missing_destination_evidence");
 });
 
 test("Phase 2: canonical redirects preserve message, account, and video resource identity", () => {
