@@ -1818,6 +1818,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!pointerStillValid.ok) {
         return { ok: false, lane: "L0", error: pointerStillValid.error || "destination_changed", reply: pointerStillValid.reply };
       }
+      const clickFinal = verifyLivePointerTarget(destCheck.pointer, expectedDestination);
+      if (!clickFinal.ok) {
+        return { ok: false, lane: "L0", error: clickFinal.error || "destination_changed", reply: clickFinal.reply };
+      }
       if (win32 && typeof win32.clickAt === "function") {
         win32.clickAt(ptr.x, ptr.y, route.button || "left", route.count || 1);
       }
@@ -1925,6 +1929,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const scrollStillValid = await confirmPointerUnchanged(destCheck, expectedDestination);
       if (!scrollStillValid.ok) {
         return { ok: false, lane: "L0", error: scrollStillValid.error || "destination_changed", reply: scrollStillValid.reply };
+      }
+      const scrollFinal = verifyLivePointerTarget(destCheck.pointer, expectedDestination);
+      if (!scrollFinal.ok) {
+        return { ok: false, lane: "L0", error: scrollFinal.error || "destination_changed", reply: scrollFinal.reply };
       }
       win32.scroll(route.dx, route.dy);
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Scrolled` });
@@ -4865,26 +4873,78 @@ function bindExecutorDestination(destCheck, expectedDestination) {
   executor.setContext({ windowId: windowId === "" ? "" : String(windowId) });
 }
 
-async function confirmPointerUnchanged(destCheck, expectedDestination) {
-  const validated = destCheck && destCheck.pointer;
+function verifyLivePointerTarget(validated, expectedDestination) {
+  if (executor && executor.aborted) {
+    return { ok: false, error: "cancelled", reply: "Dependent write stopped because the task was cancelled." };
+  }
+  const shield = getEffectiveShieldState();
+  if (shield && shield.shielded) {
+    return {
+      ok: false,
+      error: "privacy_shielded",
+      reply: `Blocked input while Privacy Shield is active (${shield.reason || "protected window"}).`,
+    };
+  }
   if (!validated) {
     return { ok: false, error: "pointer_recipient_unavailable", reply: "Validated pointer coordinates are unavailable." };
   }
-  if (win32 && typeof win32.getCursorPos === "function") {
-    const now = win32.getCursorPos();
-    if (!now || now.x !== validated.x || now.y !== validated.y) {
+  if (!win32 || typeof win32.getCursorPos !== "function" || typeof win32.windowFromPoint !== "function" || typeof win32.getRootHwnd !== "function") {
+    return {
+      ok: false,
+      error: "pointer_recipient_unavailable",
+      reply: "Pointer recipient verification is unavailable; refused unbound global pointer input.",
+    };
+  }
+  const now = win32.getCursorPos();
+  if (!now || now.x !== validated.x || now.y !== validated.y) {
+    return {
+      ok: false,
+      error: "pointer_moved",
+      reply: "Pointer moved after authorization; refused unbound coordinate fallback.",
+    };
+  }
+  const under = win32.windowFromPoint(now.x, now.y);
+  const underHwnd = Number((under && (under.hwnd || under)) || 0);
+  if (!underHwnd) {
+    return {
+      ok: false,
+      error: "pointer_recipient_unknown",
+      reply: "Pointer recipient could not be established.",
+    };
+  }
+  const root = Number(win32.getRootHwnd(underHwnd) || 0);
+  const expectedHwnd = Number((expectedDestination && expectedDestination.hwnd) || validated.root || validated.hwnd || 0);
+  if (expectedHwnd && root !== expectedHwnd && underHwnd !== expectedHwnd) {
+    return {
+      ok: false,
+      error: "pointer_recipient_mismatch",
+      reply: "Pointer recipient is not the authorized destination window.",
+    };
+  }
+  if (typeof win32.getForegroundHwnd === "function" && expectedDestination && expectedDestination.hwnd) {
+    const foreground = Number(win32.getForegroundHwnd() || 0);
+    if (!foreground || foreground !== Number(expectedDestination.hwnd)) {
       return {
         ok: false,
-        error: "pointer_moved",
-        reply: "Pointer moved after authorization; refused unbound coordinate fallback.",
+        error: foreground ? "destination_window_mismatch" : "missing_destination_evidence",
+        reply: "Foreground window changed or disappeared before input.",
       };
     }
   }
-  return authorizeBoundDestination(expectedDestination, {
+  return { ok: true, pointer: { x: now.x, y: now.y, hwnd: underHwnd, root: root || underHwnd } };
+}
+
+async function confirmPointerUnchanged(destCheck, expectedDestination) {
+  const validated = destCheck && destCheck.pointer;
+  const before = verifyLivePointerTarget(validated, expectedDestination);
+  if (!before.ok) return before;
+  const auth = await authorizeBoundDestination(expectedDestination, {
     pointer: true,
     x: validated.x,
     y: validated.y,
   });
+  if (!auth.ok) return auth;
+  return verifyLivePointerTarget(validated, expectedDestination);
 }
 
 async function revalidateInputDestination({
