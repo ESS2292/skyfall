@@ -436,6 +436,9 @@ class CommandExecutor {
         this.overlaySink({ kind: "cursor", state: "working", x: el.cx, y: el.cy, ripple: true });
       }
       const textArg = verb === "type" && tokens[2] ? tokens[2].value : "";
+      if (!this.lastWindowId) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "missing_destination_evidence" };
+      }
       const axRes = await this.uiaClient.act({
         n: elemIdx,
         action: verb,

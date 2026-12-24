@@ -1922,9 +1922,14 @@ namespace SkyfallUia
             var sw = Stopwatch.StartNew();
             string query = GetString(req, "query").Trim().ToLowerInvariant();
             string roleFilter = GetString(req, "role").Trim().ToLowerInvariant();
+            string expectedWin = GetString(req, "windowId");
             if (string.IsNullOrEmpty(query))
             {
                 return new Dictionary<string, object> { { "ok", true }, { "matches", new List<object>() } };
+            }
+            if (!string.IsNullOrEmpty(expectedWin) && expectedWin != _lastWindowId)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "stale_target" }, { "matches", new List<object>() } };
             }
 
             var pool = _allElementRows.Count > 0 ? _allElementRows : _lastElementRows;

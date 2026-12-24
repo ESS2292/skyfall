@@ -96,6 +96,7 @@ const {
   compareDestinationBinding,
   authorizeDestinationEffect,
   reconcileDestinationEvidence,
+  captureDestinationBinding,
 } = require("./destination-binding");
 const {
   applyShowNumbers,
@@ -1799,7 +1800,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
-      const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
+      const ptr = destCheck.pointer || (win32 ? win32.getCursorPos() : { x: 640, y: 360 });
       if (activeMode === "guide" || activeMode === "dry-run") {
         sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true, label: route.label });
         const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
@@ -1812,6 +1813,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         const msg = "Blocked by Privacy Shield.";
         sendBar({ type: "say", text: msg });
         return { ok: false, lane: "L0", error: "privacy_shielded" };
+      }
+      const pointerStillValid = await confirmPointerUnchanged(destCheck, expectedDestination);
+      if (!pointerStillValid.ok) {
+        return { ok: false, lane: "L0", error: pointerStillValid.error || "destination_changed", reply: pointerStillValid.reply };
       }
       if (win32 && typeof win32.clickAt === "function") {
         win32.clickAt(ptr.x, ptr.y, route.button || "left", route.count || 1);
@@ -1890,6 +1895,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
+      const chordStillValid = await authorizeBoundDestination(expectedDestination, { routeKind: "chord" });
+      if (!chordStillValid.ok) {
+        return { ok: false, lane: "L0", error: chordStillValid.error || "destination_changed", reply: chordStillValid.reply };
+      }
       if (activeMode === "guide" || activeMode === "dry-run") {
         const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
         sendBar({ type: "say", text: `${modeWord}: would press ${route.chord} (${route.label})` });
@@ -1907,11 +1916,15 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
-      const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
+      const ptr = destCheck.pointer || (win32 ? win32.getCursorPos() : { x: 640, y: 360 });
       if (activeMode === "guide" || activeMode === "dry-run") {
         sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true, label: "Scroll here" });
         recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: activeMode });
         return { ok: true, lane: "L0" };
+      }
+      const scrollStillValid = await confirmPointerUnchanged(destCheck, expectedDestination);
+      if (!scrollStillValid.ok) {
+        return { ok: false, lane: "L0", error: scrollStillValid.error || "destination_changed", reply: scrollStillValid.reply };
       }
       win32.scroll(route.dx, route.dy);
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Scrolled` });
@@ -2106,6 +2119,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
+      bindExecutorDestination(destCheck, expectedDestination);
+      const numberedStillValid = await authorizeBoundDestination(expectedDestination, { routeKind: "uia_number" });
+      if (!numberedStillValid.ok) {
+        return { ok: false, lane: "L1", error: numberedStillValid.error || "destination_changed", reply: numberedStillValid.reply };
+      }
       const res = await executor.executeOne({ cmd_id: `num_${Date.now()}`, line: `${route.action} #${route.n}` }, activeMode);
       sendBar({ type: "say", text: res.ok ? `Clicked #${route.n} (${Date.now() - t0} ms)` : `Couldn't click #${route.n}: ${res.error}` });
       recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: res.observed?.via || res.error });
@@ -2115,7 +2133,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     if (route.kind === "uia_hover" || route.kind === "uia_drag") {
       await getUiaSnapshotFast(800);
       if (route.kind === "uia_hover") {
-        const found = await uia.find({ query: route.query });
+        const found = await uia.find({
+          query: route.query,
+          hwnd: (expectedDestination && expectedDestination.hwnd) || 0,
+          windowId: (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || "",
+        });
         const top = found && found.ok && found.matches && found.matches[0];
         if (!top || top.score < 70) {
           const msg = `Couldn't find "${route.query}" to hover over.`;
@@ -2137,8 +2159,16 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       }
 
       const [srcFound, dstFound] = await Promise.all([
-        uia.find({ query: route.sourceQuery }),
-        uia.find({ query: route.targetQuery }),
+        uia.find({
+          query: route.sourceQuery,
+          hwnd: (expectedDestination && expectedDestination.hwnd) || 0,
+          windowId: (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || "",
+        }),
+        uia.find({
+          query: route.targetQuery,
+          hwnd: (expectedDestination && expectedDestination.hwnd) || 0,
+          windowId: (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || "",
+        }),
       ]);
       const src = srcFound && srcFound.ok && srcFound.matches && srcFound.matches[0];
       const dst = dstFound && dstFound.ok && dstFound.matches && dstFound.matches[0];
@@ -2157,6 +2187,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
+      const destEnd = await authorizeBoundDestination(expectedDestination, { routeKind: "uia_drag", pointer: true, x: dst.cx, y: dst.cy });
+      if (!destEnd.ok) {
+        return { ok: false, lane: "L1", error: destEnd.error || "destination_changed", reply: destEnd.reply };
+      }
+      bindExecutorDestination(destCheck, expectedDestination);
       const dragRes = await executor.executeOne({ cmd_id: `drag_${Date.now()}`, line: `drag #${src.n} #${dst.n}` }, activeMode);
       const msg = dragRes.ok
         ? `Dragged "${src.title}" to "${dst.title}" (${Date.now() - t0} ms)`
@@ -2171,17 +2206,27 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
+      bindExecutorDestination(destCheck, expectedDestination);
+      const findScope = {
+        hwnd: (expectedDestination && expectedDestination.hwnd) || destCheck.hwnd || 0,
+        windowId: String((expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || destCheck.windowId || destCheck.hwnd || ""),
+      };
       // Pre-bound fast path: reuse the warm snapshot when provably valid; retry with a fresh walk on any miss.
       const warm = await getUiaSnapshotFast(1500);
       let preStateId = computeStateId(lastUiaSnapshot);
-      let found = await uia.find({ query: route.query });
+      let found = await uia.find({ query: route.query, ...findScope });
       let top = found && found.ok && found.matches && found.matches[0];
       if ((!top || top.score < 70) && warm.cached) {
         await refreshUiaSnapshot();
         preStateId = computeStateId(lastUiaSnapshot);
-        found = await uia.find({ query: route.query });
+        found = await uia.find({ query: route.query, ...findScope });
         top = found && found.ok && found.matches && found.matches[0];
       }
+      const afterFind = await authorizeBoundDestination(expectedDestination, { routeKind: route.kind });
+      if (!afterFind.ok) {
+        return { ok: false, lane: "L1", error: afterFind.error || "destination_changed", reply: afterFind.reply };
+      }
+      bindExecutorDestination(afterFind, expectedDestination);
       // Upgrade 20: Never guess between ambiguous consequential targets
       if (top && top.score >= 70 && route.risky && found.matches && found.matches.length >= 2) {
         const second = found.matches[1];
@@ -2243,8 +2288,13 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           // Upgrade 22: Strict 7-attribute fail-closed stale-observation check after approval.
           // A replacement window (different HWND/windowId/PID) or changed target NEVER inherits approval!
           await refreshUiaSnapshot();
-          const refound = await uia.find({ query: route.query });
+          const refound = await uia.find({ query: route.query, ...findScope });
           const retop = refound && refound.ok && refound.matches && refound.matches[0];
+          const postApproval = await authorizeBoundDestination(expectedDestination, { routeKind: route.kind });
+          if (!postApproval.ok) {
+            return { ok: false, lane: "L1", error: postApproval.error || "destination_changed", reply: postApproval.reply };
+          }
+          bindExecutorDestination(postApproval, expectedDestination);
           const postRev =
             typeof sessionManager.currentRevision === "function"
               ? sessionManager.currentRevision()
@@ -2284,6 +2334,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             top = retop;
           }
         }
+        const beforeAct = await authorizeBoundDestination(expectedDestination, { routeKind: route.kind });
+        if (!beforeAct.ok) {
+          return { ok: false, lane: "L1", error: beforeAct.error || "destination_changed", reply: beforeAct.reply };
+        }
+        bindExecutorDestination(beforeAct, expectedDestination);
         let res;
         if ((route.button && route.button !== "left") || (route.count && route.count > 1)) {
           const clickVerb = route.count === 2 ? "double" : "click";
@@ -2294,7 +2349,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
         if (!res.ok && warm.cached && /stale/i.test(String(res.error || "")) && !authDecision.requiresApproval) {
           await refreshUiaSnapshot();
-          const refound = await uia.find({ query: route.query });
+          const refound = await uia.find({ query: route.query, ...findScope });
           const retop = refound && refound.ok && refound.matches && refound.matches[0];
           const retryRev =
             typeof sessionManager.currentRevision === "function"
@@ -2307,6 +2362,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             liveTarget: retop || null,
           });
           if (retryReval.valid && retop && retop.score >= 70) {
+            const retryAuth = await authorizeBoundDestination(expectedDestination, { routeKind: route.kind });
+            if (!retryAuth.ok) {
+              return { ok: false, lane: "L1", error: retryAuth.error || "destination_changed", reply: retryAuth.reply };
+            }
+            bindExecutorDestination(retryAuth, expectedDestination);
             top = retop;
             found = refound;
             res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
@@ -2386,7 +2446,17 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           return { ok: true, lane: laneUsed, target: semResolved };
         }
         if (semResolved.source === "dom" && extensionBridge && extensionBridge.isConnected()) {
-          const extRes = await extensionBridge.request("dom.act", { action: "click", query: route.query }).catch(() => null);
+          const domAuth = await authorizeBoundDestination(expectedDestination, { routeKind: route.kind });
+          if (!domAuth.ok) {
+            return { ok: false, lane: "L2", error: domAuth.error || "destination_changed", reply: domAuth.reply };
+          }
+          const extRes = await extensionBridge.request("dom.act", {
+            action: "click",
+            query: route.query,
+            tabId: (expectedDestination && expectedDestination.tabId) || domAuth.tabId,
+            url: (expectedDestination && expectedDestination.documentId) || domAuth.documentId,
+            documentId: (expectedDestination && expectedDestination.documentId) || domAuth.documentId,
+          }).catch(() => null);
           if (extRes && extRes.ok) {
             sendBar({ type: "say", text: `Clicked "${extRes.matchedName || semResolved.label}" via Browser Companion (${Date.now() - t0} ms · 0 tokens)` });
             recordAndPushMetric({ lane: "L2", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: extRes.matchedName || semResolved.label });
@@ -3984,9 +4054,11 @@ async function handleBridgeBatch({ commands = [], mode = null } = {}) {
     activeMode = mode;
   }
   try {
+    const batchFresh = await readFreshDestinationEvidence();
+    const batchDestination = batchFresh && batchFresh.ok ? captureDestinationBinding(batchFresh.observation || batchFresh) : null;
     const result = await runParallelBatch(commands, {
       classify: classifyCommand,
-      executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: null }),
+      executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: batchDestination }),
       mode: activeMode,
       taskQueue: appTaskQueue,
       activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
@@ -4678,6 +4750,28 @@ async function readFreshDestinationEvidence() {
       };
     }
     live = refreshed;
+    const tabsAgain = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 1200).catch(() => null);
+    const activeAgain = tabsAgain && tabsAgain.ok && Array.isArray(tabsAgain.tabs) ? tabsAgain.tabs.find((t) => t.selected) : null;
+    if (!activeAgain) {
+      return {
+        ok: false,
+        error: "missing_destination_evidence",
+        reply: "Browser document identity could not be revalidated after the native observation.",
+      };
+    }
+    extensionTab = {
+      tabId: activeAgain.id ?? activeAgain.tabId,
+      url: activeAgain.url || "",
+      documentId: activeAgain.documentId || activeAgain.url || "",
+      activeTab: {
+        id: activeAgain.id ?? activeAgain.tabId,
+        url: activeAgain.url || "",
+        documentId: activeAgain.documentId || activeAgain.url || "",
+      },
+      appName: live.appName,
+      hwnd: live.hwnd,
+      pid: live.pid,
+    };
   }
   const reconciled = reconcileDestinationEvidence(live, extensionTab);
   if (!reconciled.ok) {
@@ -4733,14 +4827,15 @@ async function authorizeBoundDestination(expectedDestination, extras = {}) {
         reply: "Pointer recipient is not the authorized destination window.",
       };
     }
+    extras.validatedPointer = { x: ptr.x, y: ptr.y, hwnd: underHwnd, root: root || underHwnd };
   }
   if (win32 && typeof win32.getForegroundHwnd === "function" && expectedDestination && expectedDestination.hwnd) {
     const foreground = Number(win32.getForegroundHwnd() || 0);
-    if (foreground && foreground !== Number(expectedDestination.hwnd)) {
+    if (!foreground || foreground !== Number(expectedDestination.hwnd)) {
       return {
         ok: false,
-        error: "destination_window_mismatch",
-        reply: "Foreground window changed before input.",
+        error: foreground ? "destination_window_mismatch" : "missing_destination_evidence",
+        reply: "Foreground window changed or disappeared before input.",
       };
     }
   }
@@ -4758,7 +4853,38 @@ async function authorizeBoundDestination(expectedDestination, extras = {}) {
     instructionRevision: sessionManager && typeof sessionManager.currentRevision === "function" ? sessionManager.currentRevision() : null,
   });
   if (!auth.ok) return auth;
-  return { ok: true, ...current, reason: auth.reason };
+  return { ok: true, ...current, pointer: extras.validatedPointer || null, reason: auth.reason };
+}
+
+function bindExecutorDestination(destCheck, expectedDestination) {
+  if (!executor || typeof executor.setContext !== "function") return;
+  const windowId =
+    (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) ||
+    (destCheck && (destCheck.windowId || destCheck.hwnd)) ||
+    "";
+  executor.setContext({ windowId: windowId === "" ? "" : String(windowId) });
+}
+
+async function confirmPointerUnchanged(destCheck, expectedDestination) {
+  const validated = destCheck && destCheck.pointer;
+  if (!validated) {
+    return { ok: false, error: "pointer_recipient_unavailable", reply: "Validated pointer coordinates are unavailable." };
+  }
+  if (win32 && typeof win32.getCursorPos === "function") {
+    const now = win32.getCursorPos();
+    if (!now || now.x !== validated.x || now.y !== validated.y) {
+      return {
+        ok: false,
+        error: "pointer_moved",
+        reply: "Pointer moved after authorization; refused unbound coordinate fallback.",
+      };
+    }
+  }
+  return authorizeBoundDestination(expectedDestination, {
+    pointer: true,
+    x: validated.x,
+    y: validated.y,
+  });
 }
 
 async function revalidateInputDestination({
@@ -6464,21 +6590,45 @@ app.whenReady().then(async () => {
       return handleBridgeSelectTab({ query });
     },
     clickControl: async (query) => {
+      const fresh = await readFreshDestinationEvidence();
+      const expectedDestination = fresh && fresh.ok ? captureDestinationBinding(fresh.observation || fresh) : null;
       if (extensionBridge && extensionBridge.isConnected()) {
-        const extRes = await extensionBridge.request("dom.act", { action: "click", query }, 4000);
+        const extRes = await extensionBridge.request("dom.act", {
+          action: "click",
+          query,
+          tabId: expectedDestination && expectedDestination.tabId,
+          documentId: expectedDestination && expectedDestination.documentId,
+          url: expectedDestination && expectedDestination.documentId,
+        }, 4000);
         if (extRes && extRes.ok) return extRes;
       }
-      return dispatchUserCommand(`click ${query}`, { fromWorkflow: true });
+      return dispatchUserCommand(`click ${query}`, { fromWorkflow: true, expectedDestination });
     },
     focusControl: async (query) => {
+      const fresh = await readFreshDestinationEvidence();
+      const expectedDestination = fresh && fresh.ok ? captureDestinationBinding(fresh.observation || fresh) : null;
       if (extensionBridge && extensionBridge.isConnected()) {
-        const extRes = await extensionBridge.request("dom.act", { action: "focus", query }, 4000);
+        const extRes = await extensionBridge.request("dom.act", {
+          action: "focus",
+          query,
+          tabId: expectedDestination && expectedDestination.tabId,
+          documentId: expectedDestination && expectedDestination.documentId,
+          url: expectedDestination && expectedDestination.documentId,
+        }, 4000);
         if (extRes && extRes.ok) return extRes;
       }
-      return dispatchUserCommand(`click ${query}`, { fromWorkflow: true });
+      return dispatchUserCommand(`click ${query}`, { fromWorkflow: true, expectedDestination });
     },
-    sendCopy: () => dispatchUserCommand("copy", { fromWorkflow: true }),
-    sendPaste: () => dispatchUserCommand("paste", { fromWorkflow: true }),
+    sendCopy: async () => {
+      const fresh = await readFreshDestinationEvidence();
+      const expectedDestination = fresh && fresh.ok ? captureDestinationBinding(fresh.observation || fresh) : null;
+      return dispatchUserCommand("copy", { fromWorkflow: true, expectedDestination });
+    },
+    sendPaste: async () => {
+      const fresh = await readFreshDestinationEvidence();
+      const expectedDestination = fresh && fresh.ok ? captureDestinationBinding(fresh.observation || fresh) : null;
+      return dispatchUserCommand("paste", { fromWorkflow: true, expectedDestination });
+    },
   });
 
   perceptionEngine = new SemanticPerceptionEngine({

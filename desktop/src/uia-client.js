@@ -223,8 +223,11 @@ class UiaClient {
     return this.request("snapshot", payload, 3200);
   }
 
-  find({ query, role = "" }) {
-    return this.request("find", { query: String(query || ""), role: String(role || "") }, 1200);
+  find({ query, role = "", hwnd = 0, windowId = "" } = {}) {
+    const payload = { query: String(query || ""), role: String(role || "") };
+    if (hwnd) payload.targetHwnd = Number(hwnd);
+    if (windowId) payload.windowId = String(windowId);
+    return this.request("find", payload, 1200);
   }
 
   ocr({ jpegBase64, query = "", originX = 0, originY = 0, screenWidth = 0, screenHeight = 0 } = {}) {
