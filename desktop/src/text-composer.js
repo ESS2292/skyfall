@@ -72,6 +72,7 @@ class TextComposer {
     expectedApp = "",
     expectedHwnd = 0,
     expectedElementId = "",
+    expectedElementIds = null,
     expectedTabId = null,
     requireEditable = false,
     sensitive = false,
@@ -165,12 +166,25 @@ class TextComposer {
       };
     }
 
-    if (
-      expectedElementId &&
-      focusInfo.focus &&
-      focusInfo.focus.id &&
-      String(focusInfo.focus.id) !== String(expectedElementId)
-    ) {
+    const observedIds = focusInfo.focus
+      ? [focusInfo.focus.elementId, focusInfo.focus.automationId, focusInfo.focus.id]
+          .filter((value) => value !== undefined && value !== null && value !== "")
+          .map((value) => String(value))
+      : [];
+    const observedElementId = observedIds[0] || "";
+    const expectedIds = [
+      ...(Array.isArray(expectedElementIds) ? expectedElementIds : []),
+      ...(Array.isArray(expectedElementId) ? expectedElementId : expectedElementId ? [expectedElementId] : []),
+    ].map(String).filter(Boolean);
+    if (expectedIds.length && !observedIds.length) {
+      return {
+        ok: false,
+        verified: false,
+        error: "missing_destination_evidence",
+        reply: "Previously bound focused control is no longer observable.",
+      };
+    }
+    if (expectedIds.length && observedIds.length && !observedIds.some((id) => expectedIds.includes(id))) {
       return {
         ok: false,
         verified: false,
@@ -226,6 +240,7 @@ class TextComposer {
     expectedApp = "",
     expectedHwnd = 0,
     expectedElementId = "",
+    expectedElementIds = null,
     expectedTabId = null,
     requireEditable = true,
     allowSensitive = false,
@@ -243,6 +258,7 @@ class TextComposer {
       expectedApp,
       expectedHwnd,
       expectedElementId,
+      expectedElementIds,
       expectedTabId,
       requireEditable,
       sensitive: isSensitive,
@@ -262,8 +278,15 @@ class TextComposer {
     // Bind exact target window, app, tab, and control identity across all subsequent chunks!
     const boundHwnd = expectedHwnd || dest.hwnd || 0;
     const boundApp = expectedApp || dest.appName || "";
-    const boundElementId =
-      expectedElementId || (dest.focusedControl && dest.focusedControl.id) || "";
+    const destFocus = dest.focusedControl || {};
+    const boundElementIds = [
+      ...(Array.isArray(expectedElementIds) ? expectedElementIds : []),
+      ...(expectedElementId ? [expectedElementId] : []),
+      destFocus.elementId,
+      destFocus.automationId,
+      destFocus.id,
+    ].filter((value) => value !== undefined && value !== null && value !== "").map(String);
+    const boundElementId = boundElementIds[0] || "";
     const boundTabId = expectedTabId !== null && expectedTabId !== undefined ? expectedTabId : dest.tabId;
 
     const isStopped = () =>
@@ -342,12 +365,13 @@ class TextComposer {
       }
 
       // CRITICAL (Upgrade 18): Revalidate destination window, HWND, tab, field identity, editability,
-      // password status, and Privacy Shield BEFORE EVERY chunk (and mid-sequence on split long strings)!
-      if (idx > 0 || clearFirst) {
+      // password status, and Privacy Shield BEFORE EVERY chunk, including the first write.
+      {
         const chunkDest = await this.verifyDestination({
           expectedApp: boundApp,
           expectedHwnd: boundHwnd,
           expectedElementId: boundElementId,
+          expectedElementIds: boundElementIds,
           expectedTabId: boundTabId,
           requireEditable,
           sensitive: isSensitive,
@@ -481,7 +505,7 @@ class TextComposer {
           .setFocusedValue({
             text: updated,
             expectedHwnd: boundHwnd,
-            expectedId: boundElementId,
+            expectedId: (dest.focusedControl && dest.focusedControl.id) || boundElementId,
             selfPid: this.selfPid,
           })
           .catch(() => null);
@@ -512,7 +536,7 @@ class TextComposer {
           .setFocusedValue({
             text: replacement,
             expectedHwnd: boundHwnd,
-            expectedId: boundElementId,
+            expectedId: (dest.focusedControl && dest.focusedControl.id) || boundElementId,
             selfPid: this.selfPid,
           })
           .catch(() => null);

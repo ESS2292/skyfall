@@ -94,6 +94,8 @@ const {
 const {
   isDependentWrite,
   compareDestinationBinding,
+  authorizeDestinationEffect,
+  reconcileDestinationEvidence,
 } = require("./destination-binding");
 const {
   applyShowNumbers,
@@ -1491,26 +1493,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
       }
       const destCtx = expectedDestination || (sessionManager && sessionManager.state ? sessionManager.state.currentContext : null);
-      const destCheck = await revalidateInputDestination({
-        expectedApp: (destCtx && destCtx.appName) || "",
-        expectedHwnd: (destCtx && destCtx.hwnd) || 0,
-        expectedTabId: destCtx && destCtx.tabId !== undefined ? destCtx.tabId : null,
-      });
-      if (destCheck.ok && expectedDestination) {
-        const boundCheck = compareDestinationBinding(expectedDestination, {
-          appName: destCheck.appName,
-          hwnd: destCheck.hwnd,
-          windowTitle: destCheck.windowTitle,
-          pid: destCheck.pid,
-          tabId: destCheck.tabId,
-          documentId: destCheck.documentId,
-          focus: destCheck.focus,
-        });
-        if (!boundCheck.ok) {
-          sendBar({ type: "say", text: boundCheck.reply || "Stopped typing because the destination changed." });
-          return { ok: false, lane: "L0", error: boundCheck.error || "destination_changed", reply: boundCheck.reply };
-        }
-      }
+      const destCheck = await authorizeBoundDestination(expectedDestination || destCtx, { routeKind: "type_text" });
       if (!destCheck.ok) {
         sendBar({ type: "say", text: destCheck.reply || "Stopped typing because the destination changed." });
         return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
@@ -1520,9 +1503,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         text: route.text || "",
         allowSensitive: true,
         chunkSize: 24,
-        expectedApp: destCheck.appName || (destCtx && destCtx.appName) || "",
-        expectedHwnd: destCheck.hwnd || (destCtx && destCtx.hwnd) || 0,
-        expectedTabId: destCtx && destCtx.tabId !== undefined ? destCtx.tabId : null,
+        expectedApp: (expectedDestination && expectedDestination.appName) || destCheck.appName || "",
+        expectedHwnd: (expectedDestination && expectedDestination.hwnd) || destCheck.hwnd || 0,
+        expectedTabId: expectedDestination && expectedDestination.tabId !== undefined ? expectedDestination.tabId : destCheck.tabId,
+        expectedElementId: (expectedDestination && expectedDestination.elementId) || destCheck.elementId || "",
         shouldStop: () => Boolean(executor && executor.aborted),
       });
       const msg = compRes.ok
@@ -1575,6 +1559,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           return { ok: false, lane: "L0", error: "denied" };
         }
       }
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "compose_text" });
+      if (!destCheck.ok) {
+        sendBar({ type: "say", text: destCheck.reply || "Stopped composing because the destination changed." });
+        return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+      }
       const compRes = await ensureTextComposer().compose({
         mode: route.mode,
         text: route.text || "",
@@ -1582,6 +1571,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         replaceWith: route.replaceWith ?? "",
         clearFirst: Boolean(route.clearFirst),
         allowSensitive: Boolean(auth.requiresApproval),
+        expectedApp: (expectedDestination && expectedDestination.appName) || destCheck.appName || "",
+        expectedHwnd: (expectedDestination && expectedDestination.hwnd) || destCheck.hwnd || 0,
+        expectedTabId: expectedDestination && expectedDestination.tabId !== undefined ? expectedDestination.tabId : destCheck.tabId,
+        expectedElementId: (expectedDestination && expectedDestination.elementId) || destCheck.elementId || "",
         shouldStop: () => Boolean(executor && executor.aborted),
       });
       sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
@@ -1594,6 +1587,12 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         const msg = `${activeMode === "guide" ? "Guide Me" : "Preview"}: would ${route.kind === "key_hold" ? `hold ${route.key}` : `release ${route.key}`}`;
         sendBar({ type: "say", text: msg });
         return { ok: true, lane: "L0", reply: msg };
+      }
+      if (route.kind === "key_hold") {
+        const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "key_hold" });
+        if (!destCheck.ok) {
+          return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+        }
       }
       const verb = route.kind === "key_hold" ? `hold ${route.key}` : `release ${route.key}`;
       const res = await executor.executeOne({ cmd_id: `kh_${Date.now()}`, line: verb }, activeMode);
@@ -1788,13 +1787,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "mouse_local") {
-      if (expectedDestination) {
-        const snap = (await getUiaSnapshotFast(80).catch(() => null)) || {};
-        const current = (snap && snap.snapshot) || lastUiaSnapshot || {};
-        const destCheck = compareDestinationBinding(expectedDestination, current);
-        if (!destCheck.ok) {
-          return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
-        }
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "mouse_local", pointer: true });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
       const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
       if (activeMode === "guide" || activeMode === "dry-run") {
@@ -1883,13 +1878,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "chord") {
-      if (expectedDestination) {
-        const snap = (await getUiaSnapshotFast(80).catch(() => null)) || {};
-        const current = (snap && snap.snapshot) || lastUiaSnapshot || {};
-        const destCheck = compareDestinationBinding(expectedDestination, current);
-        if (!destCheck.ok) {
-          return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
-        }
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "chord" });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
       if (activeMode === "guide" || activeMode === "dry-run") {
         const modeWord = activeMode === "guide" ? "Guide Me" : "Preview";
@@ -1904,6 +1895,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "scroll") {
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: "scroll", pointer: true });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+      }
       const ptr = win32 ? win32.getCursorPos() : { x: 640, y: 360 };
       if (activeMode === "guide" || activeMode === "dry-run") {
         sendOverlay({ kind: "cursor", state: "working", x: ptr.x, y: ptr.y, ripple: true, label: "Scroll here" });
@@ -2152,6 +2147,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
 
     if (route.kind === "uia_point" || route.kind === "uia_click_named") {
+      const destCheck = await authorizeBoundDestination(expectedDestination, { routeKind: route.kind });
+      if (!destCheck.ok) {
+        return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
+      }
       // Pre-bound fast path: reuse the warm snapshot when provably valid; retry with a fresh walk on any miss.
       const warm = await getUiaSnapshotFast(1500);
       let preStateId = computeStateId(lastUiaSnapshot);
@@ -4594,6 +4593,104 @@ function handleBridgeAudit({ limit = 40 } = {}) {
   };
 }
 
+async function readFreshDestinationEvidence() {
+  const shield = getEffectiveShieldState();
+  if (shield && shield.shielded) {
+    return {
+      ok: false,
+      error: "privacy_shielded",
+      reply: `Blocked input while Privacy Shield is active (${shield.reason || "protected window"}).`,
+    };
+  }
+  let focusInfo = null;
+  if (uia && typeof uia.focused === "function") {
+    try {
+      focusInfo = await uia.focused({ selfPid: process.pid });
+    } catch {
+      focusInfo = null;
+    }
+  }
+  let snapshot = null;
+  if ((!focusInfo || !focusInfo.ok) && typeof refreshUiaSnapshotRaw === "function") {
+    snapshot = await refreshUiaSnapshotRaw().catch(() => null);
+  }
+  const live = focusInfo && focusInfo.ok ? focusInfo : snapshot && snapshot.ok ? snapshot : null;
+  if (!live) {
+    return {
+      ok: false,
+      error: "missing_destination_evidence",
+      reply: "Fresh destination evidence is unavailable; refused to authorize input from a stale snapshot.",
+    };
+  }
+  let extensionTab = null;
+  if (extensionBridge && extensionBridge.isConnected()) {
+    const tabsRes = await extensionBridge.request("tabs.list", { currentWindowOnly: true }, 1200).catch(() => null);
+    const active = tabsRes && tabsRes.ok && Array.isArray(tabsRes.tabs) ? tabsRes.tabs.find((t) => t.selected) : null;
+    if (active) {
+      extensionTab = {
+        tabId: active.id ?? active.tabId,
+        url: active.url || "",
+        activeTab: { id: active.id ?? active.tabId, url: active.url || "" },
+        appName: live.appName,
+        hwnd: live.hwnd,
+        pid: live.pid,
+      };
+    }
+  }
+  const reconciled = reconcileDestinationEvidence(live, extensionTab);
+  if (!reconciled.ok) {
+    return {
+      ok: false,
+      error: reconciled.error,
+      reply: "Destination observation is conflicting or incomplete.",
+    };
+  }
+  return {
+    ok: true,
+    ...reconciled.observation,
+    focus: live.focus || null,
+    observation: reconciled.observation,
+  };
+}
+
+async function authorizeBoundDestination(expectedDestination, extras = {}) {
+  if (executor && executor.aborted) {
+    return { ok: false, error: "cancelled", reply: "Dependent write stopped because the task was cancelled." };
+  }
+  const fresh = await readFreshDestinationEvidence();
+  if (!fresh.ok) return fresh;
+  if (extras.pointer && win32 && typeof win32.getCursorPos === "function" && typeof win32.windowFromPoint === "function") {
+    const ptr = win32.getCursorPos();
+    const under = win32.windowFromPoint(ptr.x, ptr.y);
+    const underHwnd = Number((under && (under.hwnd || under)) || 0);
+    if (expectedDestination && expectedDestination.hwnd && underHwnd && underHwnd !== Number(expectedDestination.hwnd)) {
+      const root = typeof win32.getRootHwnd === "function" ? Number(win32.getRootHwnd(underHwnd) || 0) : underHwnd;
+      if (root !== Number(expectedDestination.hwnd)) {
+        return {
+          ok: false,
+          error: "pointer_recipient_mismatch",
+          reply: "Pointer recipient is not the authorized destination window.",
+        };
+      }
+    }
+  }
+  const current = {
+    ...(fresh.observation || fresh),
+    focus: fresh.focus || null,
+    stale: false,
+    cached: false,
+  };
+  const auth = authorizeDestinationEffect(expectedDestination, current, {
+    cancelled: Boolean(executor && executor.aborted),
+    shielded: Boolean(getEffectiveShieldState().shielded),
+    requireFresh: true,
+    sessionGeneration: sessionManager && sessionManager.state ? sessionManager.state.generation : null,
+    instructionRevision: sessionManager && typeof sessionManager.currentRevision === "function" ? sessionManager.currentRevision() : null,
+  });
+  if (!auth.ok) return auth;
+  return { ok: true, ...current, reason: auth.reason };
+}
+
 async function revalidateInputDestination({
   expectedApp = "",
   expectedHwnd = 0,
@@ -4669,15 +4766,18 @@ async function revalidateInputDestination({
       };
     }
   }
+  const fresh = await readFreshDestinationEvidence();
+  if (!fresh.ok) return fresh;
   return {
     ok: true,
-    appName: focusInfo.appName || "",
-    windowTitle: focusInfo.windowTitle || "",
-    hwnd: Number(focusInfo.hwnd || 0),
-    pid: Number(focusInfo.pid || 0) || 0,
-    tabId: focusInfo.tabId,
-    documentId: focusInfo.url || focusInfo.documentId || "",
-    focus: focusInfo.focus || null,
+    appName: fresh.appName || focusInfo.appName || "",
+    windowTitle: fresh.windowTitle || focusInfo.windowTitle || "",
+    hwnd: Number(fresh.hwnd || focusInfo.hwnd || 0),
+    pid: Number(fresh.pid || focusInfo.pid || 0) || 0,
+    tabId: fresh.tabId,
+    documentId: fresh.documentId || "",
+    elementId: fresh.elementId || "",
+    focus: fresh.focus || focusInfo.focus || null,
   };
 }
 

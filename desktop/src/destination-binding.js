@@ -86,10 +86,15 @@ function normalizeDestinationObservation(state) {
   if (nestedUrl && topUrl && nestedUrl !== topUrl) {
     return { ok: false, error: "conflicting_document_identity", observation: null };
   }
-  const nestedElement = focus ? firstDefined(focus.elementId, focus.automationId) : undefined;
+  const nestedElement = focus ? firstDefined(focus.elementId, focus.automationId, focus.id) : undefined;
   const topElement = firstDefined(state.elementId);
   if (nestedElement && topElement && String(nestedElement) !== String(topElement)) {
-    return { ok: false, error: "conflicting_element_identity", observation: null };
+    const aliases = focus
+      ? [focus.elementId, focus.automationId, focus.id].filter((value) => value !== undefined && value !== null && value !== "").map(String)
+      : [];
+    if (!aliases.includes(String(topElement))) {
+      return { ok: false, error: "conflicting_element_identity", observation: null };
+    }
   }
   return {
     ok: true,
@@ -109,6 +114,56 @@ function normalizeDestinationObservation(state) {
       observationVersion: state.version ?? null,
     },
   };
+}
+
+function reconcileDestinationEvidence(...sources) {
+  const merged = {};
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue;
+    const normalized = normalizeDestinationObservation(source);
+    if (!normalized.ok) return normalized;
+    const obs = normalized.observation;
+    for (const [key, value] of Object.entries(obs)) {
+      if (value === undefined || value === null || value === "" || value === 0) continue;
+      if (merged[key] !== undefined && merged[key] !== null && merged[key] !== "" && merged[key] !== 0) {
+        if (String(merged[key]) !== String(value) && key !== "windowTitle" && key !== "appName" && key !== "editable" && key !== "isPassword") {
+          return { ok: false, error: "conflicting_destination_evidence", observation: null };
+        }
+      }
+      if (merged[key] === undefined || merged[key] === null || merged[key] === "" || merged[key] === 0) {
+        merged[key] = value;
+      }
+    }
+    if (obs.isPassword) merged.isPassword = true;
+  }
+  if (!merged.appName && !merged.hwnd) {
+    return { ok: false, error: "missing_destination_evidence", observation: null };
+  }
+  return { ok: true, observation: merged };
+}
+
+function authorizeDestinationEffect(bound, current, extras = {}) {
+  if (!current || typeof current !== "object") {
+    return {
+      ok: false,
+      error: "missing_destination_evidence",
+      reply: "Fresh destination evidence is unavailable; refused to authorize input from a stale snapshot.",
+    };
+  }
+  if (current.stale === true || (current.cached === true && extras.requireFresh !== false)) {
+    return {
+      ok: false,
+      error: "stale_destination_evidence",
+      reply: "Cached destination evidence cannot authorize a platform write.",
+    };
+  }
+  if (!bound) {
+    if (current.isPassword || (current.focus && current.focus.isPassword)) {
+      return { ok: false, error: "password_field_blocked", reply: "Blocked by Privacy Shield: focused control is a password field." };
+    }
+    return { ok: true, reason: "fresh_unbound_destination" };
+  }
+  return compareDestinationBinding(bound, current, extras);
 }
 
 function captureDestinationBinding(state, extras = {}) {
@@ -232,7 +287,10 @@ function compareDestinationBinding(bound, current, extras = {}) {
     if (!obs.elementId) {
       return { ok: false, error: "missing_destination_evidence", reply: "Previously bound focused control is no longer observable." };
     }
-    if (String(obs.elementId) !== String(bound.elementId)) {
+    const currentAliases = [obs.elementId, current.elementId, current.focus && current.focus.elementId, current.focus && current.focus.automationId, current.focus && current.focus.id]
+      .filter((value) => value !== undefined && value !== null && value !== "")
+      .map(String);
+    if (!currentAliases.includes(String(bound.elementId))) {
       return { ok: false, error: "destination_element_mismatch", reply: "Focused control changed before the dependent write." };
     }
   }
@@ -245,6 +303,8 @@ module.exports = {
   isDependentWrite,
   isDestinationEstablishing,
   normalizeDestinationObservation,
+  reconcileDestinationEvidence,
+  authorizeDestinationEffect,
   captureDestinationBinding,
   compareDestinationBinding,
 };
