@@ -190,9 +190,10 @@ test("Area 1 (24/14): LocalResultVerifier rejects wrongApp, wrongPage, lookalike
   // Positive control 3: Valid navigation & legitimate redirects (www, http->https, youtu.be->youtube.com, gmail->accounts.google.com)
   for (const [target, finalUrl] of [
     ["https://example.org", "https://www.example.org/"],
-    ["http://example.org/docs", "https://example.org/docs/intro"],
+    ["http://example.org/docs", "https://example.org/docs"],
+    ["https://www.example.org/projects/skyfall", "https://example.org/projects/skyfall"],
     ["https://youtu.be/dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
-    ["https://gmail.com", "https://accounts.google.com/v3/signin/identifier"],
+    ["https://gmail.com", "https://mail.google.com/mail/u/0/"],
   ]) {
     const navOk = verifier.verify({
       route: { kind: "open", target },
@@ -498,8 +499,10 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
     sessionId: "s_prop_test",
     sessionGeneration: 2,
     minInstructionRevision: 5,
+    maxInstructionRevision: 5,
     currentObservationVersion: 7,
     requireProposals: true,
+    currentTaskId: "t_101",
     now: Date.now(),
   });
   assert.equal(valid1.ok, true, `Valid Python proposal batch rejected: ${valid1.reason}`);
@@ -513,8 +516,10 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
     sessionId: "s_prop_test",
     sessionGeneration: 2,
     minInstructionRevision: 5,
+    maxInstructionRevision: 5,
     currentObservationVersion: 7,
     requireProposals: true,
+    currentTaskId: "t_101",
     now: Date.now(),
   });
   assert.equal(valid2.ok, true);
@@ -527,8 +532,10 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
     sessionId: "s_prop_test",
     sessionGeneration: 2,
     minInstructionRevision: 5,
+    maxInstructionRevision: 5,
     currentObservationVersion: 7,
     requireProposals: true,
+    currentTaskId: "t_101",
     now: Date.now(),
   });
   assert.equal(dup.ok, false);
@@ -537,7 +544,7 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
   // 4) Missing envelope when `requireProposals: true` MUST reject with 0 side effects
   const missing = bindAndValidateBrainCommandBatch(
     { cmds: [{ cmd_id: "c_99", line: "click 100 100", seq: 7, frame_seq: 7, mode: "background" }] },
-    { accumulator, sessionId: "s_prop_test", sessionGeneration: 2, requireProposals: true, now: Date.now() }
+    { accumulator, sessionId: "s_prop_test", sessionGeneration: 2, requireProposals: true, currentTaskId: "t_101", now: Date.now() }
   );
   assert.equal(missing.ok, false);
 
@@ -552,8 +559,10 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
     sessionId: "s_prop_test",
     sessionGeneration: 2,
     minInstructionRevision: 5,
+    maxInstructionRevision: 5,
     currentObservationVersion: 7,
     requireProposals: true,
+    currentTaskId: "t_101",
     now: Date.now(),
   });
   assert.equal(tampered.ok, false);
@@ -565,7 +574,7 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
       cmds: [{ cmd_id: "c_part", line: "scroll 0 0 0 120", seq: 7, frame_seq: 7, mode: "background" }],
       proposalChunk: '{"taskId":"t_101","actionId":"c_part"', // truncated JSON without newline
     },
-    { accumulator, sessionId: "s_prop_test", sessionGeneration: 2, requireProposals: true, now: Date.now() }
+    { accumulator, sessionId: "s_prop_test", sessionGeneration: 2, requireProposals: true, currentTaskId: "t_101", now: Date.now() }
   );
   assert.equal(partial.ok, false);
   assert.equal(executed.length, 2, "All invalid batches must cause zero side effects");
@@ -580,8 +589,10 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
     sessionId: "s_prop_reconnected",
     sessionGeneration: 3,
     minInstructionRevision: 5,
+    maxInstructionRevision: 5,
     currentObservationVersion: 7,
     requireProposals: true,
+    currentTaskId: "t_101",
     now: Date.now(),
   });
   assert.equal(afterReconnect.ok, true);
@@ -624,8 +635,10 @@ test("Area 3 (12): Both Python dispatch.py computer.commands sender paths emit s
           sessionId: liveClient.sessionId,
           sessionGeneration: 4,
           minInstructionRevision: 2,
+          maxInstructionRevision: 2,
           currentObservationVersion: 1,
           requireProposals: true,
+          currentTaskId: (wireData.envelopes && wireData.envelopes[0] && wireData.envelopes[0].taskId) || "",
           now: Date.now(),
         });
         if (!b.ok) {

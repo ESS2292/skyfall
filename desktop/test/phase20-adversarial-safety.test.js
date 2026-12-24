@@ -261,7 +261,7 @@ test("Upgrade 24 + Adversarial #13: LocalResultVerifier rejects unverified model
   const domOk = verifier.verify({
     domBefore: { url: "https://a.example/form", stateId: "1" },
     domAfter: { url: "https://a.example/success", stateId: "2" },
-    expected: { urlIncludes: "/success" },
+    expected: { urlIncludes: "https://a.example/success" },
   });
   assert.equal(domOk.verified, true);
   assert.equal(domOk.signal, "dom_state");
