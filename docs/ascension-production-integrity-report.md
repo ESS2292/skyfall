@@ -15,7 +15,7 @@ Corrective commits:
 - `7cee916` Phase 4 telemetry measurement
 - `b39a177` Phase 5 regression tests
 
-Final documentation HEAD: `7f12fabba4efc89f29df2f43892763de8b0df5b9`. Working tree was clean at the start of this pass.
+Final documentation HEAD: `6f2c89eacd4887fe1a40c8c5013f70a3959dc69e`. Working tree was clean at the start of this pass.
 
 ## 4. Root causes
 
