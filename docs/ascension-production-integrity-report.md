@@ -15,7 +15,7 @@ Corrective commits:
 - `7cee916` Phase 4 telemetry measurement
 - `b39a177` Phase 5 regression tests
 
-Final documentation HEAD: `6f2c89eacd4887fe1a40c8c5013f70a3959dc69e`. Working tree was clean at the start of this pass.
+Final documentation HEAD: `c7e02105fbaa52cf191f12c00d9d7263ad0514f6`. Working tree was clean at the start of this pass. The SHA-alignment commit that follows this sentence is the branch tip.
 
 ## 4. Root causes
 
