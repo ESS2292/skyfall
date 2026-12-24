@@ -22,6 +22,12 @@ const { LocalResultVerifier, redactActionSummary } = require("./safety-engine");
 const { resolveResourceLocks } = require("./task-queue");
 const { resolveOpenTarget } = require("./customer-intents");
 const { classifyFocusTarget } = require("./verified-actions");
+const {
+  isDependentWrite,
+  isDestinationEstablishing,
+  captureDestinationBinding,
+  compareDestinationBinding,
+} = require("./destination-binding");
 
 const PROPOSAL_CONTRACT_VERSION = "skyfall.proposal.v1";
 
@@ -1345,6 +1351,7 @@ class LocalMultiStepPlanner {
     }
 
     const stepResults = [];
+    let destinationBinding = null;
     let needsReplan = false;
     let replanReason = null;
     let replansUsed = 0;
@@ -1439,8 +1446,49 @@ class LocalMultiStepPlanner {
       }
       if (beforeState) session.updateObservation(beforeState);
 
+      if (destinationBinding && isDependentWrite(step.route)) {
+        const destCheck = compareDestinationBinding(destinationBinding, beforeState, {
+          cancelled: Boolean(token && token.cancelled),
+          sessionGeneration: session.state.generation,
+          instructionRevision: session.currentRevision(),
+        });
+        if (!destCheck.ok) {
+          session.completeAction({
+            actionId,
+            command: step.command,
+            lane: (step.route && step.route.lane) || "L0",
+            ok: false,
+            elapsedMs: 0,
+            verified: false,
+            verifyStatus: "failed",
+            verifySignal: destCheck.error,
+            verifyDetail: destCheck.reply || destCheck.error,
+          });
+          stepResults.push({
+            stepIndex: step.stepIndex,
+            command: redactActionSummary(step.command),
+            lane: (step.route && step.route.lane) || "L0",
+            ok: false,
+            verified: false,
+            verifyStatus: "failed",
+            error: destCheck.error,
+            reply: destCheck.reply,
+          });
+          return {
+            ok: false,
+            error: destCheck.error || "destination_changed",
+            destinationChanged: true,
+            stepsCompleted: stepResults.filter((r) => r.ok).length,
+            modelRequests: session.guard.modelRequestsUsed,
+            budget: session.guard.status(),
+            results: stepResults,
+            reply: destCheck.reply || "Stopped before writing because the destination changed.",
+          };
+        }
+      }
+
       const t0 = Date.now();
-      const res = await executeStep(step, { actionId, token, beforeState });
+      const res = await executeStep(step, { actionId, token, beforeState, destinationBinding });
       const elapsedMs = Date.now() - t0;
 
       // Charge any model/image usage incurred by nested execution at the point of consumption
@@ -1499,6 +1547,26 @@ class LocalMultiStepPlanner {
         return abortCancelled("cancelled_during_post_observation", stepResults);
       }
       if (afterState) session.updateObservation(afterState);
+
+      if (destinationBinding && isDependentWrite(step.route) && afterState) {
+        const postCheck = compareDestinationBinding(destinationBinding, afterState, {
+          cancelled: Boolean(token && token.cancelled),
+          sessionGeneration: session.state.generation,
+          instructionRevision: session.currentRevision(),
+        });
+        if (!postCheck.ok) {
+          return {
+            ok: false,
+            error: postCheck.error || "destination_changed",
+            destinationChanged: true,
+            stepsCompleted: stepResults.filter((r) => r.ok).length,
+            modelRequests: session.guard.modelRequestsUsed,
+            budget: session.guard.status(),
+            results: stepResults,
+            reply: postCheck.reply || "Destination changed during the dependent write.",
+          };
+        }
+      }
 
       // Connect LocalResultVerifier to verify the requested effect
       let verification;
@@ -1580,6 +1648,13 @@ class LocalMultiStepPlanner {
         elapsedMs,
         result: res,
       });
+
+      if (stepOk && verified && (isDestinationEstablishing(step.route) || isDestinationEstablishing(step.originalRoute))) {
+        destinationBinding = captureDestinationBinding(afterState || beforeState, {
+          sessionGeneration: session.state.generation,
+          instructionRevision: session.currentRevision(),
+        });
+      }
 
       if (stepOk && !verified && pendingQueue.length > 0 && typeof readState === "function") {
         replanReason = `Stopped before dependent step "${redactActionSummary(pendingQueue[0].command)}": prerequisite "${redactActionSummary(step.command)}" was ${verification.status} (not independently verified).`;
