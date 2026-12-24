@@ -49,6 +49,11 @@
   - Canonical URL rules preserve Gmail account/fragment and YouTube video-route identity (`urls.cjs` false positives now fail).
   - Smoke PASS requires request correlation plus matching task identity (`smoke-id.cjs` unrelated completions fail).
   - Benchmark overlay/settings commands use production `local-ui-commands.js`; telemetry no longer counts ordinary HTTP as model calls (`meter.cjs`).
+- [x] **Production integrity correction (`1a0a7b8` → current HEAD)**
+  - Restored `expectedDestination` through `handleBridgeDo` → `dispatchUserCommand` → `dispatchUserCommandCore`.
+  - Destination comparison now normalizes nested `activeTab` fields and fails closed when previously bound identity disappears.
+  - Exact YouTube URLs match; changed playlists and `/watch/other` routes fail; ordinary HTTPS is not a model call; five-byte Blobs measure 5 bytes.
+  - Evidence: `docs/ascension-production-integrity-report.md`.
 
 ---
 

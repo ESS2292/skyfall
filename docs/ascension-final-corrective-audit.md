@@ -9,6 +9,8 @@ Public `main` / `v3.2.0` were not modified. Nothing was pushed.
 
 Final HEAD is recorded after the local commits below. Working tree was clean at the start of this pass.
 
+A later independent check of `1a0a7b81c94d2b8133a43b5c401deb80ebeb77a6` found a dispatcher `ReferenceError` and remaining identity, URL, and telemetry defects. Those corrections are recorded in `docs/ascension-production-integrity-report.md`.
+
 ## 4. Root causes
 
 1. **Destination drift (Upgrades 14/24).** After a verified Calculator open, the planner re-read foreground state, observed Notepad, and still called the dispatch callback with `type hello`. Verification happened after dispatch.
