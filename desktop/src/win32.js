@@ -200,6 +200,19 @@ function createWin32Driver(koffiModule) {
   const keyHoldTimers = new Map(); // vkCode -> timer
   let heldMouseButton = null;
   let dragOrigin = null;
+  let heldRecoveryTimer = null;
+  let heldRecoveryAttempts = 0;
+  const MAX_RECOVERY_TICKS = 5;
+  const RECOVERY_INTERVAL_MS = 60;
+  let lastCleanupReport = {
+    ok: true,
+    status: "clean",
+    released: [],
+    alreadyReleased: [],
+    failed: [],
+    remaining: [],
+    retryAttempts: 0,
+  };
   let cursorSpeedMode = "fast"; // "fast" | "deliberate" | "instant"
   let lastAgentCursor = null; // { x, y, at } for distinguishing SKYF agent pointer motion from physical user takeover
   let activeInjectionCount = 0;
@@ -240,7 +253,45 @@ function createWin32Driver(koffiModule) {
     const combined = Buffer.concat(inputs);
     const sent = SendInput(inputs.length, combined, INPUT_SIZE);
     if (sent !== inputs.length) {
-      throw new Error("Windows UIPI blocked input to the target window (may be elevated/admin).");
+      const err = new Error("Windows UIPI blocked input to the target window (may be elevated/admin).");
+      err.sentCount = Number(sent) || 0;
+      throw err;
+    }
+    return sent;
+  }
+
+  function stopHeldRecovery() {
+    if (heldRecoveryTimer) {
+      clearTimeout(heldRecoveryTimer);
+      heldRecoveryTimer = null;
+    }
+    heldRecoveryAttempts = 0;
+  }
+
+  function scheduleHeldRecovery() {
+    if (!heldMouseButton && heldKeys.size === 0) {
+      stopHeldRecovery();
+      return;
+    }
+    if (heldRecoveryTimer || heldRecoveryAttempts >= MAX_RECOVERY_TICKS) {
+      return;
+    }
+    heldRecoveryTimer = setTimeout(() => {
+      heldRecoveryTimer = null;
+      if (!heldMouseButton && heldKeys.size === 0) {
+        heldRecoveryAttempts = 0;
+        return;
+      }
+      heldRecoveryAttempts += 1;
+      const res = releaseAll({ maxAttempts: 1, scheduleRecovery: false });
+      if (res.ok) {
+        heldRecoveryAttempts = 0;
+      } else if (heldRecoveryAttempts < MAX_RECOVERY_TICKS) {
+        scheduleHeldRecovery();
+      }
+    }, RECOVERY_INTERVAL_MS);
+    if (heldRecoveryTimer && typeof heldRecoveryTimer.unref === "function") {
+      heldRecoveryTimer.unref();
     }
   }
 
@@ -339,16 +390,23 @@ function createWin32Driver(koffiModule) {
     const { nx, ny } = toAbsCoords(ix, iy);
     const base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     lastAgentCursor = { x: ix, y: iy, at: Date.now() };
-    heldMouseButton = button;
+    const reps = Math.max(1, Math.min(3, count));
+    const events = [];
+    for (let i = 0; i < reps; i++) {
+      events.push(buildMouseInput(nx, ny, 0, base | downFlag));
+      events.push(buildMouseInput(nx, ny, 0, base | upFlag));
+    }
     try {
-      const events = [];
-      for (let i = 0; i < Math.max(1, Math.min(3, count)); i++) {
-        events.push(buildMouseInput(nx, ny, 0, base | downFlag));
-        events.push(buildMouseInput(nx, ny, 0, base | upFlag));
-      }
       sendRaw(events);
-    } finally {
       heldMouseButton = null;
+    } catch (err) {
+      const sentCount = err && typeof err.sentCount === "number" ? err.sentCount : 1;
+      if (sentCount % 2 === 1) {
+        heldMouseButton = button;
+        const rel = releaseAll();
+        err.cleanup = rel.cleanup || rel;
+      }
+      throw err;
     }
   }
 
@@ -390,17 +448,22 @@ function createWin32Driver(koffiModule) {
     const [downFlag, upFlag] = buttonFlags(button);
     const start = toAbsCoords(Math.round(x1), Math.round(y1));
     const base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    dragOrigin = { x: Math.round(x1), y: Math.round(y1) };
-    heldMouseButton = button;
     activeInjectionCount++;
     try {
       lastAgentCursor = { x: Math.round(x1), y: Math.round(y1), at: Date.now() };
       sendRaw([buildMouseInput(start.nx, start.ny, 0, base | downFlag)]);
+      dragOrigin = { x: Math.round(x1), y: Math.round(y1) };
+      heldMouseButton = button;
       for (let i = 1; i <= steps; i++) {
         if (shouldStop && shouldStop()) {
           // Abort safely: return pointer to dragOrigin and release button via releaseAll()
-          releaseAll();
-          return { ok: false, interrupted: true };
+          const rel = releaseAll();
+          return {
+            ok: false,
+            interrupted: true,
+            ...(rel.ok === false ? { error: "input_release_failed" } : {}),
+            cleanup: rel.cleanup || rel,
+          };
         }
         const t = i / steps;
         const cx = Math.round(x1 + (x2 - x1) * t);
@@ -416,16 +479,14 @@ function createWin32Driver(koffiModule) {
       heldMouseButton = null;
       dragOrigin = null;
       return { ok: true };
+    } catch (err) {
+      if (heldMouseButton || heldKeys.size > 0) {
+        const rel = releaseAll();
+        err.cleanup = rel.cleanup || rel;
+      }
+      throw err;
     } finally {
       activeInjectionCount = Math.max(0, activeInjectionCount - 1);
-      if (heldMouseButton) {
-        try {
-          const [, releaseFlag] = buttonFlags(heldMouseButton);
-          sendRaw([buildMouseInput(0, 0, 0, releaseFlag)]);
-        } catch {}
-      }
-      heldMouseButton = null;
-      dragOrigin = null;
     }
   }
 
@@ -485,19 +546,30 @@ function createWin32Driver(koffiModule) {
       }
       return VK[p];
     });
+    const events = [];
+    for (const code of codes) {
+      events.push(buildKeyInput(code, true, false));
+    }
+    for (let i = codes.length - 1; i >= 0; i--) {
+      events.push(buildKeyInput(codes[i], false, false));
+    }
     try {
-      const events = [];
-      for (const code of codes) {
-        events.push(buildKeyInput(code, true, false));
-        heldKeys.add(code);
-      }
-      for (let i = codes.length - 1; i >= 0; i--) {
-        events.push(buildKeyInput(codes[i], false, false));
-        heldKeys.delete(codes[i]);
-      }
       sendRaw(events);
     } catch (err) {
-      releaseAll();
+      const sentCount = err && typeof err.sentCount === "number" ? err.sentCount : 0;
+      if (sentCount > 0) {
+        const downCount = Math.min(codes.length, sentCount);
+        for (let i = 0; i < downCount; i++) {
+          heldKeys.add(codes[i]);
+        }
+        const upSent = Math.max(0, sentCount - codes.length);
+        for (let j = 0; j < upSent; j++) {
+          const releasedCode = codes[codes.length - 1 - j];
+          heldKeys.delete(releasedCode);
+        }
+        const rel = releaseAll();
+        err.cleanup = rel.cleanup || rel;
+      }
       throw err;
     }
   }
@@ -520,9 +592,7 @@ function createWin32Driver(koffiModule) {
     const t = setTimeout(() => {
       keyHoldTimers.delete(vkCode);
       if (heldKeys.has(vkCode)) {
-        try {
-          key(vkCode, false);
-        } catch {}
+        releaseKey(norm);
       }
     }, boundedMs);
     if (typeof t.unref === "function") t.unref();
@@ -530,11 +600,12 @@ function createWin32Driver(koffiModule) {
     return { ok: true, key: norm, vk: vkCode, maxHoldMs: boundedMs };
   }
 
-  function releaseKey(keyName) {
+  function releaseKey(keyName, opts = {}) {
     const norm = String(keyName || "").trim().toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(VK, norm)) {
       throw new Error(`Unknown key to release: ${keyName}`);
     }
+    const maxAttempts = Math.max(1, Math.min(5, Number(opts && opts.maxAttempts) || 2));
     const vkCode = VK[norm];
     if (keyHoldTimers.has(vkCode)) {
       clearTimeout(keyHoldTimers.get(vkCode));
@@ -543,10 +614,74 @@ function createWin32Driver(koffiModule) {
     // Only emit keyup for keys owned by Skyfall's held-key registry so cleanup
     // never releases unrelated physical input held by the user.
     const wasHeld = heldKeys.has(vkCode);
-    if (wasHeld) {
-      key(vkCode, false);
+    const label = `vk:${vkCode}`;
+    if (!wasHeld) {
+      const remainingNow = [
+        ...(heldMouseButton ? [`mouse:${heldMouseButton}`] : []),
+        ...[...heldKeys].map((k) => `vk:${k}`),
+      ];
+      return {
+        ok: true,
+        status: "already_released",
+        key: norm,
+        vk: vkCode,
+        released: false,
+        releasedInputs: [],
+        alreadyReleased: [label],
+        failed: [],
+        remaining: remainingNow,
+        retryAttempts: 0,
+      };
     }
-    return { ok: true, key: norm, vk: vkCode, released: wasHeld };
+
+    let retryAttempts = 0;
+    let succeeded = false;
+    let lastError = "";
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt > 1) retryAttempts += 1;
+      try {
+        sendRaw([buildKeyInput(vkCode, false, false)]);
+        heldKeys.delete(vkCode);
+        succeeded = true;
+        break;
+      } catch (err) {
+        lastError = String((err && err.message) || err || "release_failed");
+      }
+    }
+
+    const remaining = [
+      ...(heldMouseButton ? [`mouse:${heldMouseButton}`] : []),
+      ...[...heldKeys].map((k) => `vk:${k}`),
+    ];
+    if (!succeeded && opts.scheduleRecovery !== false) {
+      scheduleHeldRecovery();
+    } else if (remaining.length === 0) {
+      stopHeldRecovery();
+    }
+    const report = {
+      ok: succeeded,
+      status: succeeded ? "released" : "failed",
+      ...(succeeded ? {} : { error: "input_release_failed", detail: lastError }),
+      key: norm,
+      vk: vkCode,
+      released: succeeded,
+      releasedInputs: succeeded ? [label] : [],
+      alreadyReleased: [],
+      failed: succeeded ? [] : [label],
+      remaining,
+      retryAttempts,
+    };
+    lastCleanupReport = {
+      ok: report.ok,
+      status: report.status,
+      released: report.releasedInputs,
+      alreadyReleased: report.alreadyReleased,
+      failed: report.failed,
+      remaining: report.remaining,
+      retryAttempts: report.retryAttempts,
+      ...(report.error ? { error: report.error } : {}),
+    };
+    return report;
   }
 
   async function typeText(text, { charDelayMs = 16, shouldStop = null } = {}) {
@@ -559,8 +694,15 @@ function createWin32Driver(koffiModule) {
     try {
       for (let i = 0; i < str.length; i++) {
         if (shouldStop && shouldStop()) {
-          releaseAll();
-          return { ok: false, interrupted: true, insertedChars, insertedText };
+          const rel = releaseAll();
+          return {
+            ok: false,
+            interrupted: true,
+            ...(rel.ok === false ? { error: "input_release_failed" } : {}),
+            cleanup: rel.cleanup || rel,
+            insertedChars,
+            insertedText,
+          };
         }
         const hi = str.charCodeAt(i);
         if (hi === 10) {
@@ -600,7 +742,8 @@ function createWin32Driver(koffiModule) {
       }
       return { ok: true, interrupted: false, insertedChars, insertedText };
     } catch (err) {
-      releaseAll();
+      const rel = releaseAll();
+      err.cleanup = rel.cleanup || rel;
       throw err;
     } finally {
       activeInjectionCount = Math.max(0, activeInjectionCount - 1);
@@ -608,35 +751,108 @@ function createWin32Driver(koffiModule) {
   }
 
   function releaseAll() {
+    const opts = arguments[0] && typeof arguments[0] === "object" ? arguments[0] : {};
+    const maxAttempts = Math.max(1, Math.min(5, Number(opts.maxAttempts) || 2));
     unpinCursor();
-    for (const timer of keyHoldTimers.values()) {
-      clearTimeout(timer);
+    if (typeof clearTimeout === "function") {
+      for (const timer of keyHoldTimers.values()) {
+        clearTimeout(timer);
+      }
     }
     keyHoldTimers.clear();
+
     const released = [];
+    const alreadyReleased = [];
+    const failed = [];
+    let retryAttempts = 0;
+
     if (heldMouseButton) {
-      try {
-        const [, upFlag] = buttonFlags(heldMouseButton);
-        if (dragOrigin) {
-          // Drag back to press origin before releasing on abort (freefall safety rule).
-          const orig = toAbsCoords(dragOrigin.x, dragOrigin.y);
-          const base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-          sendRaw([buildMouseInput(orig.nx, orig.ny, 0, base), buildMouseInput(orig.nx, orig.ny, 0, base | upFlag)]);
-        } else {
-          sendRaw([buildMouseInput(0, 0, 0, upFlag)]);
-        }
-        released.push(`mouse:${heldMouseButton}`);
-      } catch {}
-      heldMouseButton = null;
-      dragOrigin = null;
+      const btnName = heldMouseButton;
+      const mouseLabel = `mouse:${btnName}`;
+      const [, upFlag] = buttonFlags(btnName);
+      let mouseReleased = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (attempt > 1) retryAttempts += 1;
+        try {
+          if (attempt === 1 && dragOrigin && typeof toAbsCoords === "function") {
+            // Drag back to press origin before releasing on abort (freefall safety rule).
+            const orig = toAbsCoords(dragOrigin.x, dragOrigin.y);
+            const base = 0x0001 | 0x8000 | 0x4000;
+            sendRaw([buildMouseInput(orig.nx, orig.ny, 0, base), buildMouseInput(orig.nx, orig.ny, 0, base | upFlag)]);
+          } else {
+            sendRaw([buildMouseInput(0, 0, 0, upFlag)]);
+          }
+          mouseReleased = true;
+          break;
+        } catch {}
+      }
+      if (mouseReleased) {
+        released.push(mouseLabel);
+        heldMouseButton = null;
+        dragOrigin = null;
+      } else {
+        failed.push(mouseLabel);
+      }
     }
+
     for (const vk of [...heldKeys]) {
-      try {
-        sendRaw([buildKeyInput(vk, false, false)]);
-        released.push(`vk:${vk}`);
-      } catch {}
-      heldKeys.delete(vk);
+      const keyLabel = `vk:${vk}`;
+      let keyReleased = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (attempt > 1) retryAttempts += 1;
+        try {
+          sendRaw([buildKeyInput(vk, false, false)]);
+          keyReleased = true;
+          break;
+        } catch {}
+      }
+      if (keyReleased) {
+        heldKeys.delete(vk);
+        released.push(keyLabel);
+      } else {
+        failed.push(keyLabel);
+      }
     }
+
+    const remaining = [
+      ...(heldMouseButton ? [`mouse:${heldMouseButton}`] : []),
+      ...[...heldKeys].map((k) => `vk:${k}`),
+    ];
+    const ok = remaining.length === 0 && failed.length === 0;
+    const status = !ok
+      ? released.length > 0
+        ? "partial_failure"
+        : "failed"
+      : released.length > 0
+        ? "released"
+        : "clean";
+    const cleanup = {
+      ok,
+      status,
+      ...(ok ? {} : { error: "input_release_failed" }),
+      released: [...released],
+      alreadyReleased,
+      failed,
+      remaining,
+      retryAttempts,
+    };
+    if (typeof lastCleanupReport !== "undefined") {
+      lastCleanupReport = cleanup;
+    }
+    if (!ok && opts.scheduleRecovery !== false && typeof scheduleHeldRecovery === "function") {
+      scheduleHeldRecovery();
+    } else if (ok && typeof stopHeldRecovery === "function") {
+      stopHeldRecovery();
+    }
+    Object.defineProperties(released, {
+      ok: { value: ok, enumerable: false, configurable: true },
+      status: { value: status, enumerable: false, configurable: true },
+      alreadyReleased: { value: alreadyReleased, enumerable: false, configurable: true },
+      failed: { value: failed, enumerable: false, configurable: true },
+      remaining: { value: remaining, enumerable: false, configurable: true },
+      retryAttempts: { value: retryAttempts, enumerable: false, configurable: true },
+      cleanup: { value: cleanup, enumerable: false, configurable: true },
+    });
     return released;
   }
 
@@ -774,6 +990,18 @@ function createWin32Driver(koffiModule) {
     pressChord,
     typeText,
     releaseAll,
+    releaseAllDetailed: (opts) => {
+      const r = releaseAll(opts);
+      return r.cleanup;
+    },
+    cleanupStatus: () => ({
+      ...lastCleanupReport,
+      remaining: [
+        ...(heldMouseButton ? [`mouse:${heldMouseButton}`] : []),
+        ...[...heldKeys].map((k) => `vk:${k}`),
+      ],
+    }),
+    stopHeldRecovery,
     isKeyDown,
     isEscapeDown,
     isAnyUserKeyDown,

@@ -169,8 +169,30 @@ class CommandExecutor {
 
   abort() {
     this.aborted = true;
-    if (this.win32) return this.win32.releaseAll();
-    return [];
+    if (this.win32 && typeof this.win32.releaseAll === "function") {
+      return this.win32.releaseAll();
+    }
+    const unavailable = [];
+    const cleanup = {
+      ok: false,
+      status: "adapter_unavailable",
+      error: "win32_unavailable",
+      released: [],
+      alreadyReleased: [],
+      failed: [],
+      remaining: [],
+      retryAttempts: 0,
+    };
+    Object.defineProperties(unavailable, {
+      ok: { value: false, enumerable: false, configurable: true },
+      status: { value: "adapter_unavailable", enumerable: false, configurable: true },
+      alreadyReleased: { value: [], enumerable: false, configurable: true },
+      failed: { value: [], enumerable: false, configurable: true },
+      remaining: { value: [], enumerable: false, configurable: true },
+      retryAttempts: { value: 0, enumerable: false, configurable: true },
+      cleanup: { value: cleanup, enumerable: false, configurable: true },
+    });
+    return unavailable;
   }
 
   resetAbort() {
@@ -249,24 +271,41 @@ class CommandExecutor {
     // 4) Live execution (`background` or `drive`)
     try {
       const out = await this._executeLive(cmd, verb, tokens, mode);
-      if (this.aborted && this.win32) {
+      if (this.aborted && this.win32 && typeof this.win32.releaseAll === "function") {
+        let rel = null;
         try {
-          this.win32.releaseAll();
+          rel = this.win32.releaseAll();
         } catch {}
+        if (rel && rel.ok === false) {
+          return {
+            ...out,
+            ok: false,
+            error: "input_release_failed",
+            cleanup: rel.cleanup || null,
+          };
+        }
       }
       return out;
     } catch (err) {
       // Upgrade 17 invariant: guarantee held keys and mouse buttons are released on failure.
-      if (this.win32) {
-        try {
-          this.win32.releaseAll();
-        } catch {}
+      let cleanup = (err && err.cleanup) || null;
+      if (this.win32 && typeof this.win32.releaseAll === "function") {
+        const needsRetry =
+          !cleanup ||
+          (typeof this.win32.heldNames === "function" && this.win32.heldNames().length > 0);
+        if (needsRetry) {
+          try {
+            const rel = this.win32.releaseAll();
+            cleanup = (rel && rel.cleanup) || cleanup;
+          } catch {}
+        }
       }
       return {
         cmd_id: cmd.cmd_id,
         ok: false,
         at: this.clockNow(),
         error: String(err && err.message ? err.message : "execution_failed"),
+        ...(cleanup ? { cleanup, releaseFailed: cleanup.ok === false } : {}),
       };
     }
   }
@@ -581,8 +620,14 @@ class CommandExecutor {
         button: "left",
         shouldStop: () => this.aborted,
       });
-      if (dragRes && dragRes.interrupted) {
-        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "aborted" };
+      if (dragRes && (dragRes.interrupted || dragRes.ok === false)) {
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: false,
+          at: this.clockNow(),
+          error: dragRes.error || "aborted",
+          ...(dragRes.cleanup ? { cleanup: dragRes.cleanup } : {}),
+        };
       }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
@@ -668,6 +713,7 @@ class CommandExecutor {
             ok: false,
             at: this.clockNow(),
             error: typed.error || "interrupted",
+            ...(typed.cleanup ? { cleanup: typed.cleanup } : {}),
             observed: { via: "hid-events", insertedChars },
           };
         }
@@ -692,13 +738,68 @@ class CommandExecutor {
 
     if (verb === "release" || verb === "keyup") {
       const keyName = tokens[1] ? tokens[1].value.toLowerCase() : "all";
-      if (!this.win32) return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "noop" } };
-      if (!keyName || keyName === "all") {
-        this.win32.releaseAll();
-      } else if (typeof this.win32.releaseKey === "function") {
-        this.win32.releaseKey(keyName);
+      if (!this.win32) {
+        const cleanup = {
+          ok: false,
+          status: "adapter_unavailable",
+          error: "win32_unavailable",
+          released: [],
+          alreadyReleased: [],
+          failed: [],
+          remaining: [],
+          retryAttempts: 0,
+        };
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: false,
+          at: this.clockNow(),
+          error: "win32_unavailable",
+          cleanup,
+        };
       }
-      return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
+      if (!keyName || keyName === "all") {
+        if (typeof this.win32.releaseAll !== "function") {
+          return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "win32_unavailable" };
+        }
+        const rel = this.win32.releaseAll();
+        const cleanup = (rel && rel.cleanup) || null;
+        if (rel && rel.ok === false) {
+          return {
+            cmd_id: cmd.cmd_id,
+            ok: false,
+            at: this.clockNow(),
+            error: "input_release_failed",
+            cleanup,
+          };
+        }
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: true,
+          at: this.clockNow(),
+          ...(cleanup ? { cleanup } : {}),
+          observed: { via: "hid-events" },
+        };
+      }
+      if (typeof this.win32.releaseKey !== "function") {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "win32_unavailable" };
+      }
+      const rel = this.win32.releaseKey(keyName);
+      if (!rel || rel.ok === false) {
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: false,
+          at: this.clockNow(),
+          error: (rel && rel.error) || "input_release_failed",
+          cleanup: rel || null,
+        };
+      }
+      return {
+        cmd_id: cmd.cmd_id,
+        ok: true,
+        at: this.clockNow(),
+        cleanup: rel,
+        observed: { via: "hid-events" },
+      };
     }
 
     if (verb === "press") {

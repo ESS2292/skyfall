@@ -199,6 +199,11 @@ function desktopHarness(t) {
       batch: handleBridgeBatch, metrics, workflows, stop: triggerHardStop,
       attachBrain: (client) => { brain = client; },
       attachUpdater: (u) => { updater = u; },
+      setSnapshotOk: (ok) => {
+        uia.snapshot = async () => ok
+          ? ({ ok: true, hwnd: 12, windowTitle: state.title, elements: [] })
+          : ({ ok: false, hwnd: 0, windowTitle: "", elements: [] });
+      },
     });
   `, sandbox, { filename });
   return state;
@@ -299,8 +304,10 @@ test("A stop during playback lookup cancels the pending open", async t => {
 test("Local commands leave no task listeners behind and completed Turbo tasks get the right receipt", async t => {
   const desktop = desktopHarness(t);
   desktop.title = "Home";
+  let sendTextCalls = 0;
   const client = Object.assign(new EventEmitter(), {
     verified: true, sendClientState() {}, sendText() {
+      sendTextCalls += 1;
       queueMicrotask(() => this.emit("msg:task.updated", { state: "done", turboIntent: true }));
       return true;
     },
@@ -310,6 +317,15 @@ test("Local commands leave no task listeners behind and completed Turbo tasks ge
   assert.equal(client.listenerCount("msg:task.updated"), 0);
   const task = await desktop.do({ command: "a bit of a scroll toward the bottom" });
   assert.equal(task.ok, true);
+  assert.equal(sendTextCalls, 1);
   assert.match(task.receipt, /^Turbo · \d+ ms · main AI not needed$/);
+  assert.equal(client.listenerCount("msg:task.updated"), 0);
+
+  // Fail-closed check: when genuine destination evidence is unavailable, refuse without dispatching or leaking listeners
+  desktop.setSnapshotOk(false);
+  const refused = await desktop.do({ command: "a bit of a scroll toward the bottom" });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error, "missing_destination_evidence");
+  assert.equal(sendTextCalls, 1, "Must not dispatch Turbo task when destination evidence is unavailable");
   assert.equal(client.listenerCount("msg:task.updated"), 0);
 });

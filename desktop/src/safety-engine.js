@@ -624,6 +624,18 @@ class CancellationController {
     }
     const cancelledQueued = typeof cancelQueue === "function" ? cancelQueue() : 0;
     const releasedInputs = typeof abortExecutor === "function" ? abortExecutor() : [];
+    const cleanup = (releasedInputs && releasedInputs.cleanup) || {
+      ok: !(releasedInputs && releasedInputs.ok === false),
+      status:
+        (releasedInputs && releasedInputs.status) ||
+        (Array.isArray(releasedInputs) && releasedInputs.length > 0 ? "released" : "clean"),
+      released: Array.isArray(releasedInputs) ? [...releasedInputs] : [],
+      alreadyReleased: (releasedInputs && releasedInputs.alreadyReleased) || [],
+      failed: (releasedInputs && releasedInputs.failed) || [],
+      remaining: (releasedInputs && releasedInputs.remaining) || [],
+      retryAttempts: (releasedInputs && releasedInputs.retryAttempts) || 0,
+    };
+    const releaseOk = cleanup.ok !== false;
     const invalidatedStreams = typeof invalidateStreams === "function" ? invalidateStreams(reason) : 0;
     const cancelledSessionPending = typeof cancelSession === "function" ? cancelSession(reason) : 0;
 
@@ -637,6 +649,8 @@ class CancellationController {
       abortedRetries,
       cancelledQueued,
       releasedInputs,
+      releaseOk,
+      cleanup,
       invalidatedStreams,
       cancelledSessionPending,
     };

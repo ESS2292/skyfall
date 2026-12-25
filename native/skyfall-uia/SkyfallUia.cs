@@ -27,6 +27,9 @@ namespace SkyfallUia
         internal static extern int GetWindowThreadProcessId(IntPtr hWnd, out int processId);
 
         [DllImport("user32.dll")]
+        internal static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         internal static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -34,6 +37,15 @@ namespace SkyfallUia
 
         [DllImport("user32.dll")]
         internal static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        internal static extern bool IsZoomed(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        internal static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
 
         [DllImport("user32.dll")]
         internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
@@ -183,6 +195,17 @@ namespace SkyfallUia
             public int Top;
             public int Right;
             public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct WINDOWPLACEMENT
+        {
+            public int length;
+            public int flags;
+            public int showCmd;
+            public POINT ptMinPosition;
+            public POINT ptMaxPosition;
+            public RECT rcNormalPosition;
         }
     }
 
@@ -538,6 +561,10 @@ namespace SkyfallUia
                             case "windows":
                                 resp = HandleWindows(req);
                                 break;
+                            case "window_state":
+                            case "windowState":
+                                resp = HandleWindowState(req);
+                                break;
                             case "focus_app":
                                 resp = HandleFocusApp(req);
                                 break;
@@ -549,6 +576,10 @@ namespace SkyfallUia
                                 break;
                             case "maximize_window":
                                 resp = HandleMaximizeWindow(req);
+                                break;
+                            case "restore_window":
+                            case "restoreWindow":
+                                resp = HandleRestoreWindow(req);
                                 break;
                             case "move_window":
                                 resp = HandleMoveWindow(req);
@@ -827,14 +858,153 @@ namespace SkyfallUia
             return false;
         }
 
+        private static bool DetectOwnedModalDialog(IntPtr targetHwnd, int targetPid)
+        {
+            if (targetHwnd == IntPtr.Zero || targetPid <= 0) return false;
+            try
+            {
+                const uint GW_OWNER = 4;
+                const uint GW_ENABLEDPOPUP = 6;
+                IntPtr popup = NativeWin32.GetWindow(targetHwnd, GW_ENABLEDPOPUP);
+                if (popup != IntPtr.Zero && popup != targetHwnd && NativeWin32.IsWindowVisible(popup))
+                {
+                    return true;
+                }
+                if (!NativeWin32.IsWindowEnabled(targetHwnd))
+                {
+                    bool foundOwned = false;
+                    NativeWin32.EnumWindows((h, _) =>
+                    {
+                        if (h == targetHwnd || !NativeWin32.IsWindowVisible(h)) return true;
+                        int pid;
+                        NativeWin32.GetWindowThreadProcessId(h, out pid);
+                        if (pid != targetPid) return true;
+                        IntPtr owner = NativeWin32.GetWindow(h, GW_OWNER);
+                        string cls = WindowClassName(h);
+                        if (owner == targetHwnd || cls == "#32770")
+                        {
+                            foundOwned = true;
+                            return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                    if (foundOwned) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static Dictionary<string, object> HandleWindowState(Dictionary<string, object> req)
+        {
+            long rawHwnd = GetLong(req, "hwnd", 0);
+            int expectedPid = GetInt(req, "expectedPid", 0);
+            string expectedWindowId = GetString(req, "expectedWindowId");
+            if (rawHwnd <= 0)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "querySucceeded", false },
+                    { "error", "invalid_hwnd" }
+                };
+            }
+            IntPtr hWnd = new IntPtr(rawHwnd);
+            IntPtr fgHwnd = NativeWin32.GetForegroundWindow();
+            bool exists = NativeWin32.IsWindow(hWnd);
+            if (!exists)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "querySucceeded", true },
+                    { "hwnd", rawHwnd },
+                    { "exists", false },
+                    { "visible", false },
+                    { "minimized", false },
+                    { "maximized", false },
+                    { "restored", false },
+                    { "normal", false },
+                    { "state", "closed" },
+                    { "pid", 0 },
+                    { "handleReused", false },
+                    { "hasModalDialog", false },
+                    { "foregroundHwnd", fgHwnd.ToInt64() }
+                };
+            }
+
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
+            if (pid <= 0)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "querySucceeded", false },
+                    { "hwnd", rawHwnd },
+                    { "error", "pid_lookup_failed" }
+                };
+            }
+
+            string procName;
+            string winId = ProcessIdentity(pid, hWnd, out procName);
+            string title = WindowTitle(hWnd);
+            bool visible = NativeWin32.IsWindowVisible(hWnd);
+            bool iconic = NativeWin32.IsIconic(hWnd);
+            bool zoomed = NativeWin32.IsZoomed(hWnd);
+            var wp = new NativeWin32.WINDOWPLACEMENT();
+            wp.length = Marshal.SizeOf(typeof(NativeWin32.WINDOWPLACEMENT));
+            bool placementOk = NativeWin32.GetWindowPlacement(hWnd, ref wp);
+            int showCmd = placementOk ? wp.showCmd : (iconic ? 2 : (zoomed ? 3 : 1));
+            bool isMinimized = iconic || (placementOk && wp.showCmd == 2);
+            bool isMaximized = !isMinimized && (zoomed || (placementOk && wp.showCmd == 3));
+            bool isRestored = visible && !isMinimized && !isMaximized;
+
+            NativeWin32.RECT r = new NativeWin32.RECT();
+            bool rectOk = NativeWin32.GetWindowRect(hWnd, out r);
+            int rw = rectOk ? (r.Right - r.Left) : 0;
+            int rh = rectOk ? (r.Bottom - r.Top) : 0;
+
+            bool pidMismatch = expectedPid > 0 && pid != expectedPid;
+            bool winIdMismatch = !string.IsNullOrEmpty(expectedWindowId) && !string.Equals(expectedWindowId, winId, StringComparison.Ordinal);
+            bool handleReused = pidMismatch || winIdMismatch;
+            bool hasModal = visible && !handleReused && DetectOwnedModalDialog(hWnd, pid);
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "querySucceeded", true },
+                { "hwnd", rawHwnd },
+                { "exists", true },
+                { "visible", visible },
+                { "pid", pid },
+                { "appName", procName ?? "" },
+                { "title", title ?? "" },
+                { "windowId", winId },
+                { "foreground", hWnd == fgHwnd },
+                { "foregroundHwnd", fgHwnd.ToInt64() },
+                { "minimized", isMinimized },
+                { "maximized", isMaximized },
+                { "restored", isRestored },
+                { "normal", isRestored },
+                { "showCmd", showCmd },
+                { "state", !visible ? "hidden" : (isMinimized ? "minimized" : (isMaximized ? "maximized" : "normal")) },
+                { "handleReused", handleReused },
+                { "hasModalDialog", hasModal },
+                { "rect", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "w", rw }, { "h", rh } } }
+            };
+        }
+
         private static Dictionary<string, object> HandleWindows(Dictionary<string, object> req)
         {
             int selfPid = GetInt(req, "selfPid", 0);
             bool includeMinimized = GetBool(req, "includeMinimized", false);
+            int maxWindows = Math.Max(16, Math.Min(256, GetInt(req, "maxWindows", 64)));
             IntPtr fgHwnd = NativeWin32.GetForegroundWindow();
             var list = new List<Dictionary<string, object>>();
             var seenPids = new HashSet<int>();
-            NativeWin32.EnumWindows((hWnd, _) =>
+            bool truncated = false;
+            bool enumOk = NativeWin32.EnumWindows((hWnd, _) =>
             {
                 if (!NativeWin32.IsWindowVisible(hWnd)) return true;
                 bool iconic = NativeWin32.IsIconic(hWnd);
@@ -860,6 +1030,21 @@ namespace SkyfallUia
                 if (string.IsNullOrEmpty(procName)) return true;
                 if (IsGhostShellWindow(hWnd, procName, title)) return true;
 
+                if (list.Count >= maxWindows)
+                {
+                    truncated = true;
+                    return false;
+                }
+
+                bool zoomed = !iconic && NativeWin32.IsZoomed(hWnd);
+                var wp = new NativeWin32.WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(NativeWin32.WINDOWPLACEMENT));
+                bool placementOk = NativeWin32.GetWindowPlacement(hWnd, ref wp);
+                int showCmd = placementOk ? wp.showCmd : (iconic ? 2 : (zoomed ? 3 : 1));
+                bool isMinimized = iconic || (placementOk && wp.showCmd == 2);
+                bool isMaximized = !isMinimized && (zoomed || (placementOk && wp.showCmd == 3));
+                bool isRestored = !isMinimized && !isMaximized;
+
                 list.Add(new Dictionary<string, object>
                 {
                     { "hwnd", hWnd.ToInt64() },
@@ -868,14 +1053,39 @@ namespace SkyfallUia
                     { "title", title },
                     { "windowId", winId },
                     { "foreground", hWnd == fgHwnd },
-                    { "minimized", iconic },
+                    { "minimized", isMinimized },
+                    { "maximized", isMaximized },
+                    { "restored", isRestored },
+                    { "normal", isRestored },
+                    { "showCmd", showCmd },
+                    { "state", isMinimized ? "minimized" : (isMaximized ? "maximized" : "normal") },
+                    { "querySucceeded", true },
                     { "rect", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "w", w }, { "h", h } } }
                 });
                 seenPids.Add(pid);
-                return list.Count < 48;
+                return true;
             }, IntPtr.Zero);
 
-            return new Dictionary<string, object> { { "ok", true }, { "foregroundHwnd", fgHwnd.ToInt64() }, { "windows", list } };
+            if (!enumOk && !truncated)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "querySucceeded", false },
+                    { "error", "enum_windows_failed" },
+                    { "windows", new List<Dictionary<string, object>>() }
+                };
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "querySucceeded", true },
+                { "truncated", truncated },
+                { "complete", !truncated },
+                { "foregroundHwnd", fgHwnd.ToInt64() },
+                { "windows", list }
+            };
         }
 
         private static bool ForceForegroundWindow(IntPtr targetHwnd)
@@ -2665,6 +2875,41 @@ namespace SkyfallUia
             {
                 { "ok", true },
                 { "hwnd", rawHwnd },
+                { "pid", pid },
+                { "appName", appName },
+                { "title", title }
+            };
+        }
+
+        private static Dictionary<string, object> HandleRestoreWindow(Dictionary<string, object> req)
+        {
+            long rawHwnd = GetLong(req, "hwnd", 0);
+            int selfPid = GetInt(req, "selfPid", 0);
+            if (rawHwnd <= 0)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "invalid_hwnd" } };
+            }
+            IntPtr hwnd = new IntPtr(rawHwnd);
+            if (!NativeWin32.IsWindow(hwnd))
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "window_not_found" } };
+            }
+            int pid;
+            NativeWin32.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid <= 0 || pid == selfPid)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", "cannot_restore_self" } };
+            }
+            string appName;
+            ProcessIdentity(pid, hwnd, out appName);
+            string title = WindowTitle(hwnd);
+            NativeWin32.ShowWindow(hwnd, 9 /* SW_RESTORE */);
+            ForceForegroundWindow(hwnd);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "hwnd", rawHwnd },
+                { "pid", pid },
                 { "appName", appName },
                 { "title", title }
             };

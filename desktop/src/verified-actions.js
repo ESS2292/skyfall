@@ -1352,8 +1352,296 @@ async function executeVerifiedOpen(
   };
 }
 
+function isTimeoutError(err) {
+  const msg = String((err && err.message) || err || "");
+  return /timed?\s*out|timeout/i.test(msg);
+}
+
+function isRectOnTargetDisplay(rect, display, destRect = null) {
+  if (!rect || typeof rect !== "object" || !(Number(rect.w) > 0) || !(Number(rect.h) > 0)) {
+    return false;
+  }
+  if (!display || typeof display !== "object") {
+    return false;
+  }
+  const scale = Math.max(0.5, Number(display.scale) || 1);
+  const tolPx = Math.max(24, Math.round(32 * scale));
+  const ox = Number(display.originX ?? (display.bounds && display.bounds.x) ?? 0);
+  const oy = Number(display.originY ?? (display.bounds && display.bounds.y) ?? 0);
+  const sw = Number(display.screenWidth ?? (display.bounds && display.bounds.width) ?? 0);
+  const sh = Number(display.screenHeight ?? (display.bounds && display.bounds.height) ?? 0);
+  if (!(sw > 0) || !(sh > 0)) return false;
+
+  const cx = Number(rect.x) + Number(rect.w) / 2;
+  const cy = Number(rect.y) + Number(rect.h) / 2;
+  const onDisplay =
+    cx >= ox - tolPx &&
+    cx <= ox + sw + tolPx &&
+    cy >= oy - tolPx &&
+    cy <= oy + sh + tolPx;
+  if (!onDisplay) return false;
+
+  if (destRect && typeof destRect === "object" && Number.isFinite(Number(destRect.x)) && Number.isFinite(Number(destRect.y))) {
+    const posTol = Math.max(48, tolPx * 3);
+    if (Math.abs(Number(rect.x) - Number(destRect.x)) > posTol || Math.abs(Number(rect.y) - Number(destRect.y)) > posTol) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Close, minimize, or maximize an app window with open-state & post-close verification.
+ * Authoritatively observe a single target window via native `windowState` when available,
+ * falling back to validated, non-truncated `windows({ includeMinimized: true })`.
+ * Never treats `{ ok: false }`, empty failed reads, timeouts, or truncated lists as absence.
+ */
+async function observeAuthoritativeWindowState({ target, uia, selfPid = process.pid } = {}) {
+  const targetHwnd = Number((target && target.hwnd) || 0);
+  const expectedPid = Number((target && target.pid) || 0);
+  const expectedApp = normalizeProcName((target && target.appName) || "");
+  if (!targetHwnd || !uia) {
+    return { status: "verification_unavailable", detail: "uia_or_hwnd_unavailable" };
+  }
+
+  if (typeof uia.windowState === "function") {
+    let st = null;
+    try {
+      st = await uia.windowState({
+        hwnd: targetHwnd,
+        expectedPid,
+        expectedWindowId: (target && target.windowId) || "",
+        selfPid,
+      });
+    } catch (err) {
+      return {
+        status: isTimeoutError(err) ? "verification_timeout" : "verification_unavailable",
+        detail: String((err && err.message) || err || "window_state_failed"),
+      };
+    }
+    if (!st || st.ok !== true || st.querySucceeded === false) {
+      return {
+        status: st && isTimeoutError(st.error) ? "verification_timeout" : "verification_unavailable",
+        detail: (st && st.error) || "window_state_unconfirmed",
+      };
+    }
+    if (!st.exists) {
+      return { status: "absent", window: null };
+    }
+    if (st.handleReused === true || (expectedPid > 0 && Number(st.pid || 0) > 0 && Number(st.pid) !== expectedPid)) {
+      return { status: "target_replaced", window: st };
+    }
+    const observedApp = normalizeProcName(st.appName || "");
+    if (expectedApp && observedApp && observedApp !== expectedApp) {
+      return { status: "target_replaced", window: st };
+    }
+    if (st.visible === false && !st.hasModalDialog) {
+      return { status: "absent", window: null };
+    }
+    return { status: "present", window: st };
+  }
+
+  if (typeof uia.windows !== "function") {
+    return { status: "verification_unavailable", detail: "windows_enumeration_unavailable" };
+  }
+
+  let res = null;
+  try {
+    res = await uia.windows({ selfPid, includeMinimized: true });
+  } catch (err) {
+    return {
+      status: isTimeoutError(err) ? "verification_timeout" : "verification_unavailable",
+      detail: String((err && err.message) || err || "windows_query_failed"),
+    };
+  }
+  if (!res || res.ok !== true || res.querySucceeded === false || !Array.isArray(res.windows)) {
+    return {
+      status: res && isTimeoutError(res.error) ? "verification_timeout" : "verification_unavailable",
+      detail: (res && res.error) || "windows_enumeration_failed",
+    };
+  }
+
+  const found = res.windows.find((w) => w && Number(w.hwnd) === targetHwnd);
+  if (found) {
+    if (expectedPid > 0 && Number(found.pid || 0) > 0 && Number(found.pid) !== expectedPid) {
+      return { status: "target_replaced", window: found };
+    }
+    const observedApp = normalizeProcName(found.appName || "");
+    if (expectedApp && observedApp && observedApp !== expectedApp) {
+      return { status: "target_replaced", window: found };
+    }
+    const hasOwnedConfirm =
+      Boolean(found.hasModalDialog) ||
+      res.windows.some(
+        (other) =>
+          other &&
+          Number(other.hwnd) !== targetHwnd &&
+          expectedPid > 0 &&
+          Number(other.pid) === expectedPid &&
+          (Number(other.ownerHwnd || 0) === targetHwnd || /\b(?:save|confirm|unsaved|close|exit)\b/i.test(String(other.title || "")))
+      );
+    return {
+      status: "present",
+      window: hasOwnedConfirm ? { ...found, hasModalDialog: true } : found,
+    };
+  }
+
+  // Absent from enumeration: reject truncated, partial, filtered, or legacy 48-cap lists!
+  const isTruncated =
+    res.truncated === true ||
+    res.complete === false ||
+    res.partial === true ||
+    res.filtered === true ||
+    (res.truncated === undefined && res.windows.length >= 48);
+  if (isTruncated) {
+    return { status: "verification_unavailable", detail: "truncated_or_partial_window_enumeration" };
+  }
+  return { status: "absent", window: null };
+}
+
+/**
+ * Bounded postcondition verification for window close, minimize, maximize, restore, and monitor moves.
+ * Never re-dispatches the mutating operation during verification polling.
+ */
+async function verifyWindowPostcondition({
+  action,
+  target,
+  uia,
+  selfPid = process.pid,
+  destDisplay = null,
+  destRect = null,
+  pollAttempts = 4,
+  pollIntervalMs = 45,
+} = {}) {
+  const attempts = Math.max(1, Math.min(8, Number(pollAttempts) || 4));
+  const waitMs = Math.max(0, Math.min(250, Number(pollIntervalMs) || 45));
+  const normAction = String(action || "").trim().toLowerCase();
+  let lastObs = null;
+
+  for (let i = 0; i < attempts; i++) {
+    lastObs = await observeAuthoritativeWindowState({ target, uia, selfPid });
+
+    if (lastObs.status === "verification_timeout") {
+      return {
+        ok: false,
+        verified: false,
+        error: "verification_timeout",
+        closeState: "verification_timeout",
+        detail: lastObs.detail,
+      };
+    }
+    if (lastObs.status === "verification_unavailable") {
+      return {
+        ok: false,
+        verified: false,
+        error: "verification_unavailable",
+        closeState: "verification_unavailable",
+        detail: lastObs.detail,
+      };
+    }
+    if (lastObs.status === "target_replaced") {
+      return {
+        ok: false,
+        verified: false,
+        error: "target_replaced",
+        closeState: "target_replaced",
+        window: lastObs.window || null,
+      };
+    }
+
+    if (normAction === "close") {
+      if (lastObs.status === "absent") {
+        return {
+          ok: true,
+          verified: true,
+          closeState: "confirmed_closed",
+        };
+      }
+      if (lastObs.window && lastObs.window.hasModalDialog) {
+        return {
+          ok: false,
+          verified: false,
+          error: "close_pending_confirmation",
+          closeState: "pending_confirmation_dialog",
+          hasConfirmationDialog: true,
+          window: lastObs.window,
+        };
+      }
+    } else if (normAction === "minimize") {
+      if (lastObs.status === "present" && typeof lastObs.window.minimized === "boolean" && lastObs.window.minimized === true) {
+        return { ok: true, verified: true, state: "minimized", window: lastObs.window };
+      }
+    } else if (normAction === "maximize") {
+      if (lastObs.status === "present") {
+        // Never infer maximization from `!minimized` — require explicit boolean `maximized: true`.
+        if (typeof lastObs.window.maximized === "boolean" && lastObs.window.maximized === true && lastObs.window.minimized !== true) {
+          return { ok: true, verified: true, state: "maximized", window: lastObs.window };
+        }
+      }
+    } else if (normAction === "restore") {
+      if (lastObs.status === "present") {
+        // Never infer restoration merely from visibility — require explicit boolean minimized=false & maximized=false.
+        if (
+          typeof lastObs.window.minimized === "boolean" &&
+          typeof lastObs.window.maximized === "boolean" &&
+          lastObs.window.minimized === false &&
+          lastObs.window.maximized === false &&
+          (lastObs.window.restored === undefined || lastObs.window.restored === true)
+        ) {
+          return { ok: true, verified: true, state: "restored", window: lastObs.window };
+        }
+      }
+    } else if (normAction === "move_monitor") {
+      if (lastObs.status === "present" && isRectOnTargetDisplay(lastObs.window.rect, destDisplay, destRect)) {
+        return { ok: true, verified: true, state: "moved", rect: lastObs.window.rect, window: lastObs.window };
+      }
+    }
+
+    if (i < attempts - 1 && waitMs > 0) {
+      await sleep(waitMs);
+    }
+  }
+
+  if (normAction === "close") {
+    const hasDialog = Boolean(lastObs && lastObs.window && lastObs.window.hasModalDialog);
+    return {
+      ok: false,
+      verified: false,
+      error: "close_pending_confirmation",
+      closeState: hasDialog ? "pending_confirmation_dialog" : "close_still_in_progress",
+      hasConfirmationDialog: hasDialog,
+      window: (lastObs && lastObs.window) || null,
+    };
+  }
+  if (normAction === "minimize") {
+    return { ok: false, verified: false, error: "minimize_unconfirmed", window: (lastObs && lastObs.window) || null };
+  }
+  if (normAction === "maximize") {
+    return {
+      ok: false,
+      verified: false,
+      error: "maximize_unconfirmed",
+      missingProperty: lastObs && lastObs.window && typeof lastObs.window.maximized !== "boolean" ? "maximized" : undefined,
+      window: (lastObs && lastObs.window) || null,
+    };
+  }
+  if (normAction === "restore") {
+    return {
+      ok: false,
+      verified: false,
+      error: "restore_unconfirmed",
+      missingProperty:
+        lastObs && lastObs.window && typeof lastObs.window.maximized !== "boolean" ? "maximized" : undefined,
+      window: (lastObs && lastObs.window) || null,
+    };
+  }
+  if (normAction === "move_monitor") {
+    return { ok: false, verified: false, error: "monitor_move_unconfirmed", window: (lastObs && lastObs.window) || null };
+  }
+  return { ok: false, verified: false, error: `${normAction || "window_action"}_unconfirmed` };
+}
+
+/**
+ * Close, minimize, maximize, or restore an app window with authoritative postcondition verification.
  */
 async function executeVerifiedWindowManage(
   {
@@ -1362,7 +1650,7 @@ async function executeVerifiedWindowManage(
     activeWindow = false,
     expectedHwnd = 0,
     expectedPid = 0,
-    verifyDelayMs = 140,
+    verifyDelayMs = 45,
   },
   {
     uia,
@@ -1374,8 +1662,28 @@ async function executeVerifiedWindowManage(
     return { ok: false, lane: "L0", error: "uia_unavailable", reply: "Window control is unavailable right now.", targetedWindow: null };
   }
 
-  const winsRes = await uia.windows({ selfPid, includeMinimized: true });
-  const wins = (winsRes && Array.isArray(winsRes.windows)) ? winsRes.windows : [];
+  let winsRes = null;
+  try {
+    winsRes = await uia.windows({ selfPid, includeMinimized: true });
+  } catch (err) {
+    return {
+      ok: false,
+      lane: "L0",
+      error: isTimeoutError(err) ? "verification_timeout" : "verification_unavailable",
+      reply: "Window state could not be inspected right now.",
+      targetedWindow: null,
+    };
+  }
+  if (!winsRes || winsRes.ok !== true || !Array.isArray(winsRes.windows)) {
+    return {
+      ok: false,
+      lane: "L0",
+      error: "verification_unavailable",
+      reply: "Window enumeration failed before executing window action.",
+      targetedWindow: null,
+    };
+  }
+  const wins = winsRes.windows;
   let target = null;
 
   if (activeWindow) {
@@ -1449,7 +1757,16 @@ async function executeVerifiedWindowManage(
   // Re-verify target existence, PID, and (for activeWindow) foreground identity right before mutation.
   if (activeWindow) {
     const recheckRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
-    const recheckWins = (recheckRes && Array.isArray(recheckRes.windows)) ? recheckRes.windows : [];
+    if (!recheckRes || recheckRes.ok !== true || !Array.isArray(recheckRes.windows)) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "missing_destination_evidence",
+        reply: "Target window state could not be reverified before executing window action.",
+        targetedWindow: null,
+      };
+    }
+    const recheckWins = recheckRes.windows;
     const liveFg = Number((typeof getForegroundHwnd === "function" ? getForegroundHwnd() : 0) || (recheckRes && recheckRes.foregroundHwnd) || 0);
     const liveTarget = recheckWins.find((w) => Number(w.hwnd) === Number(target.hwnd));
     if (!liveTarget) {
@@ -1492,67 +1809,160 @@ async function executeVerifiedWindowManage(
 
   if (action === "minimize") {
     const res = await uia.minimizeWindow({ hwnd: target.hwnd, selfPid });
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        lane: "L0",
+        appName: target.appName,
+        windowTitle: target.title,
+        hwnd: target.hwnd,
+        pid: Number(target.pid || 0),
+        targetedWindow: null,
+        error: (res && res.error) || "minimize_failed",
+        reply: `Couldn't minimize ${target.appName}.`,
+      };
+    }
+    const post = await verifyWindowPostcondition({
+      action: "minimize",
+      target,
+      uia,
+      selfPid,
+      pollIntervalMs: Math.max(10, Math.min(80, verifyDelayMs)),
+    });
     return {
-      ok: Boolean(res && res.ok),
+      ok: post.ok,
       lane: "L0",
       appName: target.appName,
       windowTitle: target.title,
       hwnd: target.hwnd,
       pid: Number(target.pid || 0),
-      targetedWindow: res && res.ok ? targetedWindow : null,
-      error: res && res.ok ? undefined : (res && res.error) || "minimize_failed",
-      reply: res && res.ok ? `Minimized ${target.appName} (${target.title})` : `Couldn't minimize ${target.appName}.`,
+      targetedWindow: post.ok ? targetedWindow : null,
+      ...(post.ok ? {} : { error: post.error || "minimize_unconfirmed" }),
+      reply: post.ok
+        ? `Minimized ${target.appName} (${target.title})`
+        : `Couldn't confirm ${target.appName} minimized (${post.error || "unconfirmed"}).`,
     };
   }
 
   if (action === "maximize") {
     const res = typeof uia.maximizeWindow === "function"
       ? await uia.maximizeWindow({ hwnd: target.hwnd, selfPid })
-      : await uia.focusApp({ hwnd: target.hwnd, selfPid });
+      : { ok: false, error: "maximize_unavailable" };
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        lane: "L0",
+        appName: target.appName,
+        windowTitle: target.title,
+        hwnd: target.hwnd,
+        pid: Number(target.pid || 0),
+        targetedWindow: null,
+        error: (res && res.error) || "maximize_failed",
+        reply: `Couldn't maximize ${target.appName}.`,
+      };
+    }
+    const post = await verifyWindowPostcondition({
+      action: "maximize",
+      target,
+      uia,
+      selfPid,
+      pollIntervalMs: Math.max(10, Math.min(80, verifyDelayMs)),
+    });
     return {
-      ok: Boolean(res && res.ok),
+      ok: post.ok,
       lane: "L0",
       appName: target.appName,
       windowTitle: target.title,
       hwnd: target.hwnd,
       pid: Number(target.pid || 0),
-      targetedWindow: res && res.ok ? targetedWindow : null,
-      error: res && res.ok ? undefined : (res && res.error) || "maximize_failed",
-      reply: res && res.ok ? `Maximized ${target.appName} (${target.title})` : `Couldn't maximize ${target.appName}.`,
+      targetedWindow: post.ok ? targetedWindow : null,
+      ...(post.ok ? {} : { error: post.error || "maximize_unconfirmed" }),
+      reply: post.ok
+        ? `Maximized ${target.appName} (${target.title})`
+        : `Couldn't confirm ${target.appName} maximized (${post.error || "unconfirmed"}).`,
     };
   }
 
-  // Close window + verify it actually closed!
+  if (action === "restore") {
+    const res = typeof uia.restoreWindow === "function"
+      ? await uia.restoreWindow({ hwnd: target.hwnd, selfPid })
+      : typeof uia.focusApp === "function"
+        ? await uia.focusApp({ hwnd: target.hwnd, selfPid })
+        : { ok: false, error: "restore_unavailable" };
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        lane: "L0",
+        appName: target.appName,
+        windowTitle: target.title,
+        hwnd: target.hwnd,
+        pid: Number(target.pid || 0),
+        targetedWindow: null,
+        error: (res && res.error) || "restore_failed",
+        reply: `Couldn't restore ${target.appName}.`,
+      };
+    }
+    const post = await verifyWindowPostcondition({
+      action: "restore",
+      target,
+      uia,
+      selfPid,
+      pollIntervalMs: Math.max(10, Math.min(80, verifyDelayMs)),
+    });
+    return {
+      ok: post.ok,
+      lane: "L0",
+      appName: target.appName,
+      windowTitle: target.title,
+      hwnd: target.hwnd,
+      pid: Number(target.pid || 0),
+      targetedWindow: post.ok ? targetedWindow : null,
+      ...(post.ok ? {} : { error: post.error || "restore_unconfirmed" }),
+      reply: post.ok
+        ? `Restored ${target.appName} (${target.title})`
+        : `Couldn't confirm ${target.appName} restored (${post.error || "unconfirmed"}).`,
+    };
+  }
+
+  // Close window + authoritatively verify closure (at most one closeWindow dispatch!)
   const closeRes = await uia.closeWindow({ hwnd: target.hwnd, selfPid });
   if (!closeRes || !closeRes.ok) {
     return {
       ok: false,
       lane: "L0",
+      closeState: "native_action_failed",
       targetedWindow: null,
       error: (closeRes && closeRes.error) || "close_failed",
       reply: `Couldn't close ${target.appName}: ${(closeRes && closeRes.error) || "blocked"}.`,
     };
   }
 
-  if (verifyDelayMs > 0) {
-    await sleep(verifyDelayMs);
-  }
-  const afterRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
-  const stillOpen = ((afterRes && afterRes.windows) || []).some((w) => Number(w.hwnd) === Number(target.hwnd));
-  if (stillOpen) {
-    if (typeof uia.focusApp === "function") {
+  const closePost = await verifyWindowPostcondition({
+    action: "close",
+    target,
+    uia,
+    selfPid,
+    pollIntervalMs: Math.max(15, Math.min(100, verifyDelayMs)),
+  });
+  if (!closePost.ok) {
+    if (closePost.error === "close_pending_confirmation" && typeof uia.focusApp === "function") {
       await uia.focusApp({ hwnd: target.hwnd, selfPid }).catch(() => {});
     }
     return {
       ok: false,
       lane: "L0",
-      error: "close_pending_confirmation",
+      error: closePost.error || "verification_unavailable",
+      closeState: closePost.closeState || "verification_unavailable",
+      ...(closePost.hasConfirmationDialog !== undefined ? { hasConfirmationDialog: closePost.hasConfirmationDialog } : {}),
       appName: target.appName,
       windowTitle: target.title,
       hwnd: target.hwnd,
       pid: Number(target.pid || 0),
-      targetedWindow,
-      reply: `Asked ${target.appName} to close, but its window is still open (check if it's asking to save changes).`,
+      targetedWindow: null,
+      reply:
+        closePost.error === "close_pending_confirmation"
+          ? `Asked ${target.appName} to close, but its window is still open (check if it's asking to save changes).`
+          : `Couldn't verify that ${target.appName} closed (${closePost.error || "unconfirmed"}).`,
     };
   }
 
@@ -1560,6 +1970,7 @@ async function executeVerifiedWindowManage(
     ok: true,
     lane: "L0",
     closedVerified: true,
+    closeState: "confirmed_closed",
     appName: target.appName,
     windowTitle: target.title,
     hwnd: target.hwnd,
@@ -1732,6 +2143,9 @@ module.exports = {
   findMatchingOpenWindow,
   findMatchingOpenWindows,
   waitForMatchingWindow,
+  isRectOnTargetDisplay,
+  observeAuthoritativeWindowState,
+  verifyWindowPostcondition,
   executeVerifiedOpen,
   executeVerifiedWindowManage,
   executeVerifiedFocusApp,

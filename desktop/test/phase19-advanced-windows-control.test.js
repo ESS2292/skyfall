@@ -602,6 +602,10 @@ test("Phase 19 Live Disposable WinForms Fixture: real Win32 pointer speed, hover
     t.skip("Live WinForms input fixture runs on win32 only");
     return;
   }
+  if (process.env.SKYFALL_NO_LIVE_INPUT === "1") {
+    t.skip("Skipped live desktop SendInput test in non-live suite (SKYFALL_NO_LIVE_INPUT=1)");
+    return;
+  }
   const uiaExe = resolveUiaExe();
   assert.ok(uiaExe && fs.existsSync(uiaExe), "Compiled skyfall-uia.exe must exist");
 
@@ -843,6 +847,10 @@ test("Phase 19 Live Disposable WinForms Fixture: real Win32 pointer speed, hover
 test("Phase 19 Live Windows Acceptance: real verified interactions across Antigravity, Settings, Calculator, Notepad, File Explorer, Chrome, Edge, and VS Code", async (t) => {
   if (process.platform !== "win32") {
     t.skip("Live Windows app integration test runs on win32 only");
+    return;
+  }
+  if (process.env.SKYFALL_NO_LIVE_INPUT === "1") {
+    t.skip("Skipped live desktop app launch/SendInput test in non-live suite (SKYFALL_NO_LIVE_INPUT=1)");
     return;
   }
   const uiaExe = resolveUiaExe();

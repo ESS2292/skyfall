@@ -469,6 +469,10 @@ test("Upgrade 25 (Live Windows): Native WH_KEYBOARD_LL + WH_MOUSE_LL takeover mo
     t.skip("Live Windows low-level hook test runs on win32 only");
     return;
   }
+  if (process.env.SKYFALL_NO_LIVE_INPUT === "1") {
+    t.skip("Skipped live SendInput hook injection test in non-live suite (SKYFALL_NO_LIVE_INPUT=1)");
+    return;
+  }
   const uiaExe = resolveUiaExe();
   const uia = new UiaClient(uiaExe);
   const win32 = createWin32Driver();

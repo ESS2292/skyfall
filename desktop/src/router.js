@@ -251,6 +251,7 @@ function classifySpatialWindowCommand(rawText) {
     if (v === "close" || v === "quit") return "close";
     if (v === "minimize") return "minimize";
     if (v === "maximize") return "maximize";
+    if (v === "restore" || v === "unminimize") return "restore";
     return "focus";
   };
 
@@ -282,7 +283,7 @@ function classifySpatialWindowCommand(rawText) {
   }
 
   // Relative to a named anchor: "close the app above Chrome", "switch to the window left of Code"
-  const anchored = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize)\s+(?:the\s+)?(?:app|window)\s+(above|over|below|under|underneath|beneath|to\s+the\s+left\s+of|left\s+of|to\s+the\s+right\s+of|right\s+of|beside|next\s+to)\s+(.+)$/i.exec(trimmed);
+  const anchored = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize|restore|unminimize)\s+(?:the\s+)?(?:app|window)\s+(above|over|below|under|underneath|beneath|to\s+the\s+left\s+of|left\s+of|to\s+the\s+right\s+of|right\s+of|beside|next\s+to)\s+(.+)$/i.exec(trimmed);
   if (anchored) {
     return {
       lane: "L0",
@@ -294,7 +295,7 @@ function classifySpatialWindowCommand(rawText) {
   }
 
   // Relative/edge without named anchor: "switch to the window on the left", "close the leftmost window", "focus the right app"
-  const edge = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize)\s+(?:the\s+)?(?:(leftmost|rightmost|topmost|bottommost|left|right|top|bottom)\s+(?:app|window)|(?:app|window)\s+(?:on\s+the\s+|to\s+the\s+)?(left|right|top|bottom|leftmost|rightmost))$/i.exec(trimmed);
+  const edge = /^(switch\s+to|go\s+to|focus|bring\s+up|activate|close|quit|minimize|maximize|restore|unminimize)\s+(?:the\s+)?(?:(leftmost|rightmost|topmost|bottommost|left|right|top|bottom)\s+(?:app|window)|(?:app|window)\s+(?:on\s+the\s+|to\s+the\s+)?(left|right|top|bottom|leftmost|rightmost))$/i.exec(trimmed);
   if (edge) {
     return {
       lane: "L0",
@@ -464,7 +465,7 @@ function classifyCommand(rawInput) {
   if (holdMatch) {
     return { lane: "L0", kind: "key_hold", key: holdMatch[1].toLowerCase() };
   }
-  if (/^release\s+(?:all\s+)?keys$/i.test(text)) {
+  if (/^release\s+(?:all(?:\s+(?:keys?|inputs?|buttons?))?|keys?|inputs?|mouse(?:\s+button)?)$/i.test(text)) {
     return { lane: "L0", kind: "key_release", key: "all" };
   }
   const releaseKeyMatch = /^release\s+(?:the\s+)?(shift|ctrl|control|alt|space|[a-z0-9]|f[1-9]|f1[0-9]|f2[0-4])(?:\s+key)?$/i.exec(text);
@@ -587,6 +588,9 @@ function classifyCommand(rawInput) {
   if (/^snap\s+right$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+right", label: "Snap window right" };
   if (/^maximize(?:\s+(?:(?:this|the|current|active)\s+)?window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+up", label: "Maximize window" };
   if (/^minimize(?:\s+(?:(?:this|the|current|active)\s+)?window)?$/i.test(text)) return { lane: "L0", kind: "chord", chord: "win+down", label: "Minimize window" };
+  if (/^(?:restore|unminimize)\s+(?:(?:this|the|current|active)\s+)?window$/i.test(text)) {
+    return { lane: "L0", kind: "window_manage", action: "restore", activeWindow: true };
+  }
   if (/^(?:close|quit)\s+(?:(?:this|the|current|active)\s+)?window$/i.test(text)) {
     return { lane: "L0", kind: "window_manage", action: "close", activeWindow: true };
   }

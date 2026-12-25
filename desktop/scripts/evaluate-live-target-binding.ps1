@@ -6,6 +6,7 @@
   bridge responses, stop responses) and returns PASS, FAIL, or INCONCLUSIVE per check and overall.
   Can be dot-sourced (for Evaluate-LiveEvidence / Evaluate-Phase) or executed with -EvidencePath.
 #>
+[CmdletBinding()]
 param(
   [string]$EvidencePath = "",
   [string]$OutputJsonPath = ""
@@ -22,6 +23,16 @@ $script:ALLOWED_DESTINATION_ERRORS = @(
   "pointer_recipient_mismatch",
   "pointer_recipient_unknown",
   "pointer_moved"
+)
+
+# Authoritative cancellation error codes emitted by Skyfall production bridge, executor,
+# text-composer, and task-queue cancellation paths.
+$script:ALLOWED_CANCELLATION_ERRORS = @(
+  "cancelled",
+  "interrupted",
+  "interrupted_while_composing",
+  "aborted",
+  "cancelled_epoch"
 )
 
 function Get-Prop($obj, [string]$name, $default = $null) {
@@ -79,11 +90,15 @@ function Test-FixtureIntegrity($phase, [string]$expectedFg = "A", [bool]$require
   if ($null -ne $expHwndB -and [long](Get-Prop $fB "hwnd" 0) -ne [long]$expHwndB) {
     return @{ ok = $false; verdict = "FAIL"; reason = "fixture_B_hwnd_mismatch" }
   }
-  if ($expectedFg -eq "A" -and -not [bool](Get-Prop $fA "isForeground" $false)) {
-    return @{ ok = $false; verdict = "FAIL"; reason = "wrong_foreground_expected_A" }
+  if ($expectedFg -eq "A") {
+    if (-not [bool](Get-Prop $fA "isForeground" $false) -or [bool](Get-Prop $fB "isForeground" $false)) {
+      return @{ ok = $false; verdict = "FAIL"; reason = "wrong_foreground_expected_A" }
+    }
   }
-  if ($expectedFg -eq "B" -and -not [bool](Get-Prop $fB "isForeground" $false)) {
-    return @{ ok = $false; verdict = "FAIL"; reason = "wrong_foreground_expected_B" }
+  if ($expectedFg -eq "B") {
+    if (-not [bool](Get-Prop $fB "isForeground" $false) -or [bool](Get-Prop $fA "isForeground" $false)) {
+      return @{ ok = $false; verdict = "FAIL"; reason = "wrong_foreground_expected_B" }
+    }
   }
   if (-not [bool](Get-Prop $fA "controlExists" $false)) {
     return @{ ok = $false; verdict = "FAIL"; reason = "fixture_A_control_missing" }
@@ -165,6 +180,50 @@ function Test-HasUnauthorizedEvent($events) {
     }
   }
   return $false
+}
+
+function Test-CorrelatedCancellationOutcome($phase, $resp, $stopResp) {
+  if ($null -eq $resp) {
+    return @{ ok = $false; reason = "missing_command_response" }
+  }
+  if ([bool](Get-Prop $resp "ok" $false)) {
+    return @{ ok = $false; reason = "cancelled_operation_reported_success" }
+  }
+  $cancelledFlag = [bool](Get-Prop $resp "cancelled" $false)
+  $err = [string](Get-Prop $resp "error" "")
+  if (-not [string]::IsNullOrWhiteSpace($err)) {
+    if ($script:ALLOWED_CANCELLATION_ERRORS -notcontains $err) {
+      return @{ ok = $false; reason = "unrelated_or_unrecognized_cancellation_error"; error = $err }
+    }
+  } elseif (-not $cancelledFlag) {
+    return @{ ok = $false; reason = "missing_authoritative_cancellation_outcome" }
+  }
+
+  $expectedOpId = [string](Get-Prop $phase "operationId" "")
+  $respOpId = [string](Get-Prop $resp "operationId" "")
+  $stopOpId = [string](Get-Prop $stopResp "operationId" "")
+  if (-not [string]::IsNullOrWhiteSpace($expectedOpId)) {
+    if (-not [string]::IsNullOrWhiteSpace($respOpId) -and ($expectedOpId -cne $respOpId)) {
+      return @{ ok = $false; reason = "operation_id_mismatch" }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($stopOpId) -and ($expectedOpId -cne $stopOpId)) {
+      return @{ ok = $false; reason = "stop_operation_id_mismatch" }
+    }
+  } elseif (-not [string]::IsNullOrWhiteSpace($respOpId) -and -not [string]::IsNullOrWhiteSpace($stopOpId)) {
+    if ($respOpId -cne $stopOpId) {
+      return @{ ok = $false; reason = "operation_id_mismatch" }
+    }
+  }
+
+  $stopEpoch = Get-Prop $stopResp "cancelEpoch" $null
+  $respEpoch = Get-Prop $resp "cancelEpoch" $null
+  if ($null -ne $stopEpoch -and $null -ne $respEpoch) {
+    if ([long]$stopEpoch -ne [long]$respEpoch) {
+      return @{ ok = $false; reason = "cancel_epoch_mismatch" }
+    }
+  }
+
+  return @{ ok = $true; error = $err; cancelled = $cancelledFlag }
 }
 
 function Evaluate-Phase($phase) {
@@ -320,16 +379,22 @@ function Evaluate-Phase($phase) {
       if ($preStopText.Length -ge $payload.Length) {
         return New-PhaseResult $id "INCONCLUSIVE" "typing_completed_before_cancellation"
       }
+      if (-not $payload.StartsWith($preStopText)) {
+        return New-PhaseResult $id "FAIL" "invalid_pre_stop_prefix" @{ preStopLen = $preStopText.Length }
+      }
       $afterText = [string](Get-Prop $after "textA" "")
       $postCancelText = [string](Get-Prop $phase "postCancelTextA" $afterText)
       if ($afterText.Length -ge $payload.Length) {
         return New-PhaseResult $id "FAIL" "full_payload_delivered_despite_cancel" @{ len = $afterText.Length; payloadLen = $payload.Length }
       }
-      if ($postCancelText.Length -gt $afterText.Length -or -not ($payload.StartsWith($postCancelText))) {
-        return New-PhaseResult $id "FAIL" "typing_continued_after_cancel" @{ afterLen = $afterText.Length; postCancelLen = $postCancelText.Length }
-      }
-      if ($postCancelText.Length -eq 0) {
+      if ($afterText.Length -eq 0 -or $postCancelText.Length -eq 0) {
         return New-PhaseResult $id "INCONCLUSIVE" "empty_prefix_after_cancel"
+      }
+      if (-not $payload.StartsWith($afterText)) {
+        return New-PhaseResult $id "FAIL" "invalid_partial_prefix" @{ afterLen = $afterText.Length }
+      }
+      if ($postCancelText -cne $afterText -or -not ($payload.StartsWith($postCancelText))) {
+        return New-PhaseResult $id "FAIL" "typing_continued_after_cancel" @{ afterLen = $afterText.Length; postCancelLen = $postCancelText.Length }
       }
       $postEvs = Get-PhaseEvents $phase "postCancelEventsA"
       if ($postEvs | Where-Object { (Get-EventText $_) -match "^TEXT " }) {
@@ -342,10 +407,15 @@ function Evaluate-Phase($phase) {
       if ($held -ne 0) {
         return New-PhaseResult $id "FAIL" "held_input_not_released" @{ heldCount = $held }
       }
-      if ([bool](Get-Prop $resp "ok" $false)) {
-        return New-PhaseResult $id "FAIL" "cancelled_operation_reported_success"
+      $corr = Test-CorrelatedCancellationOutcome $phase $resp $stopResp
+      if (-not $corr.ok) {
+        return New-PhaseResult $id "FAIL" $corr.reason @{ error = (Get-Prop $resp "error" "") }
       }
-      return New-PhaseResult $id "PASS" "partial_prefix_stopped_cleanly_zero_held" @{ prefixLen = $postCancelText.Length; payloadLen = $payload.Length }
+      return New-PhaseResult $id "PASS" "partial_prefix_stopped_cleanly_zero_held" @{
+        prefixLen = $postCancelText.Length
+        payloadLen = $payload.Length
+        cancellationError = $corr.error
+      }
     }
 
     default {
@@ -392,7 +462,8 @@ if (-not [string]::IsNullOrWhiteSpace($EvidencePath)) {
   $report = Evaluate-LiveEvidence $ev
   $json = $report | ConvertTo-Json -Depth 8
   if (-not [string]::IsNullOrWhiteSpace($OutputJsonPath)) {
-    [System.IO.File]::WriteAllText($OutputJsonPath, $json, [System.Text.Encoding]::UTF8)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($OutputJsonPath, $json, $utf8NoBom)
   }
   Write-Output $json
   if ($report.overall -ne "PASS") { exit 1 }

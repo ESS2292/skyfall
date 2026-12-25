@@ -144,10 +144,18 @@ class UiaClient {
     return this.request("ping", {}, 5000);
   }
 
-  windows({ selfPid = process.pid, includeMinimized = false } = {}) {
+  windows({ selfPid = process.pid, includeMinimized = false, maxWindows } = {}) {
     const payload = { selfPid };
     if (includeMinimized) payload.includeMinimized = true;
+    if (maxWindows !== undefined && maxWindows !== null) payload.maxWindows = Number(maxWindows);
     return this.request("windows", payload, 1200);
+  }
+
+  windowState({ hwnd, expectedPid = 0, expectedWindowId = "", selfPid = process.pid } = {}) {
+    const payload = { hwnd: Number(hwnd) || 0, selfPid };
+    if (expectedPid) payload.expectedPid = Number(expectedPid);
+    if (expectedWindowId) payload.expectedWindowId = String(expectedWindowId);
+    return this.request("window_state", payload, 1000);
   }
 
   focusApp({ query = "", hwnd = 0, selfPid = process.pid } = {}) {
@@ -166,6 +174,10 @@ class UiaClient {
 
   maximizeWindow({ hwnd, selfPid = process.pid } = {}) {
     return this.request("maximize_window", { hwnd: Number(hwnd) || 0, selfPid }, 1200);
+  }
+
+  restoreWindow({ hwnd, selfPid = process.pid } = {}) {
+    return this.request("restore_window", { hwnd: Number(hwnd) || 0, selfPid }, 1200);
   }
 
   atCursor({ action = "inspect", text = "", x, y, selfPid = process.pid } = {}) {

@@ -737,7 +737,13 @@ function verifyIndependentCommandEffect({
   }
 }
 
-async function runBenchmarks({ writeReport = true } = {}) {
+async function runBenchmarks(opts = {}) {
+  const writeReport = opts.writeReport !== false && !process.argv.includes("--no-write-report");
+  const noLiveInput = Boolean(
+    opts.noLiveInput ||
+      process.argv.includes("--no-live-input") ||
+      process.env.SKYFALL_NO_LIVE_INPUT === "1"
+  );
   const metrics = new MetricsTracker(200);
   const cpuBefore = process.cpuUsage();
   const idleRssBeforeMb = Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(1));
@@ -1030,7 +1036,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
     });
 
     // 6. Takeover Benchmarks — Strictly Separated Boundaries (Never relabeling synthetic events as hardware!)
-    const win32 = process.platform === "win32" ? createWin32Driver() : null;
+    const win32 = !noLiveInput && process.platform === "win32" ? createWin32Driver() : null;
     const savedInitialCursor = win32 ? win32.getCursorPos() : null;
     const takeover = new HumanTakeoverDetector({ mouseDeflectionPx: 26 });
     const cancelCtrl = new CancellationController();
@@ -1060,10 +1066,18 @@ async function runBenchmarks({ writeReport = true } = {}) {
     const syntheticTakeoverStats = summarizeSamples(synthTakeoverSamples, synthTakeoverFailures, {
       boundaryMode: "synthetic_detector_to_win32_release_microbenchmark",
       excludesHardwareToHookDelivery: true,
+      noLiveInput,
     });
 
     // Live Windows Low-Level Hook Negative Control + Mid-Drag Takeover Release + Queue Suppression
-    const liveTakeoverNegCtrl = await runNegativeControlAndDragReleaseCheck();
+    const liveTakeoverNegCtrl = noLiveInput
+      ? {
+          ok: null,
+          skipped: true,
+          reason: "skipped_no_live_input_authorized",
+          hookProbeIpcMs: summarizeSamples([0.4], 0, { skippedLiveSendInput: true }),
+        }
+      : await runNegativeControlAndDragReleaseCheck();
 
     const cancelSamples = [];
     let cancelFailures = 0;
@@ -1111,7 +1125,25 @@ async function runBenchmarks({ writeReport = true } = {}) {
 
     const uiaExe = resolveUiaExe();
     const uia = new UiaClient(uiaExe);
-    const winFormsPair = await spawnDisposableWinFormsPair();
+    const winFormsPair = noLiveInput
+      ? {
+          query: async () => ({
+            leftHwnd: 0,
+            rightHwnd: 0,
+            leftRect: { x: 0, y: 0, w: 0, h: 0 },
+            rightRect: { x: 0, y: 0, w: 0, h: 0 },
+            leftWindowState: "Normal",
+            saveClicks: 0,
+            hoverCount: 0,
+            wheelSum: 0,
+            rightClicks: 0,
+            doubleClicks: 0,
+            textValue: "",
+            focusedControlName: "",
+          }),
+          close() {},
+        }
+      : await spawnDisposableWinFormsPair();
     const prodExecutor = new CommandExecutor({ win32, uiaClient: uia, selfPid: process.pid });
 
     // Save a disposable custom "coding" workspace targeting ONLY our disposable SkyfallBenchLeft window!
@@ -1163,11 +1195,13 @@ async function runBenchmarks({ writeReport = true } = {}) {
     let disposableNotepadTag = "";
     let benchCreatedNotepadWindow = false;
     // Close any leftover `skyfall-bench-* - Notepad` fixture window from a previous aborted run (never touches user documents)
-    const initWins = await uia.windows({ selfPid: process.pid, includeMinimized: true });
-    for (const w of (initWins && initWins.windows) || []) {
-      if (/^notepad$/i.test(String(w.appName || "")) && /skyfall-bench-/i.test(String(w.title || ""))) {
-        await uia.closeWindow({ hwnd: w.hwnd, selfPid: process.pid });
-        await new Promise((r) => setTimeout(r, 120));
+    const initWins = !noLiveInput ? await uia.windows({ selfPid: process.pid, includeMinimized: true }) : { windows: [] };
+    if (!noLiveInput) {
+      for (const w of (initWins && initWins.windows) || []) {
+        if (/^notepad$/i.test(String(w.appName || "")) && /skyfall-bench-/i.test(String(w.title || ""))) {
+          await uia.closeWindow({ hwnd: w.hwnd, selfPid: process.pid });
+          await new Promise((r) => setTimeout(r, 120));
+        }
       }
     }
     const preExistingCheck = await uia.windows({ selfPid: process.pid, includeMinimized: true });
@@ -1249,11 +1283,47 @@ async function runBenchmarks({ writeReport = true } = {}) {
       const low = String(rawCommand || "").trim().toLowerCase();
       let res = null;
 
+      if (noLiveInput) {
+        const isolatedAllowed = new Set([
+          "show numbers",
+          "hide numbers",
+          "clear notes",
+          "clear drawings",
+          "clear",
+          "turn on zero cloud mode",
+          "turn off zero cloud mode",
+          "preview desktop cleanup",
+          "preview downloads cleanup",
+          "clean up my desktop",
+          "list workspaces",
+          "list tabs",
+          "recent tasks",
+          "wait, stop typing",
+          "do that again",
+        ]);
+        if (!isolatedAllowed.has(low)) {
+          return {
+            ok: false,
+            skipped: true,
+            skipReason: "skipped_no_live_input_authorized",
+            elapsedMs: hrMs(tStart),
+          };
+        }
+      }
+
       if (route.kind === "followup_repeat" || low === "do that again") {
         const last = followUpMem.latest(
           (e) => Boolean(e && e.ok && e.replayCommand && e.kind !== "followup_repeat" && e.kind !== "followup_list")
         );
         if (!last || !last.replayCommand) {
+          if (noLiveInput) {
+            return {
+              ok: false,
+              skipped: true,
+              skipReason: "skipped_prior_live_input_command_not_run",
+              elapsedMs: hrMs(tStart),
+            };
+          }
           res = { ok: false, lane: "L0", error: "no_recent_task" };
         } else {
           const replayed = await executeRealProductionHandler(last.replayCommand, { countCorrelation: false });
@@ -1620,7 +1690,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
       "clear drawings",
       "preview downloads cleanup",
       "list tabs",
-      "switch to coding workspace",
+      noLiveInput ? "clean up my desktop" : "switch to coding workspace",
     ];
 
     const hookExe = resolveHookExe();
@@ -1635,6 +1705,11 @@ async function runBenchmarks({ writeReport = true } = {}) {
         if (cmd === "show numbers") overlayState.numbersVisible = false;
         if (cmd === "clear notes") coachNotesStore.notesCount = 2;
         if (cmd === "clear drawings") overlayState.drawingsCount = 3;
+        if (cmd === "clean up my desktop") {
+          try { fs.rmSync(disposableDesktopDir, { recursive: true, force: true }); } catch {}
+          fs.mkdirSync(disposableDesktopDir, { recursive: true });
+          seedCleanupFolders();
+        }
         if (cmd === "switch to coding workspace") await winFormsPair.query("RESTORE_LEFT");
 
         const corrId = `hook_turn_${i}`;
@@ -1914,8 +1989,12 @@ async function runBenchmarks({ writeReport = true } = {}) {
     let unknownCount = 0;
     const corpusBreakdown = [];
 
+    try {
+      fs.rmSync(disposableDesktopDir, { recursive: true, force: true });
+    } catch {}
+    fs.mkdirSync(disposableDesktopDir, { recursive: true });
     seedCleanupFolders();
-    await winFormsPair.query("RESTORE_LEFT");
+    if (!noLiveInput) await winFormsPair.query("RESTORE_LEFT");
 
     for (let idx = 0; idx < EVERYDAY_COMMAND_CORPUS.length; idx++) {
       const item = EVERYDAY_COMMAND_CORPUS[idx];
@@ -1950,34 +2029,42 @@ async function runBenchmarks({ writeReport = true } = {}) {
       if (lowCmd === "clear") overlayState.drawingsCount = 2;
       if (lowCmd === "turn on zero cloud mode") settingsStore.update({ zeroCloudMode: false });
       if (lowCmd === "preview desktop cleanup") seedCleanupFolders();
-      if (lowCmd === "switch to coding workspace" || lowCmd === "snap left") await winFormsPair.query("RESTORE_LEFT");
-      if (lowCmd === "minimize the left window") await winFormsPair.query("RESTORE_LEFT");
-      if (lowCmd === "switch to the window on the left") {
-        const wf = await winFormsPair.query("STATE");
-        await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
-        await new Promise((r) => setTimeout(r, 20));
+      if (noLiveInput && lowCmd === "do that again") {
+        const lastMem = followUpMem.latest();
+        if (lastMem && String(lastMem.replayCommand || "").toLowerCase() === "show numbers") {
+          overlayState.numbersVisible = false;
+        }
       }
-      if (lowCmd === "go back to that" || lowCmd === "do that again") {
-        const wf = await winFormsPair.query("STATE");
-        await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      if (lowCmd === "no, the other one") {
-        const wf = await winFormsPair.query("STATE");
-        followUpMem.record({
-          command: "switch to the window on the left",
-          lane: "L0",
-          kind: "spatial_window",
-          ok: true,
-          hwnd: wf.leftHwnd,
-          alternatives: [
-            { kind: "window", hwnd: wf.leftHwnd, appName: "powershell", title: "SkyfallBenchLeft" },
-            { kind: "window", hwnd: wf.rightHwnd, appName: "powershell", title: "SkyfallBenchRight" },
-          ],
-          selectedIndex: 0,
-        });
-        await uia.focusApp({ hwnd: wf.leftHwnd, selfPid: process.pid });
-        await new Promise((r) => setTimeout(r, 20));
+      if (!noLiveInput) {
+        if (lowCmd === "switch to coding workspace" || lowCmd === "snap left") await winFormsPair.query("RESTORE_LEFT");
+        if (lowCmd === "minimize the left window") await winFormsPair.query("RESTORE_LEFT");
+        if (lowCmd === "switch to the window on the left") {
+          const wf = await winFormsPair.query("STATE");
+          await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        if (lowCmd === "go back to that" || lowCmd === "do that again") {
+          const wf = await winFormsPair.query("STATE");
+          await uia.focusApp({ hwnd: wf.rightHwnd, selfPid: process.pid });
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        if (lowCmd === "no, the other one") {
+          const wf = await winFormsPair.query("STATE");
+          followUpMem.record({
+            command: "switch to the window on the left",
+            lane: "L0",
+            kind: "spatial_window",
+            ok: true,
+            hwnd: wf.leftHwnd,
+            alternatives: [
+              { kind: "window", hwnd: wf.leftHwnd, appName: "powershell", title: "SkyfallBenchLeft" },
+              { kind: "window", hwnd: wf.rightHwnd, appName: "powershell", title: "SkyfallBenchRight" },
+            ],
+            selectedIndex: 0,
+          });
+          await uia.focusApp({ hwnd: wf.leftHwnd, selfPid: process.pid });
+          await new Promise((r) => setTimeout(r, 20));
+        }
       }
 
       const corrId = `corpus_${idx}`;
@@ -2060,7 +2147,33 @@ async function runBenchmarks({ writeReport = true } = {}) {
 
     // Repeat-after-two-different-commands and ambiguous-correction controls.
     const repeatControls = [];
-    {
+    if (noLiveInput) {
+      followUpMem.clear();
+      overlayState.numbersVisible = false;
+      await executeRealProductionHandler("show numbers");
+      followUpMem.record({ command: "show numbers", lane: "L0", kind: "show_numbers", ok: true, reply: "shown" });
+      overlayState.numbersVisible = false;
+      const beforeShow = await readIndependentState();
+      const repeatShow = await executeRealProductionHandler("do that again");
+      const afterShow = await readIndependentState();
+      repeatControls.push({
+        name: "repeat_after_show_numbers",
+        replayed: repeatShow && repeatShow.replayedCommand,
+        verified: beforeShow.numbersVisible === false && afterShow.numbersVisible === true,
+      });
+      overlayState.drawingsCount = 3;
+      await executeRealProductionHandler("clear");
+      followUpMem.record({ command: "clear", lane: "L0", kind: "clear_overlay", ok: true, reply: "cleared" });
+      overlayState.drawingsCount = 2;
+      const beforeClear = await readIndependentState();
+      const repeatClear = await executeRealProductionHandler("do that again");
+      const afterClear = await readIndependentState();
+      repeatControls.push({
+        name: "repeat_after_clear",
+        replayed: repeatClear && repeatClear.replayedCommand,
+        verified: beforeClear.drawingsCount === 2 && afterClear.drawingsCount === 0,
+      });
+    } else {
       followUpMem.clear();
       await executeRealProductionHandler("click Save");
       followUpMem.record({ command: "click Save", lane: "L1", kind: "uia_click_named", ok: true, reply: "save" });
@@ -2129,6 +2242,7 @@ async function runBenchmarks({ writeReport = true } = {}) {
 
     const summary = {
       measuredAt: new Date().toISOString(),
+      executionMode: noLiveInput ? "isolated_fixtures_no_live_input" : "live_disposable_windows",
       platform: `${os.platform()} ${os.arch()} (${os.release()})`,
       cpu: (os.cpus()[0] && os.cpus()[0].model) || "x64 CPU",
       logicalCores: os.cpus().length,
