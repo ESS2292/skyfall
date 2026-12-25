@@ -57,6 +57,8 @@ const TARGET_INDEPENDENT_KINDS = new Set([
   "workspace_save",
   "correction_stop",
   "save_shortcut",
+  "run_mode",
+  "app_update",
 ]);
 
 const DESTINATION_ESTABLISHING_KINDS = new Set([
