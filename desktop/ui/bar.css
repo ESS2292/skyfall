@@ -90,6 +90,50 @@ body {
   border-color: rgba(242, 139, 130, 0.62);
 }
 
+/* ---------- Auto-Minimized Compact Pill When Connected to Antigravity ---------- */
+.minimized-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--success);
+  background: var(--success-tint);
+  border: 1px solid var(--success-border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+.toggle-min-btn {
+  border-color: var(--primary-border);
+  color: var(--primary);
+  background: var(--primary-tint);
+  font-weight: 600;
+}
+.toggle-min-btn:hover {
+  background: rgba(138, 180, 248, 0.24);
+  color: var(--fg);
+}
+
+.shell.card-minimized {
+  padding: 8px 11px;
+  border-radius: 999px;
+  gap: 0;
+}
+.shell.card-minimized .bar-row {
+  justify-content: space-between;
+  gap: 10px;
+}
+.shell.card-minimized .input-wrap,
+.shell.card-minimized #live-btn,
+.shell.card-minimized #center-btn,
+.shell.card-minimized .meta-row,
+.shell.card-minimized .quick-row,
+.shell.card-minimized .welcome-banner,
+.shell.card-minimized .reply-box,
+.shell.card-minimized .drawer {
+  display: none !important;
+}
+
 /* ---------- Antigravity Floating Composer Row ---------- */
 .bar-row {
   display: flex;

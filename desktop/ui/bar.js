@@ -12,6 +12,9 @@
   const liveBtn = document.getElementById("live-btn");
   const stopBtn = document.getElementById("stop-btn");
   const centerBtn = document.getElementById("center-btn");
+  const toggleMinimizeBtn = document.getElementById("toggle-minimize-btn");
+  const toggleMinimizeLabel = document.getElementById("toggle-minimize-label");
+  const minimizedBadge = document.getElementById("minimized-badge");
   const modeBtns = [...document.querySelectorAll(".mode-btn")];
 
   const shieldPill = document.getElementById("shield-pill");
@@ -93,6 +96,10 @@
   let isRecordingWorkflow = false;
   let switchingPlan = false;
   let brainConnected = false;
+  let antigravityConnectedHint = false;
+  let cardMinimized = false;
+  let userManuallyUnminimized = false;
+  let lastShellState = "idle";
   let lastSizeKey = "";
 
   const LANE_FRIENDLY = {
@@ -177,17 +184,68 @@
     return raw;
   }
 
+  function isConnectedToAntigravity() {
+    if (antigravityConnectedHint && brainConnected) return true;
+    const raw = String(settings.provider || "").trim().toLowerCase();
+    if (raw.startsWith("agy:") || raw.startsWith("antigravity:")) {
+      return brainConnected;
+    }
+    if (raw.startsWith("gemini-sub:") || raw.startsWith("google-sub:")) {
+      const gp = getGeminiPlan();
+      return Boolean(brainConnected && gp && gp.backend === "agy" && gp.signedIn);
+    }
+    return false;
+  }
+
   // ---------- Auto-Measure Window Sizing (Zero Clipping, Zero Dead Space) ----------
   function syncWindowSize() {
     requestAnimationFrame(() => {
-      const targetW = drawerOpen ? 700 : 636;
+      const targetW = cardMinimized ? 416 : drawerOpen ? 700 : 636;
       const measuredH = Math.ceil(shellEl.getBoundingClientRect().height) + 14;
-      const targetH = Math.max(108, Math.min(760, measuredH));
+      const minH = cardMinimized ? 54 : 108;
+      const targetH = Math.max(minH, Math.min(760, measuredH));
       const key = `${targetW}x${targetH}`;
       if (key !== lastSizeKey) {
         lastSizeKey = key;
         window.skyfallBar.resizeBar(targetW, targetH);
       }
+    });
+  }
+
+  function setCardMinimized(nextMinimized, { manual = false } = {}) {
+    cardMinimized = Boolean(nextMinimized);
+    if (manual) {
+      userManuallyUnminimized = !cardMinimized;
+    }
+    if (cardMinimized && drawerOpen) {
+      drawerOpen = false;
+      commandCenter.classList.add("hidden");
+      centerBtn.classList.remove("active");
+    }
+    shellEl.className = `shell state-${lastShellState || "idle"}${cardMinimized ? " card-minimized" : ""}`;
+    if (toggleMinimizeBtn) {
+      toggleMinimizeBtn.setAttribute("aria-expanded", cardMinimized ? "false" : "true");
+    }
+    if (toggleMinimizeLabel) {
+      toggleMinimizeLabel.textContent = cardMinimized ? "Unminimize" : "Minimize";
+    }
+    if (minimizedBadge) {
+      minimizedBadge.classList.toggle("hidden", !(cardMinimized && isConnectedToAntigravity()));
+    }
+    syncWindowSize();
+  }
+
+  function syncAutoMinimizeForAntigravity() {
+    if (isConnectedToAntigravity() && !userManuallyUnminimized && !drawerOpen) {
+      setCardMinimized(true, { manual: false });
+    } else if (minimizedBadge) {
+      minimizedBadge.classList.toggle("hidden", !(cardMinimized && isConnectedToAntigravity()));
+    }
+  }
+
+  if (toggleMinimizeBtn) {
+    toggleMinimizeBtn.addEventListener("click", () => {
+      setCardMinimized(!cardMinimized, { manual: true });
     });
   }
 
@@ -197,7 +255,8 @@
   advancedKeys.addEventListener("toggle", () => syncWindowSize());
 
   function setShellState(st) {
-    shellEl.className = `shell state-${st || "idle"}`;
+    lastShellState = st || "idle";
+    shellEl.className = `shell state-${lastShellState}${cardMinimized ? " card-minimized" : ""}`;
   }
 
   function showReply(text) {
@@ -260,26 +319,42 @@
     activeSourceId = src.sourceId;
 
     try {
-      captureStream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          mandatory: {
-            chromeMediaSource: "desktop",
-            chromeMediaSourceId: src.sourceId,
-            maxWidth: 1280,
-            maxHeight: 1280,
-            maxFrameRate: 4,
+      try {
+        captureStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            mandatory: {
+              chromeMediaSource: "desktop",
+              chromeMediaSourceId: src.sourceId,
+              maxWidth: 1280,
+              maxHeight: 1280,
+              maxFrameRate: 4,
+            },
           },
-        },
-      });
+        });
+      } catch (_legacyErr) {
+        if (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function") {
+          captureStream = await navigator.mediaDevices.getDisplayMedia({
+            audio: false,
+            video: {
+              width: { max: 1280 },
+              height: { max: 1280 },
+              frameRate: { max: 4 },
+            },
+          });
+        } else {
+          throw _legacyErr;
+        }
+      }
       captureVideo = document.createElement("video");
       captureVideo.srcObject = captureStream;
       captureVideo.muted = true;
       await captureVideo.play();
       prevLuma = null;
       captureTimer = setInterval(() => captureTick(), 300);
-    } catch (err) {
-      showReply(`Screen capture isn't available yet: ${err.message || err}`);
+    } catch (_err) {
+      // Main process native Win32 GDI + WinRT screen capture remains active even if WebRTC stream is unavailable.
+      activeSourceId = null;
     }
   }
 
@@ -413,6 +488,8 @@
             ? " via Antigravity"
             : "";
         showReply(`Connected to ${res.planLabel || friendlyName || friendlyPlanName(spec)}${suffix}. You're all set!`);
+        userManuallyUnminimized = false;
+        syncAutoMinimizeForAntigravity();
       } else {
         showReply(`Couldn't connect yet: ${(res && res.error) || "Please sign in first and click Refresh."}`);
       }
@@ -1031,6 +1108,7 @@
       refreshPlanPill(ev.info?.provider || settings.provider);
       renderSubscriptionCards();
       renderWelcomeBanner();
+      syncAutoMinimizeForAntigravity();
       ensureScreenCapture();
     } else if (ev.type === "brain.disconnected") {
       brainConnected = false;
@@ -1042,6 +1120,7 @@
       refreshPlanPill(settings.provider);
       renderSubscriptionCards();
       renderWelcomeBanner();
+      syncAutoMinimizeForAntigravity();
     } else if (ev.type === "label") {
       const low = String(ev.label || "").toLowerCase();
       const busy = low.includes("work") || low.includes("think");
@@ -1138,6 +1217,7 @@
 
     if (state.connected) {
       brainConnected = true;
+      antigravityConnectedHint = Boolean(state.antigravityConnected);
       statusDot.className = "dot online";
       ensureScreenCapture();
     }
@@ -1147,8 +1227,9 @@
       renderSubscriptionCards();
       renderWelcomeBanner();
     } else {
-      refreshSubscriptions();
+      await refreshSubscriptions();
     }
+    syncAutoMinimizeForAntigravity();
     syncWindowSize();
   })();
 })();

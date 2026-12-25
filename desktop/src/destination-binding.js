@@ -59,6 +59,7 @@ const TARGET_INDEPENDENT_KINDS = new Set([
   "save_shortcut",
   "run_mode",
   "app_update",
+  "route_antigravity_voice",
 ]);
 
 const DESTINATION_ESTABLISHING_KINDS = new Set([

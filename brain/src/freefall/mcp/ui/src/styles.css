@@ -260,6 +260,42 @@ button:disabled {
   border-color: transparent;
 }
 
+.min-toggle-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-line);
+}
+
+.min-toggle-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--ink-inverse);
+  border-color: transparent;
+}
+
+/* Auto-minimized inline card state when connected to Antigravity */
+.app.is-minimized {
+  padding: 10px 14px;
+  gap: 8px;
+}
+
+.app.is-minimized > :not(.header):not(#shield-notice):not(#toast) {
+  display: none !important;
+}
+
+.app.is-minimized .view-mode-seg,
+.app.is-minimized #btn-refresh {
+  display: none !important;
+}
+
 /* Quiet shield notice */
 .shield-notice {
   display: flex;

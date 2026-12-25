@@ -121,18 +121,18 @@ const {
   resolveUiaExe,
 } = require("./runtime-paths");
 const { SecretRelayEngine } = require("./secret-relay");
+const { configureScreenCapturePermissions } = require("./screen-capture-permissions");
 const { SettingsStore } = require("./secrets");
 const { checkShellCommand, executeConfirmedShell } = require("./shell-lane");
 const { resolveSpatialWindow, resolveMonitorWindowMove, listWindowsOnDisplay } = require("./spatial-windows");
 const { AppTaskQueue, createCancellationToken, resolveLockKey, resolveResourceLocks } = require("./task-queue");
 const {
   detectAllSubscriptions,
-  findAgyBin,
   formatPlanLabel,
   isSubscriptionSpec,
   launchSubscriptionSignIn,
-  openVisiblePowerShell,
   resolveAutoConnectProvider,
+  routeVoiceToAntigravityApp,
 } = require("./subscriptions");
 const { UiaClient } = require("./uia-client");
 const { ScreenWatcher } = require("./watcher");
@@ -1500,6 +1500,27 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
       }
       return dispatchUserCommand(last.replayCommand, { fromWorkflow: true, expectedDestination: repeatBinding });
+    }
+
+    if (route.kind === "route_antigravity_voice") {
+      const voiceRes = await routeVoiceToAntigravityApp({
+        selfPid: process.pid,
+        focusApp: uia ? (opts) => uia.focusApp(opts) : null,
+        openExternal: shell && typeof shell.openExternal === "function" ? (u) => shell.openExternal(u) : null,
+      });
+      sendBar({ type: "say", text: voiceRes.message });
+      recordAndPushMetric({
+        lane: "L0",
+        action: clean,
+        ok: Boolean(voiceRes.ok),
+        elapsedMs: Date.now() - t0,
+        detail: "Antigravity Desktop App",
+      });
+      return {
+        ...voiceRes,
+        lane: "L0",
+        reply: voiceRes.message,
+      };
     }
 
     if (route.kind === "followup_return" || route.kind === "followup_check") {
@@ -7322,6 +7343,25 @@ function registerIpc() {
   const fromBarOnly = (ev) => barWin && !barWin.isDestroyed() && ev.sender === barWin.webContents;
   const fromApprovalOnly = (ev) => approvalWin && !approvalWin.isDestroyed() && ev.sender === approvalWin.webContents;
 
+  function isAntigravityConnectedState(cfg = store ? store.getAll() : {}) {
+    const prov = String((cfg && cfg.provider) || "").trim().toLowerCase();
+    const viaAgyProvider = prov.startsWith("agy:") || prov.startsWith("antigravity:");
+    const geminiPlan =
+      lastSubscriptions && Array.isArray(lastSubscriptions.plans)
+        ? lastSubscriptions.plans.find((p) => p && p.id === "gemini")
+        : null;
+    const viaGeminiAgy =
+      (prov.startsWith("gemini-sub:") || prov.startsWith("google-sub:")) &&
+      Boolean(geminiPlan && geminiPlan.backend === "agy" && geminiPlan.signedIn);
+    let pluginInstalled = false;
+    try {
+      const clients = detectClients();
+      const agyClient = Array.isArray(clients) ? clients.find((c) => c && c.id === "antigravity") : null;
+      pluginInstalled = Boolean(agyClient && agyClient.connected);
+    } catch {}
+    return Boolean((brain && brain.verified && (viaAgyProvider || viaGeminiAgy)) || (pluginInstalled && viaAgyProvider));
+  }
+
   ipcMain.handle("bar:get-state", (ev) => {
     if (!fromBarOnly(ev)) throw new Error("unauthorized");
     const cfg = store.getAll();
@@ -7330,6 +7370,7 @@ function registerIpc() {
       planLabel: formatPlanLabel(cfg.provider),
       subscriptions: lastSubscriptions,
       connected: Boolean(brain && brain.verified),
+      antigravityConnected: isAntigravityConnectedState(cfg),
       brainInfo: brain ? brain.brainInfo : null,
       mode: activeMode,
       label: currentLabel,
@@ -7388,44 +7429,12 @@ function registerIpc() {
 
   ipcMain.handle("bar:toggle-live", async (ev) => {
     if (!fromBarOnly(ev)) throw new Error("unauthorized");
-    // Skyfall Desktop never opens a microphone or TTS session; always route voice to Antigravity.
-    if (uia) {
-      const focused = await uia.focusApp({ query: "Antigravity", selfPid: process.pid }).catch(() => null);
-      if (focused && focused.ok) {
-        return {
-          ok: true,
-          on: false,
-          routedToAntigravity: true,
-          message:
-            "Switched to Antigravity for voice — start a Voice Call there (Skyfall Desktop is silent with zero mic contention).",
-        };
-      }
-    }
-    const agyBin = findAgyBin();
-    if (agyBin) {
-      const cleanEnv = {};
-      for (const [k, v] of Object.entries(process.env)) {
-        if (!/_(API_KEY|TOKEN|SECRET)$/i.test(k)) cleanEnv[k] = v;
-      }
-      openVisiblePowerShell(
-        "Antigravity Voice Call + Skyfall",
-        `Write-Host 'Press F6 (or type /voice live) to start an Antigravity Live Voice Call with Skyfall desktop control.' -ForegroundColor Cyan; & '${agyBin.replace(/'/g, "''")}'`,
-        cleanEnv
-      );
-      return {
-        ok: true,
-        on: false,
-        routedToAntigravity: true,
-        message:
-          "Opened Antigravity CLI — press F6 (or type /voice live) for voice calls while Skyfall executes silently in the background.",
-      };
-    }
-    return {
-      ok: true,
-      on: false,
-      routedToAntigravity: true,
-      message: "Voice calls run natively in Antigravity (Skyfall Desktop local audio is disabled).",
-    };
+    // Skyfall Desktop never opens a microphone or TTS session; always route Voice Mode to the Antigravity Desktop App (never the CLI).
+    return routeVoiceToAntigravityApp({
+      selfPid: process.pid,
+      focusApp: uia ? (opts) => uia.focusApp(opts) : null,
+      openExternal: shell && typeof shell.openExternal === "function" ? (u) => shell.openExternal(u) : null,
+    });
   });
 
   ipcMain.handle("bar:speak-reply", async (ev) => {
@@ -7612,9 +7621,11 @@ function registerIpc() {
   ipcMain.on("bar:resize", (ev, { width, height }) => {
     if (!fromBarOnly(ev)) return;
     if (barWin && !barWin.isDestroyed()) {
-      const w = Math.max(460, Math.min(780, Math.round(width || 620)));
-      const h = Math.max(96, Math.min(760, Math.round(height || 148)));
-      barWin.setSize(w, h);
+      const w = Math.max(260, Math.min(780, Math.round(width || 620)));
+      const h = Math.max(48, Math.min(760, Math.round(height || 148)));
+      const prev = barWin.getBounds();
+      const nextX = Math.round(prev.x + (prev.width - w) / 2);
+      barWin.setBounds({ x: nextX, y: prev.y, width: w, height: h });
     }
   });
 
@@ -7952,26 +7963,15 @@ if (!SMOKE_MODE) {
 }
 
 app.whenReady().then(async () => {
-  // Enforce zero audio capture / speaker sessions at the Electron Chromium session layer.
-  // Allows strictly video-only desktop screen capture for the Vision Brain while denying all mic/audio permissions.
+  // Enforce zero audio capture / speaker sessions while granting active screen/video capture permissions
+  // ("display-capture", "videoCapture", video-only "media", and setDisplayMediaRequestHandler).
   if (session && session.defaultSession) {
-    session.defaultSession.setPermissionCheckHandler((_wc, permission, _origin, details) => {
-      if (permission === "audioCapture" || permission === "speaker-selection") return false;
-      if (permission === "media" && details && details.mediaType === "audio") return false;
-      return permission === "media" && details && details.mediaType === "video";
-    });
-    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback, details) => {
-      if (permission === "audioCapture" || permission === "speaker-selection") {
-        callback(false);
-        return;
-      }
-      if (permission === "media") {
-        const types = Array.isArray(details && details.mediaTypes) ? details.mediaTypes : [];
-        const videoOnly = types.length > 0 && types.every((t) => t === "video");
-        callback(videoOnly);
-        return;
-      }
-      callback(false);
+    configureScreenCapturePermissions(session.defaultSession, {
+      getSources: () => desktopCapturer.getSources({ types: ["screen", "window"] }),
+      getActiveDisplayId: () => {
+        const d = activeDisplay || resolveCurrentDisplay();
+        return d && d.id !== undefined ? String(d.id) : "";
+      },
     });
   }
 

@@ -101,6 +101,116 @@ function findAgyBin(env = process.env, home = os.homedir()) {
   return null;
 }
 
+function findAntigravityAppBin(env = process.env, home = os.homedir()) {
+  const explicit = String((env && env.SKYFALL_ANTIGRAVITY_APP) || "").trim();
+  if (explicit && fs.existsSync(explicit) && !/\bagy(?:\.exe|\.cmd)?$/i.test(path.basename(explicit))) {
+    return explicit;
+  }
+
+  const localApp = (env && env.LOCALAPPDATA) || "";
+  const progFiles = (env && env.ProgramFiles) || "";
+  const progFilesX86 = (env && env["ProgramFiles(x86)"]) || "";
+  const candidates = [
+    localApp ? path.join(localApp, "Programs", "antigravity", "Antigravity.exe") : "",
+    localApp ? path.join(localApp, "Programs", "Antigravity", "Antigravity.exe") : "",
+    localApp ? path.join(localApp, "antigravity", "Antigravity.exe") : "",
+    path.join(home, "AppData", "Local", "Programs", "antigravity", "Antigravity.exe"),
+    path.join(home, "AppData", "Local", "Programs", "Antigravity", "Antigravity.exe"),
+    progFiles ? path.join(progFiles, "Antigravity", "Antigravity.exe") : "",
+    progFiles ? path.join(progFiles, "antigravity", "Antigravity.exe") : "",
+    progFilesX86 ? path.join(progFilesX86, "Antigravity", "Antigravity.exe") : "",
+  ];
+  const direct = findFirstExisting(candidates);
+  if (direct) return direct;
+
+  const pathDirs = String((env && env.PATH) || "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const full = path.join(dir, "Antigravity.exe");
+    if (fs.existsSync(full)) return full;
+  }
+  return null;
+}
+
+function launchAntigravityApp(appBin, deps = {}) {
+  if (!appBin) return { ok: false, error: "antigravity_app_not_found" };
+  const spawnFn = deps.spawn || spawn;
+  const child = spawnFn(appBin, [], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: false,
+  });
+  if (child && typeof child.unref === "function") child.unref();
+  return { ok: true, pid: (child && child.pid) || null, appPath: appBin };
+}
+
+async function routeVoiceToAntigravityApp(deps = {}) {
+  const focusApp = typeof deps.focusApp === "function" ? deps.focusApp : null;
+  const findApp = deps.findAntigravityAppBin || findAntigravityAppBin;
+  const launchApp = deps.launchAntigravityApp || launchAntigravityApp;
+  const openExternal = typeof deps.openExternal === "function" ? deps.openExternal : null;
+  const selfPid = Number(deps.selfPid) || process.pid;
+  const sleepMs = Math.max(1, Number(deps.sleepMs) || 250);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  if (focusApp) {
+    const focused = await focusApp({ query: "Antigravity", selfPid }).catch(() => null);
+    if (focused && focused.ok) {
+      return {
+        ok: true,
+        on: false,
+        routedToAntigravity: true,
+        target: "antigravity_app",
+        launched: false,
+        hwnd: focused.hwnd || null,
+        message:
+          "Switched to the Antigravity app for Voice Mode — start a Voice Call there (Skyfall Desktop stays silent with zero mic contention).",
+      };
+    }
+  }
+
+  const appBin = findApp();
+  if (appBin) {
+    const launched = launchApp(appBin, deps);
+    let focusedHwnd = null;
+    if (focusApp) {
+      for (let i = 0; i < 6; i++) {
+        await wait(sleepMs);
+        const focused = await focusApp({ query: "Antigravity", selfPid }).catch(() => null);
+        if (focused && focused.ok) {
+          focusedHwnd = focused.hwnd || null;
+          break;
+        }
+      }
+    }
+    return {
+      ok: true,
+      on: false,
+      routedToAntigravity: true,
+      target: "antigravity_app",
+      launched: Boolean(launched && launched.ok),
+      appPath: appBin,
+      hwnd: focusedHwnd,
+      message:
+        "Opened the Antigravity app for Voice Mode — start your Voice Call there while Skyfall runs silently in the background.",
+    };
+  }
+
+  if (openExternal) {
+    try {
+      await openExternal("antigravity://");
+    } catch {}
+  }
+  return {
+    ok: true,
+    on: false,
+    routedToAntigravity: true,
+    target: "antigravity_app",
+    launched: Boolean(openExternal),
+    message:
+      "Voice Mode runs in the Antigravity desktop app — open Antigravity to start a Voice Call.",
+  };
+}
+
 function findGeminiBin() {
   const home = os.homedir();
   const appData = process.env.APPDATA || "";
@@ -311,12 +421,12 @@ async function detectGemini(deps = {}) {
   let tagline = "Use your Google account or AI Pro plan — no API key needed.";
   if (agySignedIn) {
     planLabel = "Connected · Antigravity";
-    tagline = "Connected via Antigravity CLI — uses your Google subscription with zero API keys.";
+    tagline = "Connected via Antigravity — uses your Google subscription with zero API keys.";
   } else if (geminiSignedIn) {
     planLabel = "Connected · Google";
   } else if (agyBin) {
     planLabel = "Sign in · Antigravity";
-    tagline = "Sign in to your Google account via Antigravity CLI — no API key needed.";
+    tagline = "Sign in to your Google account via Antigravity — no API key needed.";
   } else if (geminiBin) {
     planLabel = "Sign in needed";
   }
@@ -626,6 +736,9 @@ module.exports = {
   formatPlanLabel,
   isSubscriptionSpec,
   findAgyBin,
+  findAntigravityAppBin,
+  launchAntigravityApp,
+  routeVoiceToAntigravityApp,
   findGeminiBin,
   findCodexBin,
   findClaudeBin,

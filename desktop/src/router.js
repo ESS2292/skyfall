@@ -582,6 +582,15 @@ function classifyCommand(rawInput) {
     return { lane: "L0", kind: "atlas_sync", action: "compile_recent", name: compileMatch[1].trim() };
   }
 
+  // Lane 0: Voice Mode -> always route directly to the Antigravity Desktop App (never Antigravity CLI)
+  if (
+    /^(?:(?:connect|switch|go|open|start|launch|turn\s+on|enable)\s+(?:to\s+)?)?(?:antigravity\s+)?voice(?:\s+(?:mode|call))?$/i.test(
+      text
+    )
+  ) {
+    return { lane: "L0", kind: "route_antigravity_voice" };
+  }
+
   // Lane 0: Instant background native UIA browser tab control (Chrome / Edge / Brave)
   const tabRoute = classifyBrowserTabCommand(text);
   if (tabRoute) return tabRoute;

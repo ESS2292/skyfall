@@ -29,6 +29,8 @@ let canSendMessage = false;
 let busyActions = 0;
 let activeTab = "tabs";
 let layoutMode = "essentials";
+let panelMinimized = false;
+let panelManuallyUnminimized = false;
 let setupUserExpanded = null;
 let updateDismissedTag = null;
 const UPDATE_INSTALL_CMD = "irm https://raw.githubusercontent.com/ESS2292/skyfall/main/scripts/install.ps1 | iex";
@@ -46,6 +48,8 @@ const btnRefresh = $("btn-refresh");
 const btnShieldToggle = $("btn-shield-toggle");
 const shieldBtnLabel = $("shield-btn-label");
 const btnStop = $("btn-stop");
+const btnToggleMinimize = $("btn-toggle-minimize");
+const btnToggleMinimizeLabel = $("btn-toggle-minimize-label");
 const shieldNotice = $("shield-notice");
 const shieldNoticeText = $("shield-notice-text");
 
@@ -272,6 +276,35 @@ function normalizeSnapshot(data) {
   if (data.health && typeof data.health === "object") {
     state.health = data.health;
   }
+}
+
+function setPanelMinimized(nextMinimized, { manual = false } = {}) {
+  panelMinimized = Boolean(nextMinimized);
+  if (manual) {
+    panelManuallyUnminimized = !panelMinimized;
+  }
+  if (appRoot) {
+    appRoot.classList.toggle("is-minimized", panelMinimized);
+  }
+  if (btnToggleMinimize) {
+    btnToggleMinimize.setAttribute("aria-expanded", panelMinimized ? "false" : "true");
+  }
+  if (btnToggleMinimizeLabel) {
+    btnToggleMinimizeLabel.textContent = panelMinimized ? "Unminimize" : "Minimize";
+  }
+}
+
+function syncPanelAutoMinimize() {
+  const connected = Boolean(state.status && state.status.running);
+  if (connected && !panelManuallyUnminimized) {
+    setPanelMinimized(true, { manual: false });
+  }
+}
+
+if (btnToggleMinimize) {
+  btnToggleMinimize.addEventListener("click", () => {
+    setPanelMinimized(!panelMinimized, { manual: true });
+  });
 }
 
 function applyLayoutMode(nextMode, { persist = true } = {}) {
@@ -1363,6 +1396,7 @@ app.ontoolresult = (result) => {
   if (data) {
     normalizeSnapshot(data);
     renderAll();
+    syncPanelAutoMinimize();
   }
 };
 
@@ -1387,6 +1421,7 @@ async function init() {
     if (!state.status) {
       await refreshState({ silent: true });
     }
+    syncPanelAutoMinimize();
 
     pollTimer = window.setInterval(() => {
       if (document.visibilityState === "visible" && busyActions === 0) {
