@@ -15,11 +15,13 @@ describe("Zero-TTS & Zero-Mic-Contention Guarantees", () => {
   it("contains zero speechSynthesis, SpeechSynthesisUtterance, AudioContext, or audio getUserMedia calls in desktop UI & main", () => {
     const barJs = fs.readFileSync(path.join(__dirname, "..", "ui", "bar.js"), "utf8");
     const mainJs = fs.readFileSync(path.join(__dirname, "..", "src", "main.js"), "utf8");
+    const permsJs = fs.readFileSync(path.join(__dirname, "..", "src", "screen-capture-permissions.js"), "utf8");
     const secretsJs = fs.readFileSync(path.join(__dirname, "..", "src", "secrets.js"), "utf8");
 
     for (const [name, src] of [
       ["bar.js", barJs],
       ["main.js", mainJs],
+      ["screen-capture-permissions.js", permsJs],
       ["secrets.js", secretsJs],
     ]) {
       assert.equal(/speechSynthesis/i.test(src), false, `${name} must not reference speechSynthesis`);
@@ -31,7 +33,13 @@ describe("Zero-TTS & Zero-Mic-Contention Guarantees", () => {
 
     assert.ok(mainJs.includes('appendSwitch("mute-audio")'), "main.js must mute Chromium audio output");
     assert.ok(mainJs.includes('appendSwitch("disable-speech-api")'), "main.js must disable Chromium speech API");
-    assert.ok(mainJs.includes("setPermissionRequestHandler"), "main.js must deny audioCapture/speaker-selection permissions");
+    assert.ok(
+      mainJs.includes("configureScreenCapturePermissions") &&
+        permsJs.includes("setPermissionRequestHandler") &&
+        permsJs.includes("audioCapture") &&
+        permsJs.includes("speaker-selection"),
+      "main.js + screen-capture-permissions.js must deny audioCapture/speaker-selection permissions"
+    );
     assert.ok(mainJs.includes("setAudioMuted(true)"), "main.js must mute all BrowserWindow webContents");
     assert.ok(/function createBarWindow\(\)[\s\S]*?show:\s*false/.test(mainJs), "barWin must start hidden in background engine mode");
   });
