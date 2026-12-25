@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -22,12 +23,16 @@ function desktopHarness(t, scenario) {
   const display = { id: 1, bounds: { x: 0, y: 0, width: 800, height: 600 } };
   const app = { commandLine: { appendSwitch() {} }, on() {}, whenReady: () => new Promise(() => {}) };
   const screen = { getPrimaryDisplay: () => display, getAllDisplays: () => [display] };
+  const makeWinId = (pid, hwnd) =>
+    crypto.createHash("sha256").update(`${pid}:1:${hwnd}`).digest("hex").slice(0, 32);
   const state = {
     scenario,
     appName: scenario === "browserLate" ? "Chrome" : "Notepad",
     hwnd: 11,
     pid: 50,
     windowTitle: "Untitled",
+    windowId: makeWinId(50, 11),
+    makeWinId,
     focus: { id: "edit1", elementId: "edit1", isEditable: true },
     activeTab: scenario === "browserLate" ? { id: 5, url: "https://example.org/a" } : null,
     checked: 0,
@@ -70,23 +75,32 @@ function desktopHarness(t, scenario) {
       },
     };
     uia = {
-      snapshot: async () => ({ ok: true, ...state, activeTab: undefined, elements: [] }),
+      snapshot: async () => ({ ok: true, ...state, windowId: state.makeWinId(state.pid, state.hwnd), activeTab: undefined, elements: [] }),
       focused: async () => {
         state.reads = (state.reads || 0) + 1;
         if (state.reads === 2 && state.scenario === "browserLate") {
           state.activeTab.url = "https://example.org/b";
         }
-        return { ok: true, ...state, activeTab: undefined };
+        return { ok: true, ...state, windowId: state.makeWinId(state.pid, state.hwnd), activeTab: undefined };
       },
-      find: async () => {
+      find: async (arg = {}) => {
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        if (arg.windowId && String(arg.windowId) !== liveId) {
+          return { ok: false, error: "stale_target", matches: [] };
+        }
         if (state.scenario === "findChanged") {
           state.hwnd = 99;
           state.pid = 90;
           state.appName = "Other";
+          state.windowId = state.makeWinId(90, 99);
         }
-        return { ok: true, matches: [{ n: 1, cx: 12, cy: 12, title: "Details", score: 100, x: 1, y: 1, w: 22, h: 22 }] };
+        return { ok: true, windowId: liveId, matches: [{ n: 1, cx: 12, cy: 12, title: "Details", score: 100, x: 1, y: 1, w: 22, h: 22 }] };
       },
-      act: async (arg) => {
+      act: async (arg = {}) => {
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        if (arg.windowId && String(arg.windowId) !== liveId) {
+          return { ok: false, error: "stale_target" };
+        }
         state.effects.push({ arg, hwnd: state.hwnd, doc: state.activeTab?.url });
         return { ok: true };
       },
@@ -135,7 +149,8 @@ test("executor probe keeps stable click, named activation, and browser actions o
   assert.equal(namedRes.ok, true);
   assert.equal(namedD.effects.length, 1);
   assert.equal(namedD.effects[0].hwnd, 11);
-  assert.equal(namedD.effects[0].arg.windowId, "11");
+  assert.match(namedD.effects[0].arg.windowId, /^[0-9a-f]{32}$/);
+  assert.equal(namedD.effects[0].arg.windowId, namedD.windowId);
 });
 
 test("cursor movement after pointer authorization produces zero clicks on the replacement window", async (t) => {

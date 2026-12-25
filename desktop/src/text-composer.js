@@ -288,12 +288,27 @@ class TextComposer {
     chunkSize = 24,
     charDelayMs = 16,
     token = null,
+    ownerId = null,
     shouldStop = null,
   } = {}) {
     const cleanMode = COMPOSITION_MODES.has(mode) ? mode : "literal_dictation";
     const fullCandidate = Array.isArray(chunks) ? chunks.join("") : String(text ?? replaceWith ?? "");
     const containsSecret = containsSensitiveText(fullCandidate);
     const isSensitive = !allowSensitive && containsSecret;
+    const isStopped = () =>
+      Boolean((token && token.cancelled) || (typeof shouldStop === "function" && shouldStop()));
+
+    if (isStopped()) {
+      return {
+        ok: false,
+        cancelled: true,
+        mode: cleanMode,
+        error: "cancelled",
+        insertedChars: 0,
+        insertedText: "",
+        modelCalls: 0,
+      };
+    }
 
     const dest = await this.verifyDestination({
       expectedApp,
@@ -333,9 +348,6 @@ class TextComposer {
     const boundElementId = boundElementIds[0] || "";
     const boundDocumentId = expectedDocumentId || "";
     const boundTabId = expectedTabId !== null && expectedTabId !== undefined ? expectedTabId : dest.tabId;
-
-    const isStopped = () =>
-      Boolean((token && token.cancelled) || (typeof shouldStop === "function" && shouldStop()));
 
     if (isStopped()) {
       return {
@@ -457,6 +469,8 @@ class TextComposer {
         typed = await this.win32.typeText(piece, {
           charDelayMs,
           shouldStop: isStopped,
+          token,
+          ownerId,
         });
       } catch (osErr) {
         return {
@@ -627,6 +641,9 @@ class TextComposer {
       });
       if (!recheck.ok) {
         return { ok: false, mode: "edit_replace", error: recheck.error, insertedChars: 0, modelCalls: 0, reply: recheck.reply };
+      }
+      if (isStopped()) {
+        return { ok: false, cancelled: true, mode: "edit_replace", error: "cancelled", insertedChars: 0, modelCalls: 0 };
       }
       try {
         this.win32.pressChord("ctrl+a");

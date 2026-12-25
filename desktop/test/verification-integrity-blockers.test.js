@@ -14,6 +14,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -102,8 +103,11 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
   const app = { commandLine: { appendSwitch() {} }, on() {}, whenReady: () => new Promise(() => {}) };
   const screen = { getPrimaryDisplay: () => displays[0], getAllDisplays: () => displays };
 
+  const makeWinId = (pid, hwnd) =>
+    crypto.createHash("sha256").update(`${pid}:1:${hwnd}`).digest("hex").slice(0, 32);
   const state = {
     fgHwnd: opts.fgHwnd ?? 11,
+    makeWinId,
     windows: (opts.windows || [
       {
         hwnd: 11,
@@ -127,7 +131,7 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
         restored: true,
         visible: true,
       },
-    ]).map((w) => ({ ...w, rect: { ...w.rect } })),
+    ]).map((w) => ({ ...w, windowId: w.windowId || makeWinId(w.pid, w.hwnd), rect: { ...w.rect } })),
     effects: [],
     typedChunks: [],
     heldKeys: new Set(opts.initialHeldKeys || []),
@@ -329,7 +333,7 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
           pid: fg.pid,
           appName: fg.appName,
           windowTitle: fg.title,
-          windowId: String(fg.hwnd),
+          windowId: fg.windowId || state.makeWinId(fg.pid, fg.hwnd),
           focus: { id: "edit1", elementId: "edit1", isEditable: true },
           elements: [],
         };
@@ -343,7 +347,7 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
           pid: fg.pid,
           appName: fg.appName,
           windowTitle: fg.title,
-          windowId: String(fg.hwnd),
+          windowId: fg.windowId || state.makeWinId(fg.pid, fg.hwnd),
           focus: { id: "edit1", elementId: "edit1", isEditable: true },
           isSelf: false,
         };
@@ -407,6 +411,28 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
         return { ok: Boolean(w), hwnd, appName: w ? w.appName : "", title: w ? w.title : "" };
       },
       browserTabs: async () => ({ ok: true, tabs: [] }),
+      find: async (args = {}) => {
+        const targetH = Number(args.hwnd || state.fgHwnd);
+        const w = state.windows.find((x) => x.hwnd === targetH);
+        const liveId = w ? w.windowId || state.makeWinId(w.pid, w.hwnd) : "";
+        if (args.windowId && String(args.windowId) !== liveId) {
+          return { ok: false, error: "stale_target", matches: [] };
+        }
+        return {
+          ok: true,
+          windowId: liveId,
+          matches: [{ n: 1, cx: 150, cy: 150, title: "Details", score: 100, x: 140, y: 140, w: 22, h: 22 }],
+        };
+      },
+      act: async (args = {}) => {
+        const fg = state.windows.find((x) => x.hwnd === state.fgHwnd);
+        const liveId = fg ? fg.windowId || state.makeWinId(fg.pid, fg.hwnd) : "";
+        if (args.windowId && String(args.windowId) !== liveId) {
+          return { ok: false, error: "stale_target" };
+        }
+        state.effects.push({ kind: "uia_act", arg: args, hwnd: state.fgHwnd });
+        return { ok: true };
+      },
     };
     if (state.useWindowStateOp) {
       uia.windowState = async (args = {}) => {
@@ -419,10 +445,12 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
         if (!w) {
           return { ok: true, querySucceeded: true, hwnd, exists: false, visible: false, state: "closed" };
         }
+        const liveId = w.windowId || state.makeWinId(w.pid, w.hwnd);
         return {
           ok: true,
           querySucceeded: true,
           hwnd: w.hwnd,
+          windowId: liveId,
           exists: true,
           visible: w.visible !== false,
           pid: w.pid,
@@ -432,7 +460,10 @@ async function createRealHttpBridgeHarness(t, opts = {}) {
           maximized: Boolean(w.maximized),
           restored: w.restored !== false,
           hasModalDialog: Boolean(w.hasModalDialog),
-          handleReused: Boolean(args.expectedPid && w.pid !== Number(args.expectedPid)),
+          handleReused: Boolean(
+            (args.expectedPid && w.pid !== Number(args.expectedPid)) ||
+              (args.expectedWindowId && String(args.expectedWindowId) !== liveId)
+          ),
           rect: { ...w.rect },
         };
       };
@@ -1031,9 +1062,19 @@ test("Blocker 2 (Cases 1-17): End-to-end operationId & authoritative server-side
     );
     await new Promise((r) => setTimeout(r, 20));
 
-    // Issue correlated /v1/stop targeting op-active-A
+    // Issue correlated /v1/stop targeting op-active-A and immediately dispatch a concurrent independent command
+    // WITHOUT waiting for pOpA to finish first (ensures a new command never revives stopped typing!)
     const stopRes = await httpJson("POST", h.port, "/v1/stop", { operationId: "op-active-A" }, h.token);
-    const [resA, resB] = await Promise.all([pOpA, pOpB]);
+    const pConcurrent = httpJson(
+      "POST",
+      h.port,
+      "/v1/do",
+      { command: "show numbers", mode: "drive", operationId: "op-concurrent-after-stop" },
+      h.token
+    );
+    const [resA, resB, resConcurrent] = await Promise.all([pOpA, pOpB, pConcurrent]);
+    assert.equal(resConcurrent.json.ok, true);
+    assert.ok(h.state.typedChunks.length < 40, "Stopped opA must never revive to full 40-char payload");
 
     // Case 3: Valid active cancellation correlation
     assert.equal(stopRes.json.ok, true);

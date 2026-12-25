@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -53,12 +54,15 @@ async function createBridgeHarness(t, opts = {}) {
   const display = { id: 1, bounds: { x: 0, y: 0, width: 800, height: 600 } };
   const app = { commandLine: { appendSwitch() {} }, on() {}, whenReady: () => new Promise(() => {}) };
   const screen = { getPrimaryDisplay: () => display, getAllDisplays: () => [display] };
+  const makeWinId = (pid, hwnd) =>
+    crypto.createHash("sha256").update(`${pid}:1:${hwnd}`).digest("hex").slice(0, 32);
   const state = {
     appName: "Notepad",
     hwnd: 11,
     pid: 50,
     windowTitle: "Test Window A",
-    windowId: "11",
+    windowId: makeWinId(50, 11),
+    makeWinId,
     focus: { id: "edit1", elementId: "edit1", isEditable: true },
     closed: false,
     reads: 0,
@@ -112,13 +116,57 @@ async function createBridgeHarness(t, opts = {}) {
         if (state.closed) return { ok: false, error: "window_closed" };
         return { ok: true, ...state };
       },
-      windows: async () => ({ ok: true, windows: state.closed ? [] : [{ hwnd: state.hwnd, pid: state.pid, appName: state.appName, title: state.windowTitle }] }),
-      browserTabs: async () => ({ ok: true, tabs: [] }),
-      find: async () => ({
+      windows: async () => ({
         ok: true,
-        matches: state.closed ? [] : [{ n: 1, cx: 12, cy: 12, title: "Details", score: 100, x: 1, y: 1, w: 22, h: 22 }],
+        querySucceeded: true,
+        complete: true,
+        truncated: false,
+        windows: state.closed
+          ? []
+          : [{ hwnd: state.hwnd, pid: state.pid, appName: state.appName, title: state.windowTitle, windowId: state.makeWinId(state.pid, state.hwnd) }],
       }),
-      act: async (arg) => {
+      windowState: async (arg = {}) => {
+        if (state.closed || Number(arg.hwnd) !== state.hwnd) {
+          return { ok: true, querySucceeded: true, hwnd: Number(arg.hwnd || 0), exists: false, handleReused: false };
+        }
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        return {
+          ok: true,
+          querySucceeded: true,
+          hwnd: state.hwnd,
+          pid: state.pid,
+          appName: state.appName,
+          title: state.windowTitle,
+          windowId: liveId,
+          exists: true,
+          visible: true,
+          minimized: false,
+          maximized: false,
+          restored: true,
+          hasModalDialog: false,
+          handleReused: Boolean(
+            (arg.expectedPid && Number(arg.expectedPid) !== state.pid) ||
+              (arg.expectedWindowId && String(arg.expectedWindowId) !== liveId)
+          ),
+        };
+      },
+      browserTabs: async () => ({ ok: true, tabs: [] }),
+      find: async (arg = {}) => {
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        if (arg.windowId && String(arg.windowId) !== liveId) {
+          return { ok: false, error: "stale_target", matches: [] };
+        }
+        return {
+          ok: true,
+          windowId: liveId,
+          matches: state.closed ? [] : [{ n: 1, cx: 12, cy: 12, title: "Details", score: 100, x: 1, y: 1, w: 22, h: 22 }],
+        };
+      },
+      act: async (arg = {}) => {
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        if (arg.windowId && String(arg.windowId) !== liveId) {
+          return { ok: false, error: "stale_target" };
+        }
         state.effects.push({ kind: "uia_act", arg, hwnd: state.hwnd, pid: state.pid });
         return { ok: true };
       },

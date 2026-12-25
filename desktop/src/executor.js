@@ -154,10 +154,39 @@ class CommandExecutor {
     this.clockNow = clockNow || (() => Date.now() / 1000);
     this.selfPid = selfPid;
     this.aborted = false;
+    this._activeTokens = new Set();
     this.lastFrameMapping = null;
     this.lastElements = [];
     this.lastWindowId = "";
     this.lastPasswordRects = [];
+  }
+
+  _createScopedToken(externalToken = null) {
+    const scoped = {
+      cancelled: Boolean(externalToken && externalToken.cancelled),
+      reason: (externalToken && externalToken.reason) || null,
+      cancel(r = "aborted") {
+        if (scoped.cancelled) return;
+        scoped.cancelled = true;
+        scoped.reason = String(r || "aborted");
+      },
+    };
+    let unsub = null;
+    if (externalToken && !externalToken.cancelled && typeof externalToken.onCancel === "function") {
+      unsub = externalToken.onCancel((r) => scoped.cancel(r || "cancelled"));
+    }
+    this._activeTokens.add(scoped);
+    return {
+      token: scoped,
+      dispose: () => {
+        this._activeTokens.delete(scoped);
+        if (typeof unsub === "function") {
+          try {
+            unsub();
+          } catch {}
+        }
+      },
+    };
   }
 
   setContext({ frameMapping, elements, windowId, passwordRects }) {
@@ -167,8 +196,14 @@ class CommandExecutor {
     if (passwordRects) this.lastPasswordRects = passwordRects;
   }
 
-  abort() {
+  abort(reason = "aborted") {
     this.aborted = true;
+    for (const tok of Array.from(this._activeTokens)) {
+      try {
+        tok.cancel(reason);
+      } catch {}
+    }
+    this._activeTokens.clear();
     if (this.win32 && typeof this.win32.releaseAll === "function") {
       return this.win32.releaseAll();
     }
@@ -203,110 +238,140 @@ class CommandExecutor {
     return this.lastElements.find((e) => e.n === n) || null;
   }
 
-  async executeBatch(cmds, sessionMode) {
-    this.resetAbort();
+  async executeBatch(cmds, sessionMode, opts = {}) {
+    const { token: batchToken, dispose } = this._createScopedToken(opts && opts.token ? opts.token : null);
+    const ownerId = (opts && opts.ownerId) || null;
     const results = [];
-    for (const cmd of cmds) {
-      if (this.aborted) {
-        results.push({ cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "aborted" });
-        continue;
+    try {
+      for (const cmd of cmds) {
+        if (batchToken.cancelled) {
+          results.push({ cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "aborted" });
+          continue;
+        }
+        const mode = cmd.mode || sessionMode || "dry-run";
+        const res = await this.executeOne(cmd, mode, { token: batchToken, ownerId });
+        results.push(res);
+        if (!res.ok) break;
       }
-      const mode = cmd.mode || sessionMode || "dry-run";
-      const res = await this.executeOne(cmd, mode);
-      results.push(res);
-      if (!res.ok) break;
+      return results;
+    } finally {
+      dispose();
     }
-    return results;
   }
 
-  async executeOne(cmd, mode) {
-    const at = this.clockNow();
-    const tokens = tokenizeLine(cmd.line);
-    if (!tokens.length) {
-      return { cmd_id: cmd.cmd_id, ok: false, at, error: "bad_command" };
-    }
-    const verb = tokens[0].value.toLowerCase();
-
-    // 1) Guide / Draw commands work in EVERY mode (including Guide) and never inject OS input.
-    if (DRAW_VERBS.has(verb)) {
-      return this._handleDraw(cmd, verb, tokens);
-    }
-
-    // 2) Non-acting utility commands
-    if (verb === "wait") {
-      const ms = Math.max(0, Math.min(10000, parseNum(tokens[1], 300)));
-      await sleep(ms);
-      return { cmd_id: cmd.cmd_id, ok: !this.aborted, at: this.clockNow(), observed: { via: "noop" } };
-    }
-
-    if (verb === "copy" && cmd.image && cmd.image.png && this.clipboard) {
-      try {
-        const { nativeImage } = require("electron");
-        const img = nativeImage.createFromBuffer(Buffer.from(cmd.image.png, "base64"));
-        this.clipboard.writeImage(img);
-        return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "noop" } };
-      } catch (err) {
-        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: String(err.message || "copy_failed") };
-      }
-    }
-
-    // 3) Hard mode gates: Guide NEVER acts; Dry-run only visualizes on overlay.
-    if (mode === "guide") {
-      return { cmd_id: cmd.cmd_id, ok: false, at, error: "bad_command" };
-    }
-
-    if (mode === "dry-run") {
-      const pt = this._resolveVisualPoint(cmd, verb, tokens);
-      if (pt) {
-        this.overlaySink({ kind: "cursor", state: "working", x: pt.x, y: pt.y, ripple: true, label: cmd.line });
-      }
-      return {
-        cmd_id: cmd.cmd_id,
-        ok: true,
-        at: this.clockNow(),
-        observed: { via: "dry-run", planned: [cmd.line] },
-      };
-    }
-
-    // 4) Live execution (`background` or `drive`)
+  async executeOne(cmd, mode, opts = {}) {
+    const { token: opToken, dispose } = this._createScopedToken(opts && opts.token ? opts.token : null);
+    const ownerId = (opts && opts.ownerId) || null;
+    const isCancelled = () => Boolean(opToken.cancelled);
     try {
-      const out = await this._executeLive(cmd, verb, tokens, mode);
-      if (this.aborted && this.win32 && typeof this.win32.releaseAll === "function") {
-        let rel = null;
+      const at = this.clockNow();
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at, error: "cancelled" };
+      }
+      const tokens = tokenizeLine(cmd.line);
+      if (!tokens.length) {
+        return { cmd_id: cmd.cmd_id, ok: false, at, error: "bad_command" };
+      }
+      const verb = tokens[0].value.toLowerCase();
+
+      // 1) Guide / Draw commands work in EVERY mode (including Guide) and never inject OS input.
+      if (DRAW_VERBS.has(verb)) {
+        return this._handleDraw(cmd, verb, tokens);
+      }
+
+      // 2) Non-acting utility commands
+      if (verb === "wait") {
+        const ms = Math.max(0, Math.min(10000, parseNum(tokens[1], 300)));
+        await sleep(ms);
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: !isCancelled(),
+          ...(isCancelled() ? { error: "cancelled" } : {}),
+          at: this.clockNow(),
+          observed: { via: "noop" },
+        };
+      }
+
+      if (verb === "copy" && cmd.image && cmd.image.png && this.clipboard) {
         try {
-          rel = this.win32.releaseAll();
-        } catch {}
-        if (rel && rel.ok === false) {
-          return {
-            ...out,
-            ok: false,
-            error: "input_release_failed",
-            cleanup: rel.cleanup || null,
-          };
+          const { nativeImage } = require("electron");
+          const img = nativeImage.createFromBuffer(Buffer.from(cmd.image.png, "base64"));
+          this.clipboard.writeImage(img);
+          return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "noop" } };
+        } catch (err) {
+          return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: String(err.message || "copy_failed") };
         }
       }
-      return out;
-    } catch (err) {
-      // Upgrade 17 invariant: guarantee held keys and mouse buttons are released on failure.
-      let cleanup = (err && err.cleanup) || null;
-      if (this.win32 && typeof this.win32.releaseAll === "function") {
-        const needsRetry =
-          !cleanup ||
-          (typeof this.win32.heldNames === "function" && this.win32.heldNames().length > 0);
-        if (needsRetry) {
+
+      // 3) Hard mode gates: Guide NEVER acts; Dry-run only visualizes on overlay.
+      if (mode === "guide") {
+        return { cmd_id: cmd.cmd_id, ok: false, at, error: "bad_command" };
+      }
+
+      if (mode === "dry-run") {
+        const pt = this._resolveVisualPoint(cmd, verb, tokens);
+        if (pt) {
+          this.overlaySink({ kind: "cursor", state: "working", x: pt.x, y: pt.y, ripple: true, label: cmd.line });
+        }
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: true,
+          at: this.clockNow(),
+          observed: { via: "dry-run", planned: [cmd.line] },
+        };
+      }
+
+      // 4) Live execution (`background` or `drive`)
+      try {
+        const out = await this._executeLive(cmd, verb, tokens, mode, { token: opToken, ownerId, isCancelled });
+        if (isCancelled() && this.win32) {
+          let rel = null;
           try {
-            const rel = this.win32.releaseAll();
-            cleanup = (rel && rel.cleanup) || cleanup;
+            if (ownerId && typeof this.win32.releaseOwnedBy === "function") {
+              rel = this.win32.releaseOwnedBy(ownerId);
+            } else if (typeof this.win32.heldNames === "function" && this.win32.heldNames().length > 0 && typeof this.win32.releaseAll === "function") {
+              rel = this.win32.releaseAll();
+            }
           } catch {}
+          if (rel && rel.ok === false) {
+            return {
+              ...out,
+              ok: false,
+              error: "input_release_failed",
+              cleanup: rel.cleanup || rel || null,
+            };
+          }
         }
+        return out;
+      } catch (err) {
+        // Upgrade 17 invariant: guarantee held keys and mouse buttons are released on failure.
+        let cleanup = (err && err.cleanup) || null;
+        if (this.win32) {
+          const needsRetry =
+            !cleanup ||
+            (typeof this.win32.heldNames === "function" && this.win32.heldNames().length > 0);
+          if (needsRetry) {
+            try {
+              const rel =
+                ownerId && typeof this.win32.releaseOwnedBy === "function"
+                  ? this.win32.releaseOwnedBy(ownerId)
+                  : typeof this.win32.releaseAll === "function"
+                    ? this.win32.releaseAll()
+                    : null;
+              cleanup = (rel && rel.cleanup) || rel || cleanup;
+            } catch {}
+          }
+        }
+        return {
+          cmd_id: cmd.cmd_id,
+          ok: false,
+          at: this.clockNow(),
+          error: String(err && err.message ? err.message : "execution_failed"),
+          ...(cleanup ? { cleanup, releaseFailed: cleanup.ok === false } : {}),
+        };
       }
-      return {
-        cmd_id: cmd.cmd_id,
-        ok: false,
-        at: this.clockNow(),
-        error: String(err && err.message ? err.message : "execution_failed"),
-        ...(cleanup ? { cleanup, releaseFailed: cleanup.ok === false } : {}),
-      };
+    } finally {
+      dispose();
     }
   }
 
@@ -466,7 +531,13 @@ class CommandExecutor {
     return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "overlay" } };
   }
 
-  async _executeLive(cmd, verb, tokens, mode) {
+  async _executeLive(cmd, verb, tokens, mode, execCtx = {}) {
+    const opToken = execCtx.token || null;
+    const ownerId = execCtx.ownerId || null;
+    const isCancelled = execCtx.isCancelled || (() => Boolean(opToken && opToken.cancelled));
+    if (isCancelled()) {
+      return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+    }
     // Element-indexed UIA actions (`press #N`, `focus #N`, `type #N "text"`) — zero-mouse in Background mode!
     const elemIdx = parseElementIndex(tokens[1]);
     if (elemIdx !== null && (verb === "press" || verb === "focus" || verb === "type")) {
@@ -477,6 +548,9 @@ class CommandExecutor {
       const textArg = verb === "type" && tokens[2] ? tokens[2].value : "";
       if (!this.lastWindowId) {
         return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "missing_destination_evidence" };
+      }
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
       }
       const axRes = await this.uiaClient.act({
         n: elemIdx,
@@ -498,7 +572,13 @@ class CommandExecutor {
             selfPid: this.selfPid,
           });
           if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
-          await this.win32.typeText(textArg, { shouldStop: () => this.aborted });
+          if (isCancelled()) {
+            return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+          }
+          const typed = await this.win32.typeText(textArg, { shouldStop: isCancelled, token: opToken, ownerId });
+          if (typed && (typed.interrupted || typed.ok === false)) {
+            return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: typed.error || "interrupted" };
+          }
           return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "ax-insert" } };
         }
         return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: axRes.via || "ax-press" } };
@@ -523,10 +603,25 @@ class CommandExecutor {
         selfPid: this.selfPid,
       });
       if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
-      await this.win32.borrowAndAct(el.cx, el.cy, () => this.win32.clickAt(el.cx, el.cy, "left", 1));
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
+      await this.win32.borrowAndAct(el.cx, el.cy, () => {
+        if (isCancelled()) return;
+        this.win32.clickAt(el.cx, el.cy, "left", 1);
+      });
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
       if (verb === "type") {
         await sleep(30);
-        await this.win32.typeText(textArg, { shouldStop: () => this.aborted });
+        if (isCancelled()) {
+          return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+        }
+        const typed = await this.win32.typeText(textArg, { shouldStop: isCancelled, token: opToken, ownerId });
+        if (typed && (typed.interrupted || typed.ok === false)) {
+          return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: typed.error || "interrupted" };
+        }
       }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
@@ -548,9 +643,12 @@ class CommandExecutor {
       }
       this.overlaySink({ kind: "cursor", state: "working", x: pt.x, y: pt.y });
       if (mode === "drive") {
+        if (isCancelled()) {
+          return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+        }
         if (verb === "hover" && typeof this.win32.hover === "function") {
-          const hRes = await this.win32.hover(pt.x, pt.y, { shouldStop: () => this.aborted });
-          if (hRes && hRes.interrupted) {
+          const hRes = await this.win32.hover(pt.x, pt.y, { shouldStop: isCancelled, token: opToken });
+          if (hRes && (hRes.interrupted || hRes.ok === false)) {
             return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "aborted" };
           }
         } else {
@@ -579,13 +677,22 @@ class CommandExecutor {
         selfPid: this.selfPid,
       });
       if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
 
       this.overlaySink({ kind: "cursor", state: "working", x: pt.x, y: pt.y, ripple: true });
       if (mode === "background") {
         // Dual-cursor borrowing: user keeps their mouse pointer right back in <40ms!
-        await this.win32.borrowAndAct(pt.x, pt.y, () => this.win32.clickAt(pt.x, pt.y, button, count));
+        await this.win32.borrowAndAct(pt.x, pt.y, () => {
+          if (isCancelled()) return;
+          this.win32.clickAt(pt.x, pt.y, button, count);
+        });
       } else {
         this.win32.clickAt(pt.x, pt.y, button, count);
+      }
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
       }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
@@ -615,10 +722,15 @@ class CommandExecutor {
         selfPid: this.selfPid,
       });
       if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
       this.overlaySink({ kind: "cursor", state: "working", x: p2.x, y: p2.y });
       const dragRes = await this.win32.drag(p1.x, p1.y, p2.x, p2.y, {
         button: "left",
-        shouldStop: () => this.aborted,
+        shouldStop: isCancelled,
+        token: opToken,
+        ownerId,
       });
       if (dragRes && (dragRes.interrupted || dragRes.ok === false)) {
         return {
@@ -633,15 +745,24 @@ class CommandExecutor {
     }
 
     if (verb === "scroll") {
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
       const pt = mapFrameToScreen(parseNum(tokens[1]), parseNum(tokens[2]), this.lastFrameMapping);
       const dx = parseNum(tokens[3], 0);
       const dy = parseNum(tokens[4], 0);
       this.overlaySink({ kind: "cursor", state: "working", x: pt.x, y: pt.y });
       if (mode === "background") {
-        await this.win32.borrowAndAct(pt.x, pt.y, () => this.win32.scroll(dx, dy));
+        await this.win32.borrowAndAct(pt.x, pt.y, () => {
+          if (isCancelled()) return;
+          this.win32.scroll(dx, dy);
+        });
       } else {
         this.win32.move(pt.x, pt.y);
         this.win32.scroll(dx, dy);
+      }
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
       }
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
@@ -653,7 +774,7 @@ class CommandExecutor {
       let boundHwnd = 0;
       let boundFocusId = "";
       for (let i = 0; i < Math.max(1, pieces.length); i++) {
-        if (this.aborted) {
+        if (isCancelled()) {
           return {
             cmd_id: cmd.cmd_id,
             ok: false,
@@ -704,8 +825,17 @@ class CommandExecutor {
             }
           }
         }
+        if (isCancelled()) {
+          return {
+            cmd_id: cmd.cmd_id,
+            ok: false,
+            at: this.clockNow(),
+            error: "interrupted",
+            observed: { via: "hid-events", insertedChars },
+          };
+        }
         if (!pieces.length) break;
-        const typed = await this.win32.typeText(pieces[i], { shouldStop: () => this.aborted });
+        const typed = await this.win32.typeText(pieces[i], { shouldStop: isCancelled, token: opToken, ownerId });
         insertedChars += typed && typeof typed.insertedChars === "number" ? typed.insertedChars : Array.from(pieces[i]).length;
         if (typed && (typed.interrupted || typed.ok === false)) {
           return {
@@ -727,12 +857,15 @@ class CommandExecutor {
     }
 
     if (verb === "hold") {
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
       const keyName = tokens[1] ? tokens[1].value : "";
       const maxHoldMs = parseNum(tokens[2], 5000);
       if (!this.win32 || typeof this.win32.holdKey !== "function") {
         return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "hold_unavailable" };
       }
-      this.win32.holdKey(keyName, { maxHoldMs });
+      this.win32.holdKey(keyName, { maxHoldMs, ownerId });
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }
 
@@ -813,6 +946,9 @@ class CommandExecutor {
         selfPid: this.selfPid,
       });
       if (!check.ok) return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: check.error };
+      if (isCancelled()) {
+        return { cmd_id: cmd.cmd_id, ok: false, at: this.clockNow(), error: "cancelled" };
+      }
       this.win32.pressChord(chord);
       return { cmd_id: cmd.cmd_id, ok: true, at: this.clockNow(), observed: { via: "hid-events" } };
     }

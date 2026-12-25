@@ -547,6 +547,7 @@ class AppTaskQueue {
             try {
               this.onTimeout({
                 taskId: next.id,
+                operationId: next.operationId || null,
                 lockKey: next.lockKey,
                 lockKeys: next.lockKeys,
                 command: next.command,

@@ -67,6 +67,8 @@ async function runParallelBatch(
     taskQueue = null,
     activeApp = "",
     forceSequential = false,
+    token = null,
+    operationId = null,
   } = {}
 ) {
   const t0 = Date.now();
@@ -101,11 +103,28 @@ async function runParallelBatch(
   // Run independent parallel-safe lanes simultaneously while per-lock queues serialize any colliding resources.
   const parallelTask = Promise.allSettled(
     parallelItems.map(async (item) => {
+      if (token && token.cancelled) {
+        results[item.index] = {
+          index: item.index,
+          command: item.command,
+          lockKey: item.lockKey,
+          lockKeys: item.lockKeys,
+          parallel: true,
+          ok: false,
+          cancelled: true,
+          cancelledBeforeExecution: true,
+          skipped: true,
+          error: "cancelled_by_stop",
+        };
+        return;
+      }
       const res = await queue.enqueue({
         lockKey: item.lockKey,
         lockKeys: item.lockKeys,
         command: item.command,
-        fn: () => executeOne(item.command, { mode, isBatchChild: true }),
+        token,
+        operationId,
+        fn: ({ token: stepToken }) => executeOne(item.command, { mode, isBatchChild: true, token: stepToken }),
       });
       results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, lockKeys: item.lockKeys, parallel: true, ...res };
     })
@@ -113,8 +132,14 @@ async function runParallelBatch(
 
   const serialTask = (async () => {
     let abortRemaining = false;
+    let abortReason = "prerequisite_failed";
     for (const item of serialItems) {
+      if (token && token.cancelled) {
+        abortRemaining = true;
+        abortReason = "cancelled_by_stop";
+      }
       if (abortRemaining) {
+        const wasCancelled = abortReason === "cancelled_by_stop";
         results[item.index] = {
           index: item.index,
           command: item.command,
@@ -122,20 +147,41 @@ async function runParallelBatch(
           parallel: false,
           ok: false,
           skipped: true,
-          error: "prerequisite_failed",
-          reply: `Skipped "${item.command}" because the preceding step did not succeed.`,
+          ...(wasCancelled ? { cancelled: true, cancelledBeforeExecution: true } : {}),
+          error: abortReason,
+          reply: wasCancelled
+            ? `Skipped "${item.command}" because execution was stopped.`
+            : `Skipped "${item.command}" because the preceding step did not succeed.`,
         };
         continue;
       }
       try {
         const res = await queue.enqueue({
           lockKey: forceSequential ? item.lockKey : "foreground",
+          lockKeys: forceSequential ? item.lockKeys : undefined,
           command: item.command,
-          fn: () => executeOne(item.command, { mode, isBatchChild: true, sequentialStep: forceSequential }),
+          token,
+          operationId,
+          fn: ({ token: stepToken }) =>
+            executeOne(item.command, { mode, isBatchChild: true, sequentialStep: forceSequential, token: stepToken }),
         });
         results[item.index] = { index: item.index, command: item.command, lockKey: item.lockKey, parallel: false, ...res };
-        if (forceSequential && (!res || !res.ok)) {
+        if (
+          (token && token.cancelled) ||
+          (res &&
+            (res.cancelled === true ||
+              res.interrupted === true ||
+              res.error === "cancelled" ||
+              res.error === "cancelled_by_stop" ||
+              res.error === "interrupted" ||
+              res.error === "interrupted_while_composing" ||
+              res.error === "aborted"))
+        ) {
           abortRemaining = true;
+          abortReason = "cancelled_by_stop";
+        } else if (forceSequential && (!res || !res.ok)) {
+          abortRemaining = true;
+          abortReason = "prerequisite_failed";
         }
       } catch (err) {
         results[item.index] = {
@@ -146,7 +192,10 @@ async function runParallelBatch(
           ok: false,
           error: String((err && err.message) || err),
         };
-        if (forceSequential) abortRemaining = true;
+        if (forceSequential || (token && token.cancelled)) {
+          abortRemaining = true;
+          abortReason = token && token.cancelled ? "cancelled_by_stop" : "prerequisite_failed";
+        }
       }
     }
   })();
@@ -162,9 +211,51 @@ async function runParallelBatch(
   const okCount = results.filter((r) => r && r.ok).length;
   const sumMs = results.reduce((acc, r) => acc + (Number(r.elapsedMs) || 0), 0);
   const elapsedMs = Date.now() - t0;
+  const sumInsertedChars = results.reduce((acc, r) => {
+    if (!r) return acc;
+    const n =
+      typeof r.insertedChars === "number"
+        ? r.insertedChars
+        : r.partialProgress && typeof r.partialProgress.insertedChars === "number"
+          ? r.partialProgress.insertedChars
+          : 0;
+    return acc + Math.max(0, n);
+  }, 0);
+  const anyStepCancelled = results.some(
+    (r) =>
+      r &&
+      !r.ok &&
+      (r.cancelled === true ||
+        r.interrupted === true ||
+        r.error === "cancelled" ||
+        r.error === "cancelled_by_stop" ||
+        r.error === "interrupted" ||
+        r.error === "interrupted_while_composing" ||
+        r.error === "aborted")
+  );
+  const allOk = okCount === results.length;
+  const wasCancelled = Boolean(!allOk && (anyStepCancelled || (token && token.cancelled)));
+  const anyStarted = Boolean(
+    okCount > 0 ||
+      sumInsertedChars > 0 ||
+      results.some((r) => r && !r.cancelledBeforeExecution && !r.skipped && (r.ok || r.interrupted || (r.partialProgress && r.partialProgress.started)))
+  );
 
   return {
-    ok: okCount === results.length,
+    ok: allOk,
+    ...(wasCancelled
+      ? {
+          cancelled: true,
+          interrupted: anyStarted,
+          cancelledBeforeExecution: !anyStarted,
+          error: !anyStarted ? "cancelled_by_stop" : "cancelled",
+        }
+      : {}),
+    insertedChars: sumInsertedChars,
+    partialProgress: {
+      started: anyStarted,
+      insertedChars: sumInsertedChars,
+    },
     partialOk: okCount > 0 && okCount < results.length,
     total: results.length,
     succeeded: okCount,

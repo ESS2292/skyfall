@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -59,8 +60,11 @@ async function createDesktopBridgeHarness(t, opts = {}) {
   const app = { commandLine: { appendSwitch() {} }, on() {}, whenReady: () => new Promise(() => {}) };
   const screen = { getPrimaryDisplay: () => displays[0], getAllDisplays: () => displays };
 
+  const makeWinId = (pid, hwnd) =>
+    crypto.createHash("sha256").update(`${pid}:1:${hwnd}`).digest("hex").slice(0, 32);
   const state = {
     fgHwnd: opts.fgHwnd ?? 11,
+    makeWinId,
     windows: (opts.windows || [
       {
         hwnd: 11,
@@ -82,7 +86,7 @@ async function createDesktopBridgeHarness(t, opts = {}) {
         maximized: false,
         restored: true,
       },
-    ]).map((w) => ({ ...w, rect: { ...w.rect } })),
+    ]).map((w) => ({ ...w, windowId: w.windowId || makeWinId(w.pid, w.hwnd), rect: { ...w.rect } })),
     effects: [],
     windowsHook: opts.windowsHook || null,
     windowStateHook: opts.windowStateHook || null,
@@ -131,12 +135,28 @@ async function createDesktopBridgeHarness(t, opts = {}) {
       snapshot: async () => {
         const fg = state.windows.find((w) => w.hwnd === state.fgHwnd);
         if (!fg) return { ok: false, elements: [] };
-        return { ok: true, hwnd: fg.hwnd, pid: fg.pid, appName: fg.appName, windowTitle: fg.title, elements: [] };
+        return {
+          ok: true,
+          hwnd: fg.hwnd,
+          pid: fg.pid,
+          appName: fg.appName,
+          windowTitle: fg.title,
+          windowId: fg.windowId || state.makeWinId(fg.pid, fg.hwnd),
+          elements: [],
+        };
       },
       focused: async () => {
         const fg = state.windows.find((w) => w.hwnd === state.fgHwnd);
         if (!fg) return { ok: false };
-        return { ok: true, hwnd: fg.hwnd, pid: fg.pid, appName: fg.appName, windowTitle: fg.title, isSelf: false };
+        return {
+          ok: true,
+          hwnd: fg.hwnd,
+          pid: fg.pid,
+          appName: fg.appName,
+          windowTitle: fg.title,
+          windowId: fg.windowId || state.makeWinId(fg.pid, fg.hwnd),
+          isSelf: false,
+        };
       },
       windows: async (args = {}) => {
         if (typeof state.windowsHook === "function") {
@@ -221,10 +241,12 @@ async function createDesktopBridgeHarness(t, opts = {}) {
         if (!w) {
           return { ok: true, querySucceeded: true, hwnd, exists: false, visible: false, state: "closed" };
         }
+        const liveId = w.windowId || state.makeWinId(w.pid, w.hwnd);
         return {
           ok: true,
           querySucceeded: true,
           hwnd: w.hwnd,
+          windowId: liveId,
           exists: true,
           visible: w.visible !== false,
           pid: w.pid,
@@ -234,7 +256,10 @@ async function createDesktopBridgeHarness(t, opts = {}) {
           maximized: w.maximized,
           restored: w.restored,
           hasModalDialog: Boolean(w.hasModalDialog),
-          handleReused: Boolean(args.expectedPid && w.pid !== Number(args.expectedPid)),
+          handleReused: Boolean(
+            (args.expectedPid && w.pid !== Number(args.expectedPid)) ||
+              (args.expectedWindowId && String(args.expectedWindowId) !== liveId)
+          ),
           rect: { ...w.rect },
         };
       };
@@ -344,6 +369,7 @@ test("Blocker 3 (Cases 1-10): Window close requires authoritative postcondition 
             ok: true,
             querySucceeded: true,
             hwnd: 11,
+            windowId: st.makeWinId(50, 11),
             exists: true,
             visible: true,
             pid: 50,

@@ -531,6 +531,9 @@ function classifyCommand(rawInput) {
   if (/^(?:play\s*\/?\s*pause|toggle\s+play|(?:play|pause|resume)\s+(?:the\s+|my\s+)?(?:music|audio|media|song|track|video)|pause)$/i.test(text)) {
     return { lane: "L0", kind: "media_key", key: "media_play_pause", repeats: 1, label: "Toggled play/pause" };
   }
+  if (/^stop\s+(?:the\s+|my\s+)?(?:music|audio|media|song|track|playback)$/i.test(text)) {
+    return { lane: "L0", kind: "media_key", key: "media_stop", repeats: 1, label: "Stopped media playback" };
+  }
   if (/^(?:next\s+(?:song|track)|skip\s+(?:song|track))$/i.test(text)) {
     return { lane: "L0", kind: "media_key", key: "media_next_track", repeats: 1, label: "Skipped to next track" };
   }

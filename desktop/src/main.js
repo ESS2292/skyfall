@@ -104,6 +104,7 @@ const {
   authorizeDestinationEffect,
   reconcileDestinationEvidence,
   captureDestinationBinding,
+  cleanSuppliedWindowId,
   validateExpectedTarget,
   formatTargetedWindow,
 } = require("./destination-binding");
@@ -170,6 +171,37 @@ let readOnlyScope = false;
 let lastRendererFrameAt = 0;
 let bridgeReplyCollector = null;
 const replyCollectorStore = new AsyncLocalStorage();
+const operationContextStore = new AsyncLocalStorage();
+
+function getActiveOperationToken(explicitToken = null) {
+  if (explicitToken) return explicitToken;
+  const ctx = operationContextStore.getStore();
+  return (ctx && ctx.token) || null;
+}
+
+function getActiveOperationOwnerId(explicitOwnerId = null) {
+  if (explicitOwnerId) return explicitOwnerId;
+  const ctx = operationContextStore.getStore();
+  return (ctx && ctx.ownerId) || null;
+}
+
+function isCurrentOperationCancelled(explicitToken = null) {
+  const tok = getActiveOperationToken(explicitToken);
+  return Boolean(tok && tok.cancelled);
+}
+
+function resolveVerifiedWindowId(expectedDestination, liveObs = null) {
+  const targetHwnd = Number((expectedDestination && expectedDestination.hwnd) || (liveObs && liveObs.hwnd) || 0);
+  const callerWinId = cleanSuppliedWindowId(expectedDestination && expectedDestination.windowId, targetHwnd);
+  if (callerWinId) return callerWinId;
+  if (liveObs && liveObs.windowId !== undefined && liveObs.windowId !== null) {
+    const helperWinId = String(liveObs.windowId).trim();
+    if (helperWinId && (!targetHwnd || !liveObs.hwnd || Number(liveObs.hwnd) === targetHwnd)) {
+      return helperWinId;
+    }
+  }
+  return "";
+}
 const crashShield = new CrashShield({
   onError: (entry) => {
     try {
@@ -193,8 +225,10 @@ let appTaskQueue = new AppTaskQueue({
   onTimeout: (info) => {
     crashShield.noteRecovery("taskTimeouts", `Released lock ${info.lockKey} after ${info.timeoutMs}ms`);
     try {
-      if (executor) executor.abort();
-      else if (win32 && typeof win32.releaseAll === "function") win32.releaseAll();
+      const ownerKey = (info && (info.operationId || info.taskId)) || null;
+      if (ownerKey && win32 && typeof win32.releaseOwnedBy === "function") {
+        win32.releaseOwnedBy(ownerKey);
+      }
     } catch {}
   },
 });
@@ -784,7 +818,11 @@ function triggerHardStop(source = "escape") {
   if (visionBudget) visionBudget.endTask();
   if (coachSession) coachSession.stop("stopped", { silent: true });
   if (perceptionEngine) perceptionEngine.stopSession();
-  proposalAccumulator.reset();
+  if (brain && brain.sessionId) {
+    proposalAccumulator.resetForSession(brain.sessionId, sessionManager.state.generation);
+  } else {
+    proposalAccumulator.reset();
+  }
   if (uia && typeof uia.takeover === "function") {
     uia.takeover({ mode: "disarm" }).catch(() => {});
   }
@@ -1046,14 +1084,62 @@ function commandFeedback(command, res, elapsedMs, { fromWorkflow, isBatchChild, 
   return result;
 }
 
+function hasActiveSkyfallWork() {
+  const q = appTaskQueue ? appTaskQueue.status() : { activeCount: 0, queuedCount: 0 };
+  return Boolean(
+    isBusy ||
+      brainTaskActive ||
+      cancellationController.hasActiveTokens() ||
+      operationTracker.hasActiveOperations() ||
+      q.activeCount > 0 ||
+      q.queuedCount > 0
+  );
+}
+
 async function dispatchUserCommand(rawText, opts = {}) {
   const startedAt = Date.now();
   const route = classifyCommand(rawText);
   const mode = activeMode;
+  let normalizedOpts = opts || {};
+  if (normalizedOpts.expectedDestination && typeof normalizedOpts.expectedDestination === "object") {
+    normalizedOpts = {
+      ...normalizedOpts,
+      expectedDestination: {
+        ...normalizedOpts.expectedDestination,
+        windowId: cleanSuppliedWindowId(
+          normalizedOpts.expectedDestination.windowId,
+          normalizedOpts.expectedDestination.hwnd
+        ),
+      },
+    };
+  }
+  const inheritedToken = getActiveOperationToken(normalizedOpts.token || null);
+  const isStopCmd = Boolean(route && route.kind === "correction_stop");
+  const ownToken =
+    !inheritedToken && !isStopCmd
+      ? cancellationController.createOperationToken({
+          operationId: normalizedOpts.operationId || null,
+          source: "dispatch_user_command",
+        })
+      : null;
+  const opToken = inheritedToken || ownToken;
+  const ownerId = getActiveOperationOwnerId(
+    normalizedOpts.ownerId || normalizedOpts.operationId || (opToken ? opToken.id : null)
+  );
+  const invokeCore = () =>
+    dispatchUserCommandCore(rawText, {
+      ...normalizedOpts,
+      route,
+      token: opToken,
+      ownerId,
+    });
   try {
-    const res = await dispatchUserCommandCore(rawText, { ...opts, route });
-    return commandFeedback(rawText, res, Date.now() - startedAt, { ...opts, mode, route });
+    const res = opToken
+      ? await operationContextStore.run({ token: opToken, ownerId }, invokeCore)
+      : await invokeCore();
+    return commandFeedback(rawText, res, Date.now() - startedAt, { ...normalizedOpts, mode, route });
   } finally {
+    if (ownToken) ownToken.unregister();
     if (!isReadOnlyRoute(route) && snapshotCache) {
       snapshotCache.noteMutation();
       snapshotCache.schedulePrewarm(() => !isQuitting && !manualShieldPaused);
@@ -1061,11 +1147,16 @@ async function dispatchUserCommand(rawText, opts = {}) {
   }
 }
 
-async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false, route, onBrainStart, expectedDestination = null } = {}) {
+async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchChild = false, route, onBrainStart, expectedDestination = null, token = null, ownerId = null } = {}) {
   const clean = String(rawText || "").trim();
   if (!clean) return { ok: false };
   const t0 = Date.now();
   const cfg = store.getAll();
+  const opToken = getActiveOperationToken(token);
+  const opOwnerId = getActiveOperationOwnerId(ownerId || (opToken ? opToken.id : null));
+  if (opToken && opToken.cancelled && !(route && (route.kind === "correction_stop" || isReleaseOnly(route)))) {
+    return { ok: false, cancelled: true, lane: (route && route.lane) || "L0", error: "cancelled" };
+  }
 
   // Compound command automatic decomposition & sequential/parallel fan-out
   if (!fromWorkflow && !isBatchChild) {
@@ -1075,19 +1166,33 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const batchRes = await runParallelBatch(parts, {
         classify: classifyCommand,
         executeOne: async (cmd, stepOpts = {}) => {
+          const stepToken = (stepOpts && stepOpts.token) || opToken;
+          if (stepToken && stepToken.cancelled) {
+            return { ok: false, cancelled: true, error: "cancelled" };
+          }
           // If a sequential chain just opened or switched to an app before typing/clicking, allow brief focus settle.
           if (stepOpts && stepOpts.sequentialStep) {
             const subRoute = classifyCommand(cmd);
             if (subRoute && (subRoute.kind === "type_text" || subRoute.kind === "chord" || subRoute.kind === "uia_click_named")) {
               await new Promise((r) => setTimeout(r, 60));
+              if (stepToken && stepToken.cancelled) {
+                return { ok: false, cancelled: true, error: "cancelled" };
+              }
               await refreshUiaSnapshot().catch(() => null);
             }
           }
-          return dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination });
+          return dispatchUserCommand(cmd, {
+            isBatchChild: true,
+            expectedDestination,
+            token: stepToken,
+            ownerId: opOwnerId,
+          });
         },
         taskQueue: appTaskQueue,
         activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
         forceSequential: decomposed.hasSequentialDependency,
+        token: opToken,
+        operationId: opOwnerId,
       });
       sendBar({ type: "say", text: batchRes.reply });
       recordAndPushMetric({
@@ -1149,6 +1254,15 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       sendBar({ type: "say", text: `Running shortcut "${wfMatch.workflow.name}" (${wfMatch.resolvedSteps.length} step${wfMatch.resolvedSteps.length === 1 ? "" : "s"})…` });
       let lastTargetedWindow = null;
       for (const step of wfMatch.resolvedSteps) {
+        if (isCurrentOperationCancelled(opToken)) {
+          return {
+            ok: false,
+            cancelled: true,
+            lane: "L0",
+            error: "cancelled",
+            targetedWindow: null,
+          };
+        }
         const stepRoute = classifyCommand(step);
         const stepIsSpatial = Boolean(
           stepRoute && (stepRoute.kind === "monitor_window_move" || (stepRoute.kind === "spatial_window" && isSpatialMutation(stepRoute)))
@@ -1182,7 +1296,12 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           stepIsSpatial && currentBinding && currentBinding.autoForegroundBinding && !currentBinding.explicitCallerTarget
             ? { arrivalForegroundHwnd: Number(currentBinding.hwnd || 0), autoForegroundBinding: true }
             : currentBinding;
-        const r = await dispatchUserCommand(step, { fromWorkflow: true, expectedDestination: forwardedBinding });
+        const r = await dispatchUserCommand(step, {
+          fromWorkflow: true,
+          expectedDestination: forwardedBinding,
+          token: opToken,
+          ownerId: opOwnerId,
+        });
         if (!r || !r.ok) {
           let cleanup = null;
           if (win32 && typeof win32.heldNames === "function" && win32.heldNames().length > 0) {
@@ -1246,21 +1365,22 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     // Live Corrections & Redirection (Phase 17 Upgrade 10)
     if (route.kind === "correction_stop") {
       const qBefore = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0, activeCount: 0 };
-      const wasActive = Boolean(isBusy || brainTaskActive || qBefore.activeCount > 0 || qBefore.queuedCount > 0);
-      const released = triggerHardStop("voice-correction");
+      const wasActive = hasActiveSkyfallWork();
+      const released = wasActive ? triggerHardStop("voice-correction") : [];
       const lastEntry = followUpMemory ? followUpMemory.latestActionable({ maxAgeMs: 12000 }) : null;
       const msg =
-        route.scope === "typing"
+        route.scope === "typing" && wasActive
           ? `Stopped typing immediately${qBefore.queuedCount ? ` and cancelled ${qBefore.queuedCount} queued step(s)` : ""}.`
           : wasActive
             ? `Stopped active task and cancelled ${qBefore.queuedCount} queued command(s).`
             : lastEntry && lastEntry.reversibility === "irreversible"
               ? `Nothing pending to cancel — "${lastEntry.command}" already finished.`
-              : "Stopped.";
+              : "Nothing is running right now.";
       sendBar({ type: "say", text: msg });
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: "correction_stop" });
       return {
         ok: true,
+        stopped: true,
         lane: "L0",
         cancelledPending: qBefore.queuedCount,
         interruptedActive: wasActive,
@@ -1280,7 +1400,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     if (route.kind === "correction_replace") {
       const qBefore = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0 };
       const cancelledPending = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
-      if (isBusy || brainTaskActive) {
+      if (hasActiveSkyfallWork()) {
         triggerHardStop("voice-redirection");
       }
       const repRes = await dispatchUserCommand(route.replacementCommand, { fromWorkflow: true, expectedDestination });
@@ -1847,7 +1967,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         expectedDocumentId: (expectedDestination && expectedDestination.documentId) || destCheck.documentId || "",
         expectedElementId: (expectedDestination && (expectedDestination.runtimeId || expectedDestination.elementId)) || destCheck.runtimeId || destCheck.elementId || "",
         expectedRuntimeId: (expectedDestination && expectedDestination.runtimeId) || destCheck.runtimeId || "",
-        shouldStop: () => Boolean((executor && executor.aborted) || !cancellationController.isEpochCurrent(activeExecutionEpoch)),
+        token: opToken,
+        ownerId: opOwnerId,
+        shouldStop: () => isCurrentOperationCancelled(opToken),
       });
       const msg = compRes.ok
         ? `Typed ${compRes.insertedChars} character(s) (${Date.now() - t0} ms)`
@@ -1927,7 +2049,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         expectedDocumentId: (expectedDestination && expectedDestination.documentId) || destCheck.documentId || "",
         expectedElementId: (expectedDestination && (expectedDestination.runtimeId || expectedDestination.elementId)) || destCheck.runtimeId || destCheck.elementId || "",
         expectedRuntimeId: (expectedDestination && expectedDestination.runtimeId) || destCheck.runtimeId || "",
-        shouldStop: () => Boolean((executor && executor.aborted) || !cancellationController.isEpochCurrent(activeExecutionEpoch)),
+        token: opToken,
+        ownerId: opOwnerId,
+        shouldStop: () => isCurrentOperationCancelled(opToken),
       });
       sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
       recordAndPushMetric({ lane: "L0", action: redactActionSummary(clean), ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: route.mode });
@@ -1962,7 +2086,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const verb = route.kind === "key_hold" ? `hold ${route.key}` : `release ${route.key}`;
       let res;
       try {
-        res = await executor.executeOne({ cmd_id: `kh_${Date.now()}`, line: verb }, activeMode);
+        res = await executor.executeOne(
+          { cmd_id: `kh_${Date.now()}`, line: verb },
+          activeMode,
+          { token: opToken, ownerId: opOwnerId }
+        );
       } catch (err) {
         res = { ok: false, error: (err && err.message) || "release_failed" };
       }
@@ -2154,6 +2282,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destCheck.ok) {
         return { ok: false, lane: "L0", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
+      if (isCurrentOperationCancelled(opToken)) {
+        return { ok: false, cancelled: true, lane: "L0", error: "cancelled", targetedWindow: null };
+      }
       const repeats = Math.max(1, Math.min(10, Number(route.repeats) || 1));
       if (win32 && typeof win32.pressChord === "function") {
         for (let i = 0; i < repeats; i++) {
@@ -2192,6 +2323,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const clickFinal = verifyLivePointerTarget(destCheck.pointer, expectedDestination);
       if (!clickFinal.ok) {
         return { ok: false, lane: "L0", error: clickFinal.error || "destination_changed", reply: clickFinal.reply };
+      }
+      if (isCurrentOperationCancelled(opToken)) {
+        return { ok: false, cancelled: true, lane: "L0", error: "cancelled", targetedWindow: null };
       }
       if (win32 && typeof win32.clickAt === "function") {
         win32.clickAt(ptr.x, ptr.y, route.button || "left", route.count || 1);
@@ -2298,7 +2432,15 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `${modeWord}: ${route.chord}` });
         return { ok: true, lane: "L0" };
       }
-      const res = await executor.executeOne({ cmd_id: `l0_${Date.now()}`, line: `press ${route.chord}` }, activeMode);
+      if (isCurrentOperationCancelled(opToken)) {
+        return { ok: false, cancelled: true, lane: "L0", error: "cancelled", targetedWindow: null };
+      }
+      bindExecutorDestination(chordStillValid, expectedDestination);
+      const res = await executor.executeOne(
+        { cmd_id: `l0_${Date.now()}`, line: `press ${route.chord}` },
+        activeMode,
+        { token: opToken, ownerId: opOwnerId }
+      );
       sendBar({ type: "say", text: res.ok ? `${route.label} — done instantly (${Date.now() - t0} ms)` : `Blocked: ${res.error}` });
       recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: route.chord });
       const targetedWindow = res.ok ? formatTargetedWindow(chordStillValid) : null;
@@ -2335,6 +2477,9 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       const scrollFinal = verifyLivePointerTarget(destCheck.pointer, expectedDestination);
       if (!scrollFinal.ok) {
         return { ok: false, lane: "L0", error: scrollFinal.error || "destination_changed", reply: scrollFinal.reply };
+      }
+      if (isCurrentOperationCancelled(opToken)) {
+        return { ok: false, cancelled: true, lane: "L0", error: "cancelled", targetedWindow: null };
       }
       win32.scroll(route.dx, route.dy);
       recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: `Scrolled` });
@@ -2506,7 +2651,11 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       // If UIA set focus only on an edit control for `type ... here`, send the keystrokes cleanly.
       if (finalOk && route.action === "type" && finalVia === "ax-cursor-focus-only" && route.text) {
         const escaped = route.text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const typeRes = await executor.executeOne({ cmd_id: `cur_type_${Date.now()}`, line: `type "${escaped}"` }, activeMode);
+        const typeRes = await executor.executeOne(
+          { cmd_id: `cur_type_${Date.now()}`, line: `type "${escaped}"` },
+          activeMode,
+          { token: opToken, ownerId: opOwnerId }
+        );
         finalOk = Boolean(typeRes && typeRes.ok);
         finalVia = "ax-cursor-focus-type";
       }
@@ -2546,19 +2695,29 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!numberedStillValid.ok) {
         return { ok: false, lane: "L1", error: numberedStillValid.error || "destination_changed", reply: numberedStillValid.reply };
       }
-      const res = await executor.executeOne({ cmd_id: `num_${Date.now()}`, line: `${route.action} #${route.n}` }, activeMode);
+      if (isCurrentOperationCancelled(opToken)) {
+        return { ok: false, cancelled: true, lane: "L1", error: "cancelled" };
+      }
+      bindExecutorDestination(numberedStillValid, expectedDestination);
+      const res = await executor.executeOne(
+        { cmd_id: `num_${Date.now()}`, line: `${route.action} #${route.n}` },
+        activeMode,
+        { token: opToken, ownerId: opOwnerId }
+      );
       sendBar({ type: "say", text: res.ok ? `Clicked #${route.n} (${Date.now() - t0} ms)` : `Couldn't click #${route.n}: ${res.error}` });
       recordAndPushMetric({ lane: "L1", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: res.observed?.via || res.error });
-      return { ok: res.ok, lane: "L1" };
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}), lane: "L1" };
     }
 
     if (route.kind === "uia_hover" || route.kind === "uia_drag") {
-      await getUiaSnapshotFast(800);
+      const warmSnapRes = await getUiaSnapshotFast(800);
+      const warmSnap = (warmSnapRes && warmSnapRes.snapshot) || lastUiaSnapshot;
+      const hoverDragWinId = resolveVerifiedWindowId(expectedDestination, warmSnap);
       if (route.kind === "uia_hover") {
         const found = await uia.find({
           query: route.query,
           hwnd: (expectedDestination && expectedDestination.hwnd) || 0,
-          windowId: (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || "",
+          ...(hoverDragWinId ? { windowId: hoverDragWinId } : {}),
         });
         const top = found && found.ok && found.matches && found.matches[0];
         if (!top || top.score < 70) {
@@ -2572,7 +2731,17 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           if (!destCheck.ok) {
             return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
           }
-          await win32.hover(top.cx, top.cy, { speed: cfg.cursorSpeed || "fast", shouldStop: () => Boolean(executor && executor.aborted) });
+          if (isCurrentOperationCancelled(opToken)) {
+            return { ok: false, cancelled: true, lane: "L1", error: "cancelled" };
+          }
+          const hRes = await win32.hover(top.cx, top.cy, {
+            speed: cfg.cursorSpeed || "fast",
+            token: opToken,
+            shouldStop: () => isCurrentOperationCancelled(opToken),
+          });
+          if (hRes && (hRes.interrupted || hRes.ok === false)) {
+            return { ok: false, cancelled: true, lane: "L1", error: "cancelled" };
+          }
         }
         const msg = `Hovered over "${top.title}" (${Date.now() - t0} ms)`;
         sendBar({ type: "say", text: msg });
@@ -2584,12 +2753,12 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         uia.find({
           query: route.sourceQuery,
           hwnd: (expectedDestination && expectedDestination.hwnd) || 0,
-          windowId: (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || "",
+          ...(hoverDragWinId ? { windowId: hoverDragWinId } : {}),
         }),
         uia.find({
           query: route.targetQuery,
           hwnd: (expectedDestination && expectedDestination.hwnd) || 0,
-          windowId: (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || "",
+          ...(hoverDragWinId ? { windowId: hoverDragWinId } : {}),
         }),
       ]);
       const src = srcFound && srcFound.ok && srcFound.matches && srcFound.matches[0];
@@ -2613,14 +2782,21 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (!destEnd.ok) {
         return { ok: false, lane: "L1", error: destEnd.error || "destination_changed", reply: destEnd.reply };
       }
-      bindExecutorDestination(destCheck, expectedDestination);
-      const dragRes = await executor.executeOne({ cmd_id: `drag_${Date.now()}`, line: `drag #${src.n} #${dst.n}` }, activeMode);
+      if (isCurrentOperationCancelled(opToken)) {
+        return { ok: false, cancelled: true, lane: "L1", error: "cancelled" };
+      }
+      bindExecutorDestination(destEnd, expectedDestination);
+      const dragRes = await executor.executeOne(
+        { cmd_id: `drag_${Date.now()}`, line: `drag #${src.n} #${dst.n}` },
+        activeMode,
+        { token: opToken, ownerId: opOwnerId }
+      );
       const msg = dragRes.ok
         ? `Dragged "${src.title}" to "${dst.title}" (${Date.now() - t0} ms)`
         : `Couldn't complete drag: ${dragRes.error}`;
       sendBar({ type: "say", text: msg });
       recordAndPushMetric({ lane: "L1", action: clean, ok: dragRes.ok, elapsedMs: Date.now() - t0, detail: `${src.title} -> ${dst.title}` });
-      return { ok: dragRes.ok, lane: "L1", reply: msg };
+      return { ok: dragRes.ok, ...(dragRes.error ? { error: dragRes.error } : {}), lane: "L1", reply: msg };
     }
 
     if (route.kind === "uia_point" || route.kind === "uia_click_named") {
@@ -2629,9 +2805,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         return { ok: false, lane: "L1", error: destCheck.error || "destination_changed", reply: destCheck.reply };
       }
       bindExecutorDestination(destCheck, expectedDestination);
+      const resolvedWinId = resolveVerifiedWindowId(expectedDestination, destCheck);
       const findScope = {
         hwnd: (expectedDestination && expectedDestination.hwnd) || destCheck.hwnd || 0,
-        windowId: String((expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) || destCheck.windowId || destCheck.hwnd || ""),
+        ...(resolvedWinId ? { windowId: resolvedWinId } : {}),
       };
       // Pre-bound fast path: reuse the warm snapshot when provably valid; retry with a fresh walk on any miss.
       const warm = await getUiaSnapshotFast(1500);
@@ -2760,15 +2937,26 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         if (!beforeAct.ok) {
           return { ok: false, lane: "L1", error: beforeAct.error || "destination_changed", reply: beforeAct.reply };
         }
+        if (isCurrentOperationCancelled(opToken)) {
+          return { ok: false, cancelled: true, lane: "L1", error: "cancelled" };
+        }
         let actualActAuth = beforeAct;
         bindExecutorDestination(beforeAct, expectedDestination);
         let res;
         if ((route.button && route.button !== "left") || (route.count && route.count > 1)) {
           const clickVerb = route.count === 2 ? "double" : "click";
           const btnPart = route.button && route.button !== "left" ? ` ${route.button}` : "";
-          res = await executor.executeOne({ cmd_id: `uia_btn_${Date.now()}`, line: `${clickVerb} ${top.cx} ${top.cy}${btnPart}` }, activeMode);
+          res = await executor.executeOne(
+            { cmd_id: `uia_btn_${Date.now()}`, line: `${clickVerb} ${top.cx} ${top.cy}${btnPart}` },
+            activeMode,
+            { token: opToken, ownerId: opOwnerId }
+          );
         } else {
-          res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+          res = await executor.executeOne(
+            { cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` },
+            activeMode,
+            { token: opToken, ownerId: opOwnerId }
+          );
         }
         if (!res.ok && warm.cached && /stale/i.test(String(res.error || "")) && !authDecision.requiresApproval) {
           await refreshUiaSnapshot();
@@ -2789,11 +2977,18 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             if (!retryAuth.ok) {
               return { ok: false, lane: "L1", error: retryAuth.error || "destination_changed", reply: retryAuth.reply };
             }
+            if (isCurrentOperationCancelled(opToken)) {
+              return { ok: false, cancelled: true, lane: "L1", error: "cancelled" };
+            }
             bindExecutorDestination(retryAuth, expectedDestination);
             actualActAuth = retryAuth;
             top = retop;
             found = refound;
-            res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
+            res = await executor.executeOne(
+              { cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` },
+              activeMode,
+              { token: opToken, ownerId: opOwnerId }
+            );
           }
         }
         sendBar({ type: "say", text: res.ok ? `Clicked "${top.title}" instantly (${Date.now() - t0} ms)` : `Couldn't click "${top.title}": ${res.error}` });
@@ -3488,9 +3683,16 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       }
     }
     isBusy = true;
+    const aiBatchToken = cancellationController.createOperationToken({
+      operationId: currentTaskId || null,
+      source: "brain_commands",
+    });
+    const aiOwnerId = currentTaskId || aiBatchToken.id;
     const t0 = Date.now();
     try {
-      const results = await executor.executeBatch(cmds, activeMode);
+      const results = await operationContextStore.run({ token: aiBatchToken, ownerId: aiOwnerId }, () =>
+        executor.executeBatch(cmds, activeMode, { token: aiBatchToken, ownerId: aiOwnerId })
+      );
       brain.sendCommandResults(results);
       recordAndPushMetric({
         lane: "L4",
@@ -3501,6 +3703,7 @@ async function _connectBrainFromSettingsImpl(opts = {}) {
       });
       sendBar({ type: "commands.done", count: results.length, ok: results.every((r) => r.ok) });
     } finally {
+      aiBatchToken.unregister();
       isBusy = false;
     }
   });
@@ -3667,8 +3870,6 @@ async function executeLiveUndo({ onlyIfRecentMs = 0 } = {}) {
     reply: `No automatic undo path is available for "${entry.command}".`,
   };
 }
-
-let activeExecutionEpoch = 1;
 
 function getAuthoritativeHeldInputState() {
   const nowIso = new Date().toISOString();
@@ -3838,12 +4039,68 @@ function handleBridgeStop(body = {}) {
 
 async function handleBridgeDo(opts = {}) {
   const rawOperationId = opts && Object.prototype.hasOwnProperty.call(opts, "operationId") ? opts.operationId : null;
+  const preRoute = classifyCommand(opts && opts.command);
+  if (preRoute && preRoute.kind === "correction_stop") {
+    if (rawOperationId !== null && rawOperationId !== undefined) {
+      if (!isValidOperationId(rawOperationId)) {
+        return {
+          ok: false,
+          error: "invalid_operation_id",
+          reply: "operationId must be a 1..128 character string matching [A-Za-z0-9._:-].",
+          targetedWindow: null,
+        };
+      }
+      const existing = operationTracker.getRecord(rawOperationId);
+      if (existing && !existing.terminal) {
+        return {
+          ok: false,
+          error: "duplicate_active_operation_id",
+          reply: `operationId "${rawOperationId}" is already active (${existing.state}).`,
+          targetedWindow: null,
+        };
+      }
+    }
+    // Execute stop immediately BEFORE the queue so it never waits behind active typing or escalates to AI.
+    const stopOut = await dispatchUserCommand(opts.command, { mode: opts.mode || null });
+    const stopBegin = operationTracker.beginOperation({
+      operationId: rawOperationId,
+      commandSummary: redactActionSummary(opts && opts.command),
+      arrivalEpoch: cancellationController.currentEpoch(),
+    });
+    const stopOpId = stopBegin.ok ? stopBegin.operationId : rawOperationId || operationTracker.generateOperationId("op");
+    if (stopBegin.ok) {
+      operationTracker.markExecuting(stopOpId, cancellationController.currentEpoch());
+      operationTracker.finalizeOperation(stopOpId, {
+        ok: true,
+        cancelled: false,
+        cancelledBeforeExecution: false,
+        completedBeforeStop: true,
+        currentEpoch: cancellationController.currentEpoch(),
+      });
+    }
+    return {
+      ...stopOut,
+      ok: true,
+      stopped: true,
+      operationId: stopOpId,
+      targetedWindow: null,
+    };
+  }
+
   const opBegin = operationTracker.beginOperation({
     operationId: rawOperationId,
     commandSummary: redactActionSummary(opts && opts.command),
     arrivalEpoch: cancellationController.currentEpoch(),
   });
   if (!opBegin.ok) {
+    if (opBegin.error === "duplicate_active_operation_id") {
+      return {
+        ok: false,
+        error: "duplicate_active_operation_id",
+        reply: `operationId "${rawOperationId}" is already active (${opBegin.activeState || "executing"}).`,
+        targetedWindow: null,
+      };
+    }
     return {
       ok: false,
       error: "invalid_operation_id",
@@ -3852,26 +4109,45 @@ async function handleBridgeDo(opts = {}) {
     };
   }
   const opId = opBegin.operationId;
-  const out = await handleBridgeDoInner({ ...opts, operationId: opId });
+  const opToken = cancellationController.createOperationToken({
+    operationId: opId,
+    source: "bridge_do",
+  });
+  let out;
+  try {
+    out = await operationContextStore.run({ token: opToken, ownerId: opId }, () =>
+      handleBridgeDoInner({ ...opts, operationId: opId, token: opToken })
+    );
+  } finally {
+    opToken.unregister();
+  }
   const isQueuedCancel = Boolean(
     (out && out.cancelledBeforeExecution === true) ||
-      (out && out.error === "cancelled_by_stop") ||
+      (out && out.error === "cancelled_by_stop" && !(out && out.partialProgress && out.partialProgress.started)) ||
       (opBegin.record && opBegin.record.cancelledBeforeExecution === true)
   );
+  const outExplicitlyCancelled = Boolean(
+    out &&
+      (out.cancelled === true ||
+        out.interrupted === true ||
+        out.error === "cancelled" ||
+        out.error === "cancelled_by_stop" ||
+        out.error === "interrupted" ||
+        out.error === "interrupted_while_composing" ||
+        out.error === "aborted")
+  );
+  const completedBeforeStop = Boolean(
+    !isQueuedCancel && !outExplicitlyCancelled && out && out.ok === true
+  );
   const isCancelled = Boolean(
-    isQueuedCancel ||
-      (out &&
-        (out.cancelled === true ||
-          out.error === "cancelled" ||
-          out.error === "interrupted" ||
-          out.error === "interrupted_while_composing" ||
-          out.error === "aborted")) ||
-      operationTracker.isCancelled(opId)
+    !completedBeforeStop &&
+      (isQueuedCancel || outExplicitlyCancelled || opToken.cancelled || operationTracker.isCancelled(opId))
   );
   const finalRec = operationTracker.finalizeOperation(opId, {
     ok: Boolean(out && out.ok && !isCancelled),
     cancelled: isCancelled,
     cancelledBeforeExecution: isQueuedCancel,
+    completedBeforeStop,
     currentEpoch: cancellationController.currentEpoch(),
   });
   if (!isCancelled) {
@@ -3881,21 +4157,36 @@ async function handleBridgeDo(opts = {}) {
     };
   }
   const heldInput = getAuthoritativeHeldInputState();
-  const effectiveEpoch = (finalRec && finalRec.affectedByEpoch) || (out && out.cancelEpoch) || cancellationController.currentEpoch();
-  const insertedChars = Number((out && out.insertedChars) || 0);
+  const effectiveEpoch =
+    (finalRec && finalRec.affectedByEpoch) ||
+    opToken.cancelledAtEpoch ||
+    (out && out.cancelEpoch) ||
+    cancellationController.currentEpoch();
+  const insertedChars = Number(
+    (out && typeof out.insertedChars === "number"
+      ? out.insertedChars
+      : out && out.partialProgress && typeof out.partialProgress.insertedChars === "number"
+        ? out.partialProgress.insertedChars
+        : 0) || 0
+  );
+  const partialStarted = Boolean(
+    !isQueuedCancel &&
+      (insertedChars > 0 || Boolean(out && out.partialProgress && out.partialProgress.started))
+  );
   return {
     ...out,
     ok: false,
     cancelled: true,
-    interrupted: Boolean(!isQueuedCancel && finalRec && finalRec.interrupted),
+    interrupted: Boolean(!isQueuedCancel && (partialStarted || (finalRec && finalRec.interrupted))),
     cancelledBeforeExecution: isQueuedCancel,
     cancellationState: isQueuedCancel ? "cancelled_before_execution" : "cancelled_during_execution",
     error: isQueuedCancel ? "cancelled_by_stop" : (out && out.error && out.error !== "Done" ? out.error : "cancelled"),
-    cancelReason: (finalRec && finalRec.cancelReason) || "cancelled",
+    cancelReason: (finalRec && finalRec.cancelReason) || opToken.reason || "cancelled",
     cancelEpoch: effectiveEpoch,
     operationId: opId,
+    insertedChars,
     partialProgress: {
-      started: !isQueuedCancel && (insertedChars > 0 || Boolean(out && out.partialProgress)),
+      started: partialStarted,
       insertedChars,
     },
     ...(finalRec && finalRec.cleanup ? { cleanup: finalRec.cleanup } : {}),
@@ -3904,7 +4195,15 @@ async function handleBridgeDo(opts = {}) {
   };
 }
 
-async function handleBridgeDoInner({ command, mode, fromHook = false, allowDuplicate = false, expectedDestination = null, operationId = null }) {
+async function handleBridgeDoInner({
+  command,
+  mode,
+  fromHook = false,
+  allowDuplicate = false,
+  expectedDestination = null,
+  operationId = null,
+  token = null,
+}) {
   const t0 = Date.now();
   const cfg = store.getAll();
   const route = classifyCommand(command);
@@ -4059,7 +4358,7 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
       appName: String(recipient.appName || ""),
       processName: String(recipient.appName || "").toLowerCase(),
       windowTitle: String(recipient.title || ""),
-      windowId: recipient.hwnd ? String(recipient.hwnd) : "",
+      windowId: cleanSuppliedWindowId(recipient.windowId, recipient.hwnd) || "",
       spatialBoundTarget: true,
       explicitCallerTarget: hadExplicitCallerTarget,
       arrivalForegroundHwnd: arrivalFg,
@@ -4111,9 +4410,11 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
   }
   const sessionActionId = sessionManager.enqueuePendingAction({ command, lockKeys });
 
-  const runCore = async () => {
-    if (operationId && operationTracker.isCancelled(operationId)) {
-      const rec = operationTracker.getRecord(operationId);
+  const runCore = async (queueCtx = {}) => {
+    const taskToken = (queueCtx && queueCtx.token) || token;
+    const isOpCancelledNow = () => Boolean((token && token.cancelled) || (taskToken && taskToken.cancelled));
+    if ((operationId && operationTracker.isCancelled(operationId)) || isOpCancelledNow()) {
+      const rec = operationId ? operationTracker.getRecord(operationId) : null;
       sessionManager.completeAction({
         actionId: sessionActionId,
         command,
@@ -4131,19 +4432,15 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
         cancelledBeforeExecution: true,
         interrupted: false,
         error: "cancelled_by_stop",
-        cancelEpoch: (rec && rec.affectedByEpoch) || cancellationController.currentEpoch(),
-        operationId: String(operationId),
+        cancelEpoch: (rec && rec.affectedByEpoch) || (token && token.cancelledAtEpoch) || cancellationController.currentEpoch(),
+        ...(operationId ? { operationId: String(operationId) } : {}),
         targetedWindow: null,
         elapsedMs: Date.now() - t0,
       };
     }
     const execEpochNow = cancellationController.currentEpoch();
-    activeExecutionEpoch = execEpochNow;
     if (operationId) {
       operationTracker.markExecuting(operationId, execEpochNow);
-    }
-    if (executor && typeof executor.resetAbort === "function") {
-      executor.resetAbort();
     }
     const prevMode = activeMode;
     const looksLikePointOrGuide = /^(?:point\b|highlight\b|show me\b|demo\b|showcase\b)/i.test(command);
@@ -4222,8 +4519,12 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
             const timer = setTimeout(() => {
               brainTaskActive = false;
               isBusy = false;
-              if (executor) executor.abort();
-              else if (win32 && typeof win32.releaseAll === "function") win32.releaseAll();
+              if (taskToken && typeof taskToken.cancel === "function") taskToken.cancel("l4_timeout");
+              if (token && typeof token.cancel === "function") token.cancel("l4_timeout");
+              const l4Owner = operationId || (token && token.id) || null;
+              if (l4Owner && win32 && typeof win32.releaseOwnedBy === "function") {
+                win32.releaseOwnedBy(l4Owner);
+              }
               if (l4CapturePump) l4CapturePump.stop();
               if (visionBudget) visionBudget.endTask();
               finalizePendingL4Metric(false, "timeout_25s");
@@ -4241,7 +4542,6 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
 
         const beforeSnap = lastUiaSnapshot ? { ...lastUiaSnapshot } : null;
         if (beforeSnap) sessionManager.updateObservation(beforeSnap);
-        const startEpoch = cancellationController.currentEpoch();
         const injectingRoute = Boolean(
           route &&
             /^(?:type_text|compose_text|chord|key_hold|mouse_local|scroll|uia_click_named|uia_number|cursor_point)$/.test(
@@ -4257,15 +4557,34 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
         }
         let res;
         try {
+          if (isOpCancelledNow()) {
+            return {
+              ok: false,
+              cancelled: true,
+              error: "cancelled",
+              cancelEpoch: (token && token.cancelledAtEpoch) || cancellationController.currentEpoch(),
+              ...(operationId ? { operationId: String(operationId) } : {}),
+              targetedWindow: null,
+              elapsedMs: Date.now() - t0,
+            };
+          }
           if (requiresBinding && expectedDestination) {
             const queuedCheck = expectedDestination.spatialBoundTarget
-              ? await revalidateBoundWindowTarget(expectedDestination, { route })
-              : await authorizeBoundDestination(expectedDestination, {
-                  routeKind: (route && route.kind) || "bridge_do",
-                });
+              ? await operationContextStore.run(
+                  { token: taskToken, ownerId: operationId || (taskToken && taskToken.id) },
+                  () => revalidateBoundWindowTarget(expectedDestination, { route })
+                )
+              : await operationContextStore.run(
+                  { token: taskToken, ownerId: operationId || (taskToken && taskToken.id) },
+                  () =>
+                    authorizeBoundDestination(expectedDestination, {
+                      routeKind: (route && route.kind) || "bridge_do",
+                    })
+                );
             if (!queuedCheck.ok) {
               return {
                 ok: false,
+                ...(queuedCheck.error === "cancelled" ? { cancelled: true } : {}),
                 error: queuedCheck.error || "destination_changed",
                 reply: queuedCheck.reply || "Target window changed or closed while queued.",
                 targetedWindow: null,
@@ -4273,7 +4592,10 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
               };
             }
           }
-          res = await dispatchUserCommand(command, { onBrainStart, expectedDestination });
+          res = await operationContextStore.run(
+            { token: taskToken, ownerId: operationId || (taskToken && taskToken.id) },
+            () => dispatchUserCommand(command, { onBrainStart, expectedDestination })
+          );
         } finally {
           if (injectingRoute && uia && typeof uia.takeover === "function" && !brainTaskActive) {
             uia.takeover({ mode: "disarm" }).catch(() => {});
@@ -4351,16 +4673,22 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
               : {}),
           });
         }
-        const wasCancelled = Boolean(
-          (res &&
-            (res.cancelled ||
+        const resExplicitlyCancelled = Boolean(
+          res &&
+            (res.cancelled === true ||
+              res.interrupted === true ||
               res.error === "cancelled" ||
               res.error === "cancelled_by_stop" ||
               res.error === "interrupted" ||
               res.error === "interrupted_while_composing" ||
-              res.error === "aborted")) ||
-            !cancellationController.isEpochCurrent(startEpoch) ||
-            (operationId && operationTracker.isCancelled(operationId))
+              res.error === "aborted")
+        );
+        const completedWorkBeforeStop = Boolean(!resExplicitlyCancelled && res && res.ok === true);
+        const wasCancelled = Boolean(
+          !completedWorkBeforeStop &&
+            (resExplicitlyCancelled ||
+              isOpCancelledNow() ||
+              (operationId && operationTracker.isCancelled(operationId)))
         );
         const verification = wasCancelled
           ? { verified: false, status: "cancelled", signal: "cancelled", detail: "Cancelled during execution" }
@@ -4497,7 +4825,14 @@ async function handleBridgeDoInner({ command, mode, fromHook = false, allowDupli
 
   // Compound steps acquire their own locks. Holding an outer lock can deadlock a child.
   if (appTaskQueue && splitCompoundCommand(command).length === 1) {
-    const queuedOut = await appTaskQueue.enqueue({ lockKey, lockKeys, command, operationId, fn: runCore });
+    const queuedOut = await appTaskQueue.enqueue({
+      lockKey,
+      lockKeys,
+      command,
+      operationId,
+      token,
+      fn: runCore,
+    });
     if (queuedOut && queuedOut.cancelledBeforeExecution) {
       sessionManager.completeAction({
         actionId: sessionActionId,
@@ -4900,9 +5235,11 @@ async function handleBridgeWorkflows(body = {}) {
   if (action === "run") {
     const t0 = Date.now();
     const cmd = body.args ? `run ${body.name} ${body.args}` : `run ${body.name}`;
+    const hasOpId = Object.prototype.hasOwnProperty.call(body, "operationId") && body.operationId !== undefined && body.operationId !== null;
     const res = await handleBridgeDo({
       command: cmd,
       mode: body.mode || null,
+      ...(hasOpId ? { operationId: body.operationId } : {}),
       expectedDestination: body.expectedDestination || body.target || null,
     });
     if (res && res.ok && workflows && body.name) {
@@ -4930,6 +5267,7 @@ async function handleBridgePreInvoke(body = {}) {
     readOnly: Boolean(readOnlyScope),
     shieldPaused: Boolean(manualShieldPaused),
     streamProcessor: instructionStream,
+    isRunning: () => hasActiveSkyfallWork(),
   });
 }
 
@@ -4976,9 +5314,10 @@ async function handleBridgeIngest(body = {}) {
       }),
     onCancelPending: async () => {
       const q = appTaskQueue ? appTaskQueue.status() : { queuedCount: 0 };
+      const wasActive = hasActiveSkyfallWork();
       const cancelledPending = appTaskQueue ? appTaskQueue.cancelQueued() : 0;
-      if (isBusy || brainTaskActive) triggerHardStop("stream-correction");
-      return { cancelledPending: Math.max(cancelledPending, q.queuedCount) };
+      if (wasActive) triggerHardStop("stream-correction");
+      return { cancelledPending: Math.max(cancelledPending, q.queuedCount), interruptedActive: wasActive };
     },
     onUndoReversible: (opts) => executeLiveUndo(opts),
   });
@@ -5005,101 +5344,210 @@ async function handleBridgeHealth() {
   };
 }
 
-async function handleBridgeBatch({ commands = [], mode = null, expectedDestination = null } = {}) {
+async function handleBridgeBatch({ commands = [], mode = null, expectedDestination = null, operationId = undefined } = {}) {
+  const rawOperationId = operationId !== undefined ? operationId : null;
+  if (Array.isArray(commands) && commands.length === 1) {
+    const singleRoute = classifyCommand(commands[0]);
+    if (singleRoute && singleRoute.kind === "correction_stop") {
+      const stopRes = await handleBridgeDo({
+        command: commands[0],
+        mode,
+        ...(rawOperationId !== null ? { operationId: rawOperationId } : {}),
+      });
+      if (!stopRes || !stopRes.ok) return stopRes;
+      return {
+        ok: true,
+        stopped: true,
+        operationId: stopRes.operationId,
+        total: 1,
+        succeeded: 1,
+        parallelCount: 0,
+        serialCount: 1,
+        results: [{ index: 0, command: commands[0], parallel: false, ...stopRes }],
+        reply: stopRes.reply || "Stopped.",
+        targetedWindow: null,
+      };
+    }
+  }
+
+  const opBegin = operationTracker.beginOperation({
+    operationId: rawOperationId,
+    commandSummary: redactActionSummary(Array.isArray(commands) ? commands.join("; ") : "batch"),
+    arrivalEpoch: cancellationController.currentEpoch(),
+  });
+  if (!opBegin.ok) {
+    return {
+      ok: false,
+      error: opBegin.error === "duplicate_active_operation_id" ? "duplicate_active_operation_id" : "invalid_operation_id",
+      reply:
+        opBegin.error === "duplicate_active_operation_id"
+          ? `operationId "${rawOperationId}" is already active (${opBegin.activeState || "executing"}).`
+          : "operationId must be a 1..128 character string matching [A-Za-z0-9._:-].",
+      targetedWindow: null,
+    };
+  }
+  const batchOpId = opBegin.operationId;
+  const batchToken = cancellationController.createOperationToken({
+    operationId: batchOpId,
+    source: "bridge_batch",
+  });
+  operationTracker.markExecuting(batchOpId, cancellationController.currentEpoch());
+
   const prevMode = activeMode;
   if (mode && ["dry-run", "background", "drive", "guide"].includes(mode)) {
     activeMode = mode;
   }
   try {
-    const batchNeedsBinding = Array.isArray(commands) && commands.some((cmd) => routeRequiresTargetBinding(classifyCommand(cmd)));
-    let batchDestination = null;
-    const hadExplicitBatchTarget = expectedDestination !== undefined && expectedDestination !== null;
-    if (hadExplicitBatchTarget) {
-      const validated = validateExpectedTarget(expectedDestination, { allowEmptyOptionals: true });
-      if (!validated.ok) {
-        return { ok: false, error: validated.error, reply: validated.reply, targetedWindow: null };
-      }
-      batchDestination = { ...validated.target, explicitCallerTarget: true };
-      const arrivalCheck = await authorizeBoundDestination(batchDestination, { routeKind: "batch" });
-      if (!arrivalCheck.ok) {
-        return {
-          ok: false,
-          error: arrivalCheck.error || "destination_changed",
-          reply: arrivalCheck.reply || "Authorized target window is closed, replaced, or no longer active.",
-          targetedWindow: null,
-        };
-      }
-    } else if (batchNeedsBinding) {
-      const batchFresh = await readFreshDestinationEvidence();
-      if (!batchFresh || !batchFresh.ok) {
-        return {
-          ok: false,
-          error: (batchFresh && batchFresh.error) || "missing_destination_evidence",
-          reply: (batchFresh && batchFresh.reply) || "Active target window could not be verified before running batch.",
-          targetedWindow: null,
-        };
-      }
-      const capBatch = captureDestinationBinding(batchFresh.observation || batchFresh);
-      batchDestination = capBatch ? { ...capBatch, autoForegroundBinding: true } : null;
-      if (!batchDestination) {
-        return {
-          ok: false,
-          error: "missing_destination_evidence",
-          reply: "Could not bind to the active target window before running batch.",
-          targetedWindow: null,
-        };
-      }
-    }
-    const result = await runParallelBatch(commands, {
-      classify: classifyCommand,
-      executeOne: async (cmd) => {
-        const subRoute = classifyCommand(cmd);
-        const subIsSpatial = Boolean(
-          subRoute && (subRoute.kind === "monitor_window_move" || (subRoute.kind === "spatial_window" && isSpatialMutation(subRoute)))
-        );
-        if (routeRequiresTargetBinding(subRoute)) {
-          if (!batchDestination) {
-            return {
-              ok: false,
-              lane: (subRoute && subRoute.lane) || "L0",
-              error: "missing_destination_evidence",
-              reply: "No verified target binding for batch step.",
-              targetedWindow: null,
-            };
-          }
-          const check = await authorizeBoundDestination(batchDestination, {
-            routeKind: (subRoute && subRoute.kind) || "batch_step",
-          });
-          if (!check.ok) {
-            return {
-              ok: false,
-              lane: (subRoute && subRoute.lane) || "L0",
-              error: check.error || "destination_changed",
-              reply: check.reply || "Target window changed before executing batch step.",
-              targetedWindow: null,
-            };
-          }
+    return await operationContextStore.run({ token: batchToken, ownerId: batchOpId }, async () => {
+      const batchNeedsBinding = Array.isArray(commands) && commands.some((cmd) => routeRequiresTargetBinding(classifyCommand(cmd)));
+      let batchDestination = null;
+      const hadExplicitBatchTarget = expectedDestination !== undefined && expectedDestination !== null;
+      if (hadExplicitBatchTarget) {
+        const validated = validateExpectedTarget(expectedDestination, { allowEmptyOptionals: true });
+        if (!validated.ok) {
+          operationTracker.finalizeOperation(batchOpId, { ok: false, cancelled: false, currentEpoch: cancellationController.currentEpoch() });
+          return { ok: false, operationId: batchOpId, error: validated.error, reply: validated.reply, targetedWindow: null };
         }
-        const forwardedBatchDest =
-          subIsSpatial && batchDestination && batchDestination.autoForegroundBinding && !batchDestination.explicitCallerTarget
-            ? { arrivalForegroundHwnd: Number(batchDestination.hwnd || 0), autoForegroundBinding: true }
-            : batchDestination;
-        return dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: forwardedBatchDest });
-      },
-      mode: activeMode,
-      taskQueue: appTaskQueue,
-      activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+        batchDestination = { ...validated.target, explicitCallerTarget: true };
+        const arrivalCheck = await authorizeBoundDestination(batchDestination, { routeKind: "batch" });
+        if (!arrivalCheck.ok) {
+          const wasCanc = arrivalCheck.error === "cancelled" || batchToken.cancelled;
+          operationTracker.finalizeOperation(batchOpId, {
+            ok: false,
+            cancelled: wasCanc,
+            cancelledBeforeExecution: wasCanc,
+            currentEpoch: cancellationController.currentEpoch(),
+          });
+          return {
+            ok: false,
+            operationId: batchOpId,
+            ...(wasCanc ? { cancelled: true, cancelledBeforeExecution: true } : {}),
+            error: arrivalCheck.error || "destination_changed",
+            reply: arrivalCheck.reply || "Authorized target window is closed, replaced, or no longer active.",
+            targetedWindow: null,
+          };
+        }
+      } else if (batchNeedsBinding) {
+        const batchFresh = await readFreshDestinationEvidence();
+        if (!batchFresh || !batchFresh.ok) {
+          operationTracker.finalizeOperation(batchOpId, { ok: false, cancelled: false, currentEpoch: cancellationController.currentEpoch() });
+          return {
+            ok: false,
+            operationId: batchOpId,
+            error: (batchFresh && batchFresh.error) || "missing_destination_evidence",
+            reply: (batchFresh && batchFresh.reply) || "Active target window could not be verified before running batch.",
+            targetedWindow: null,
+          };
+        }
+        const capBatch = captureDestinationBinding(batchFresh.observation || batchFresh);
+        batchDestination = capBatch ? { ...capBatch, autoForegroundBinding: true } : null;
+        if (!batchDestination) {
+          operationTracker.finalizeOperation(batchOpId, { ok: false, cancelled: false, currentEpoch: cancellationController.currentEpoch() });
+          return {
+            ok: false,
+            operationId: batchOpId,
+            error: "missing_destination_evidence",
+            reply: "Could not bind to the active target window before running batch.",
+            targetedWindow: null,
+          };
+        }
+      }
+      const result = await runParallelBatch(commands, {
+        classify: classifyCommand,
+        executeOne: async (cmd, stepOpts = {}) => {
+          const stepToken = (stepOpts && stepOpts.token) || batchToken;
+          if (stepToken && stepToken.cancelled) {
+            return { ok: false, cancelled: true, error: "cancelled", targetedWindow: null };
+          }
+          const subRoute = classifyCommand(cmd);
+          const subIsSpatial = Boolean(
+            subRoute && (subRoute.kind === "monitor_window_move" || (subRoute.kind === "spatial_window" && isSpatialMutation(subRoute)))
+          );
+          if (routeRequiresTargetBinding(subRoute)) {
+            if (!batchDestination) {
+              return {
+                ok: false,
+                lane: (subRoute && subRoute.lane) || "L0",
+                error: "missing_destination_evidence",
+                reply: "No verified target binding for batch step.",
+                targetedWindow: null,
+              };
+            }
+            const check = await authorizeBoundDestination(batchDestination, {
+              routeKind: (subRoute && subRoute.kind) || "batch_step",
+            });
+            if (!check.ok) {
+              return {
+                ok: false,
+                ...(check.error === "cancelled" ? { cancelled: true } : {}),
+                lane: (subRoute && subRoute.lane) || "L0",
+                error: check.error || "destination_changed",
+                reply: check.reply || "Target window changed before executing batch step.",
+                targetedWindow: null,
+              };
+            }
+          }
+          const forwardedBatchDest =
+            subIsSpatial && batchDestination && batchDestination.autoForegroundBinding && !batchDestination.explicitCallerTarget
+              ? { arrivalForegroundHwnd: Number(batchDestination.hwnd || 0), autoForegroundBinding: true }
+              : batchDestination;
+          return dispatchUserCommand(cmd, {
+            isBatchChild: true,
+            expectedDestination: forwardedBatchDest,
+            token: stepToken,
+            ownerId: batchOpId,
+          });
+        },
+        mode: activeMode,
+        taskQueue: appTaskQueue,
+        activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
+        token: batchToken,
+        operationId: batchOpId,
+      });
+      const fb = commandFeedback(commands, result, result.elapsedMs, { mode: activeMode });
+      const completedAll = Boolean(fb && fb.ok && !result.cancelled);
+      const isCancelled = Boolean(
+        !completedAll && (result.cancelled || batchToken.cancelled || operationTracker.isCancelled(batchOpId))
+      );
+      const finalRec = operationTracker.finalizeOperation(batchOpId, {
+        ok: completedAll,
+        cancelled: isCancelled,
+        cancelledBeforeExecution: Boolean(result.cancelledBeforeExecution),
+        completedBeforeStop: completedAll,
+        currentEpoch: cancellationController.currentEpoch(),
+      });
+      const actualTargeted =
+        result && Array.isArray(result.results)
+          ? result.results.map((r) => r && r.targetedWindow).filter(Boolean).pop() || null
+          : null;
+      if (isCancelled) {
+        return {
+          ...fb,
+          ok: false,
+          cancelled: true,
+          interrupted: Boolean(!result.cancelledBeforeExecution),
+          cancelledBeforeExecution: Boolean(result.cancelledBeforeExecution),
+          cancellationState: result.cancelledBeforeExecution
+            ? "cancelled_before_execution"
+            : "cancelled_during_execution",
+          error: result.error || "cancelled",
+          cancelEpoch:
+            (finalRec && finalRec.affectedByEpoch) ||
+            batchToken.cancelledAtEpoch ||
+            cancellationController.currentEpoch(),
+          operationId: batchOpId,
+          heldInput: getAuthoritativeHeldInputState(),
+          targetedWindow: null,
+        };
+      }
+      return {
+        ...fb,
+        operationId: batchOpId,
+        targetedWindow: fb && fb.ok ? actualTargeted : null,
+      };
     });
-    const fb = commandFeedback(commands, result, result.elapsedMs, { mode: activeMode });
-    const actualTargeted =
-      result && Array.isArray(result.results)
-        ? result.results.map((r) => r && r.targetedWindow).filter(Boolean).pop() || null
-        : null;
-    return {
-      ...fb,
-      targetedWindow: fb && fb.ok ? actualTargeted : null,
-    };
   } finally {
+    batchToken.unregister();
     if (mode && prevMode !== activeMode) activeMode = prevMode;
   }
 }
@@ -5825,7 +6273,7 @@ async function readFreshDestinationEvidence() {
 }
 
 async function revalidateBoundWindowTarget(expectedDestination, { route = null } = {}) {
-  if (executor && executor.aborted) {
+  if (isCurrentOperationCancelled()) {
     return { ok: false, error: "cancelled", reply: "Window operation stopped because the task was cancelled." };
   }
   const shield = getEffectiveShieldState();
@@ -5921,7 +6369,7 @@ async function revalidateBoundWindowTarget(expectedDestination, { route = null }
 }
 
 async function authorizeBoundDestination(expectedDestination, extras = {}) {
-  if (executor && executor.aborted) {
+  if (isCurrentOperationCancelled()) {
     return { ok: false, error: "cancelled", reply: "Dependent write stopped because the task was cancelled." };
   }
   const fresh = await readFreshDestinationEvidence();
@@ -5977,7 +6425,7 @@ async function authorizeBoundDestination(expectedDestination, extras = {}) {
     cached: false,
   };
   const auth = authorizeDestinationEffect(expectedDestination, current, {
-    cancelled: Boolean(executor && executor.aborted),
+    cancelled: isCurrentOperationCancelled(),
     shielded: Boolean(getEffectiveShieldState().shielded),
     requireFresh: true,
     sessionGeneration: sessionManager && sessionManager.state ? sessionManager.state.generation : null,
@@ -5989,15 +6437,12 @@ async function authorizeBoundDestination(expectedDestination, extras = {}) {
 
 function bindExecutorDestination(destCheck, expectedDestination) {
   if (!executor || typeof executor.setContext !== "function") return;
-  const windowId =
-    (expectedDestination && (expectedDestination.windowId || expectedDestination.hwnd)) ||
-    (destCheck && (destCheck.windowId || destCheck.hwnd)) ||
-    "";
-  executor.setContext({ windowId: windowId === "" ? "" : String(windowId) });
+  const windowId = resolveVerifiedWindowId(expectedDestination, destCheck);
+  executor.setContext({ windowId });
 }
 
 function verifyLivePointerTarget(validated, expectedDestination) {
-  if (executor && executor.aborted) {
+  if (isCurrentOperationCancelled()) {
     return { ok: false, error: "cancelled", reply: "Dependent write stopped because the task was cancelled." };
   }
   const shield = getEffectiveShieldState();
@@ -6240,17 +6685,25 @@ async function handleBridgeCrossApp(body = {}) {
       selfPid: process.pid,
     });
   }
-  const token = createCancellationToken();
+  const token =
+    typeof cancellationController !== "undefined" && cancellationController
+      ? cancellationController.createOperationToken({ source: "cross_app" })
+      : createCancellationToken();
   activeCancellationToken = token;
   try {
-    return await crossAppRunner.run({
-      source: body.source || {},
-      destination: body.destination || {},
-      isSecret: Boolean(body.isSecret),
-      verify: body.verify !== false,
-      token,
-    });
+    const runCross = () =>
+      crossAppRunner.run({
+        source: body.source || {},
+        destination: body.destination || {},
+        isSecret: Boolean(body.isSecret),
+        verify: body.verify !== false,
+        token,
+      });
+    return typeof operationContextStore !== "undefined" && operationContextStore
+      ? await operationContextStore.run({ token, ownerId: token.id }, runCross)
+      : await runCross();
   } finally {
+    if (token && typeof token.unregister === "function") token.unregister();
     if (activeCancellationToken === token) activeCancellationToken = null;
   }
 }
@@ -6302,41 +6755,54 @@ async function handleBridgeSession(body = {}) {
     if (manualShieldPaused) {
       return { ok: false, error: "privacy_shield_paused", reply: "Skyfall is paused by Privacy Shield." };
     }
+    const rawGoal = String(body.goal || body.command || "").trim();
+    const goalRoute = typeof classifyCommand === "function" ? classifyCommand(rawGoal) : null;
+    if (goalRoute && goalRoute.kind === "correction_stop" && typeof handleBridgeDo === "function") {
+      return handleBridgeDo({ command: rawGoal, mode: body.mode || null });
+    }
     const cfg = store.getAll();
-    const token = createCancellationToken();
+    const token =
+      typeof cancellationController !== "undefined" && cancellationController
+        ? cancellationController.createOperationToken({ source: "session_plan" })
+        : createCancellationToken();
     activeCancellationToken = token;
     try {
       const productionReplan = createProductionLocalReplanner({ planner: localPlanner });
-      return await localPlanner.executePlan(body.goal || body.command || "", {
-        token,
-        zeroCloudMode: Boolean(cfg.zeroCloudMode),
-        tokenMode: cfg.tokenMode || "eco",
-        budgetOverrides: body.budget || {},
-        maxReplans: body.maxReplans !== undefined ? Number(body.maxReplans) : 2,
-        replan: productionReplan,
-        readState: async () => {
-          const [snapRes, winsRes, tabsRes] = await Promise.all([
-            getUiaSnapshotFast(120).catch(() => null),
-            uia ? uia.windows({ selfPid: process.pid }).catch(() => null) : Promise.resolve(null),
-            uia ? uia.browserTabs({ selfPid: process.pid }).catch(() => null) : Promise.resolve(null),
-          ]);
-          const snap = (snapRes && snapRes.snapshot) || (typeof lastUiaSnapshot !== "undefined" ? lastUiaSnapshot : null);
-          if (!snap && !winsRes && !tabsRes) return null;
-          return {
-            ...(snap || {}),
-            openWindows: (winsRes && Array.isArray(winsRes.windows) ? winsRes.windows : []),
-            browserTabs: (tabsRes && Array.isArray(tabsRes.tabs) ? tabsRes.tabs : []),
-          };
-        },
-        executeStep: (step, meta) =>
-          handleBridgeDo({
-            command: step.command,
-            mode: body.mode || null,
-            allowDuplicate: true,
-            expectedDestination: (meta && meta.destinationBinding) || null,
-          }),
-      });
+      const runPlan = () =>
+        localPlanner.executePlan(rawGoal, {
+          token,
+          zeroCloudMode: Boolean(cfg.zeroCloudMode),
+          tokenMode: cfg.tokenMode || "eco",
+          budgetOverrides: body.budget || {},
+          maxReplans: body.maxReplans !== undefined ? Number(body.maxReplans) : 2,
+          replan: productionReplan,
+          readState: async () => {
+            const [snapRes, winsRes, tabsRes] = await Promise.all([
+              getUiaSnapshotFast(120).catch(() => null),
+              uia ? uia.windows({ selfPid: process.pid }).catch(() => null) : Promise.resolve(null),
+              uia ? uia.browserTabs({ selfPid: process.pid }).catch(() => null) : Promise.resolve(null),
+            ]);
+            const snap = (snapRes && snapRes.snapshot) || (typeof lastUiaSnapshot !== "undefined" ? lastUiaSnapshot : null);
+            if (!snap && !winsRes && !tabsRes) return null;
+            return {
+              ...(snap || {}),
+              openWindows: winsRes && Array.isArray(winsRes.windows) ? winsRes.windows : [],
+              browserTabs: tabsRes && Array.isArray(tabsRes.tabs) ? tabsRes.tabs : [],
+            };
+          },
+          executeStep: (step, meta) =>
+            handleBridgeDo({
+              command: step.command,
+              mode: body.mode || null,
+              allowDuplicate: true,
+              expectedDestination: (meta && meta.destinationBinding) || null,
+            }),
+        });
+      return typeof operationContextStore !== "undefined" && operationContextStore
+        ? await operationContextStore.run({ token, ownerId: token.id }, runPlan)
+        : await runPlan();
     } finally {
+      if (token && typeof token.unregister === "function") token.unregister();
       if (activeCancellationToken === token) activeCancellationToken = null;
     }
   }

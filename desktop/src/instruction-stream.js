@@ -208,16 +208,17 @@ function classifyCorrectionCommand(rawInput) {
   const trimmed = raw.replace(/[.?!]+$/, "").trim();
   if (!trimmed) return null;
 
-  // 1) Immediate stop / stop typing ("Wait, stop typing", "Stop typing", "Hold on, stop", "Cancel that")
+  // 1) Immediate stop / stop typing ("stop", "cancel", "Wait, stop typing", "Stop typing", "Hold on, stop", "Cancel that")
+  // Whole-phrase match only so commands like "stop the music", "stop routine X", or "stop walkthrough" keep working.
   if (
-    /^(?:(?:wait|hold\s+on|hang\s+on|no|actually)[,\s]+)?(?:stop\s+typing|quit\s+typing|don'?t\s+type(?:\s+that)?)$/i.test(
+    /^(?:(?:please|wait|hold\s+on|hang\s+on|no|actually)[,\s]+)*(?:stop\s+typing|quit\s+typing|don'?t\s+type(?:\s+that)?)$/i.test(
       trimmed
     )
   ) {
     return { lane: "L0", kind: "correction_stop", scope: "typing" };
   }
   if (
-    /^(?:(?:wait|hold\s+on|hang\s+on)[,\s]+(?:stop|cancel|abort|freeze)(?:\s+that)?|(?:cancel|abort|stop)\s+that(?:\s+action|\s+command|\s+task)?)$/i.test(
+    /^(?:(?:please\s+)?(?:stop|cancel|abort|freeze)|(?:(?:please|wait|hold\s+on|hang\s+on|no|actually)[,\s]+)+(?:stop|cancel|abort|freeze)(?:\s+that(?:\s+action|\s+command|\s+task)?)?|(?:please\s+)?(?:cancel|abort|stop|freeze)\s+that(?:\s+action|\s+command|\s+task)?)$/i.test(
       trimmed
     )
   ) {

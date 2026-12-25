@@ -518,6 +518,10 @@ class DesktopBridge {
           return send(200, out);
         }
         if (pathname === "/v1/workflows") {
+          const opCheck = parseOperationIdFromBody(body);
+          if (!opCheck.ok) {
+            return send(400, { ok: false, error: opCheck.error, reply: opCheck.reply, targetedWindow: null });
+          }
           const targetCheck = parseTargetFromBody(body);
           if (!targetCheck.ok) {
             return send(400, { ok: false, error: targetCheck.error, reply: targetCheck.reply, targetedWindow: null });
@@ -526,6 +530,7 @@ class DesktopBridge {
             ? await this.handlers.onWorkflows({
                 method,
                 ...body,
+                ...(opCheck.provided ? { operationId: opCheck.operationId } : {}),
                 ...(targetCheck.target ? { expectedDestination: targetCheck.target } : {}),
               })
             : { ok: true, workflows: [] };
@@ -534,6 +539,10 @@ class DesktopBridge {
         if (pathname === "/v1/batch") {
           if (!Array.isArray(body.commands) || !body.commands.length || body.commands.length > 12) {
             return send(400, { ok: false, error: "commands must be an array of 1..12 commands" });
+          }
+          const opCheck = parseOperationIdFromBody(body);
+          if (!opCheck.ok) {
+            return send(400, { ok: false, error: opCheck.error, reply: opCheck.reply, targetedWindow: null });
           }
           const targetCheck = parseTargetFromBody(body);
           if (!targetCheck.ok) {
@@ -544,6 +553,7 @@ class DesktopBridge {
             ? await this.handlers.onBatch({
                 commands: body.commands,
                 mode,
+                ...(opCheck.provided ? { operationId: opCheck.operationId } : {}),
                 ...(targetCheck.target ? { expectedDestination: targetCheck.target } : {}),
               })
             : { ok: false, error: "unhandled" };

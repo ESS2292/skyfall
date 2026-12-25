@@ -423,6 +423,21 @@ function isNonNegSafeInt(value) {
 }
 
 /**
+ * Treat a supplied windowId that is empty or equal to the window handle (`hwnd`) as missing.
+ * Never synthesize a handle number as a `windowId`.
+ */
+function cleanSuppliedWindowId(windowId, hwnd = 0) {
+  if (windowId === undefined || windowId === null) return null;
+  const trimmed = String(windowId).trim();
+  if (!trimmed) return null;
+  const hNum = Number(hwnd || 0);
+  if (Number.isSafeInteger(hNum) && hNum > 0 && trimmed === String(hNum)) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
  * Strictly validate an externally supplied target binding from HTTP/MCP callers.
  * Rejects malformed or conflicting targets instead of ignoring them.
  */
@@ -503,6 +518,7 @@ function validateExpectedTarget(raw, { allowEmptyOptionals = false } = {}) {
       ...obs,
       hwnd: raw.hwnd,
       pid: raw.pid,
+      windowId: cleanSuppliedWindowId(obs.windowId, raw.hwnd),
       sessionGeneration: null,
       instructionRevision: null,
       cancellationEpoch: null,
@@ -523,10 +539,9 @@ function formatTargetedWindow(obs) {
     appName,
     windowTitle,
   };
-  if (obs.windowId !== undefined && obs.windowId !== null && obs.windowId !== "") {
-    out.windowId = String(obs.windowId);
-  } else if (hwnd) {
-    out.windowId = String(hwnd);
+  const realWindowId = cleanSuppliedWindowId(obs.windowId, hwnd);
+  if (realWindowId) {
+    out.windowId = realWindowId;
   }
   if (obs.tabId !== undefined && obs.tabId !== null && obs.tabId !== "") {
     out.tabId = obs.tabId;
@@ -555,6 +570,7 @@ module.exports = {
   authorizeDestinationEffect,
   captureDestinationBinding,
   compareDestinationBinding,
+  cleanSuppliedWindowId,
   validateExpectedTarget,
   formatTargetedWindow,
 };

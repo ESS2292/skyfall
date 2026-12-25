@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -57,12 +58,15 @@ async function createGapHarness(t, opts = {}) {
   const display = { id: 1, bounds: { x: 0, y: 0, width: 800, height: 600 } };
   const app = { commandLine: { appendSwitch() {} }, on() {}, whenReady: () => new Promise(() => {}) };
   const screen = { getPrimaryDisplay: () => display, getAllDisplays: () => [display] };
+  const makeWinId = (pid, hwnd) =>
+    crypto.createHash("sha256").update(`${pid}:1:${hwnd}`).digest("hex").slice(0, 32);
   const state = {
     appName: "Notepad",
     hwnd: 11,
     pid: 50,
     windowTitle: "Window A",
-    windowId: "11",
+    windowId: makeWinId(50, 11),
+    makeWinId,
     focus: { id: "edit1", elementId: "edit1", isEditable: true },
     closed: false,
     reads: 0,
@@ -78,6 +82,7 @@ async function createGapHarness(t, opts = {}) {
     state.pid = 90;
     state.appName = "Other";
     state.windowTitle = "Other";
+    state.windowId = makeWinId(90, 99);
     state.focus = { id: "edit9", elementId: "edit9", isEditable: true };
   };
   if (typeof opts.setup === "function") opts.setup(state, swap);
@@ -133,12 +138,15 @@ async function createGapHarness(t, opts = {}) {
       },
     };
     uia = {
-      snapshot: async () => state.closed ? { ok: false, error: "window_closed" } : ({ ok: true, ...state, elements: [] }),
+      snapshot: async () =>
+        state.closed
+          ? { ok: false, error: "window_closed" }
+          : { ok: true, ...state, windowId: state.makeWinId(state.pid, state.hwnd), elements: [] },
       focused: async () => {
         state.reads = (state.reads || 0) + 1;
         if (typeof state.onFocusedRead === "function") state.onFocusedRead(state);
         if (state.closed) return { ok: false, error: "window_closed" };
-        return { ok: true, ...state };
+        return { ok: true, ...state, windowId: state.makeWinId(state.pid, state.hwnd) };
       },
       windows: async () => {
         if (state.windowsList) {
@@ -177,8 +185,18 @@ async function createGapHarness(t, opts = {}) {
         state.takeover.push(arg.mode);
         return { ok: true, baselineSeq: 1 };
       },
-      find: async () => ({ ok: true, matches: [{ n: 1, cx: 12, cy: 12, title: "Details", score: 100, x: 1, y: 1, w: 22, h: 22 }] }),
-      act: async (arg) => {
+      find: async (arg = {}) => {
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        if (arg.windowId && String(arg.windowId) !== liveId) {
+          return { ok: false, error: "stale_target", matches: [] };
+        }
+        return { ok: true, windowId: liveId, matches: [{ n: 1, cx: 12, cy: 12, title: "Details", score: 100, x: 1, y: 1, w: 22, h: 22 }] };
+      },
+      act: async (arg = {}) => {
+        const liveId = state.makeWinId(state.pid, state.hwnd);
+        if (arg.windowId && String(arg.windowId) !== liveId) {
+          return { ok: false, error: "stale_target" };
+        }
         state.effects.push({ kind: "uia_act", arg, hwnd: state.hwnd, pid: state.pid });
         return { ok: true };
       },
@@ -189,6 +207,7 @@ async function createGapHarness(t, opts = {}) {
           state.hwnd = Number(arg.hwnd);
           state.pid = state.hwnd === 11 ? 50 : 90;
           state.appName = state.hwnd === 11 ? "Notepad" : "Other";
+          state.windowId = state.makeWinId(state.pid, state.hwnd);
         }
         return { ok: true, hwnd: state.hwnd, appName: state.appName, title: state.windowTitle };
       },

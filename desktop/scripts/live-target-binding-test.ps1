@@ -1653,6 +1653,15 @@ if ($SelfTest) {
   $n25 = (New-PositivePhases)[5]; $n25.settledObservation.observedAtMs = $n25.afterObserveTsMs
   Assert-EvalVerdict "neg-25-reused-settled-timestamp" $n25 "FAIL"
 
+  $n26 = (New-PositivePhases)[5]; $n26.after.heldInput.observedAtMs = [long]$n26.startMs - 5000L
+  Assert-EvalVerdict "neg-26-stale-held-input-timestamp" $n26 "FAIL"
+
+  $n27 = (New-PositivePhases)[5]; $n27.stopResponse.Remove("requestedOperationAffected"); $n27.stopResponse.Remove("affectedOperationIds")
+  Assert-EvalVerdict "neg-27-missing-stop-affected-fields" $n27 "FAIL"
+
+  $n28 = (New-PositivePhases)[5]; $n28.after.Remove("heldInput"); $n28.after.heldCount = 0
+  Assert-EvalVerdict "neg-28-bare-held-count-without-detail" $n28 "FAIL"
+
   # 6) Overall verdict fails on any FAIL or INCONCLUSIVE
   $mixed = New-PositivePhases; $mixed[2].after.scrollY_A = 0
   $mixedReport = Evaluate-LiveEvidence @{ phases = $mixed }

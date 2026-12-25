@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Deterministic, independently callable result evaluator for Skyfall live target-binding tests.
 .DESCRIPTION
@@ -372,7 +372,7 @@ function Normalize-HeldInputObservation($raw) {
   }
 }
 
-function Test-VerifiedZeroHeldInput($after, $resp = $null, $stopResp = $null) {
+function Test-VerifiedZeroHeldInput($after, $resp = $null, $stopResp = $null, $phaseStartMs = $null) {
   if (-not (Test-HasProp $after "heldCount")) {
     return @{ ok = $false; reason = "missing_held_count" }
   }
@@ -398,42 +398,61 @@ function Test-VerifiedZeroHeldInput($after, $resp = $null, $stopResp = $null) {
     }
   }
 
-  if (Test-HasProp $after "heldInput") {
-    $hi = Get-Prop $after "heldInput" $null
-    if ($null -eq $hi) {
-      return @{ ok = $false; reason = "missing_held_input_status" }
+  # Require full heldInput detail object — a bare heldCount integer without status detail cannot pass.
+  if (-not (Test-HasProp $after "heldInput")) {
+    return @{ ok = $false; reason = "missing_held_input_detail" }
+  }
+  $hi = Get-Prop $after "heldInput" $null
+  if ($null -eq $hi -or $hi -is [string] -or $hi -is [bool] -or $hi -is [ValueType]) {
+    return @{ ok = $false; reason = "missing_held_input_detail" }
+  }
+  $hiOk = Get-Prop $hi "ok" $null
+  $hiAvail = Get-Prop $hi "available" $null
+  if (-not ($hiOk -is [bool] -and $hiOk -eq $true -and $hiAvail -is [bool] -and $hiAvail -eq $true)) {
+    return @{ ok = $false; reason = "held_input_status_unavailable" }
+  }
+  $hiCount = Get-Prop $hi "heldCount" $null
+  if ((-not (Test-StrictNonNegativeInt $hiCount)) -or ([long]$hiCount -ne $hc)) {
+    return @{ ok = $false; reason = "contradictory_held_input_evidence" }
+  }
+  if (-not (Test-HasProp $hi "heldInputs")) {
+    return @{ ok = $false; reason = "missing_held_input_detail" }
+  }
+  $hiList = Get-RawProp $hi "heldInputs" $null
+  if ((-not (Test-IsListValue $hiList)) -or (@($hiList).Count -ne $hc)) {
+    return @{ ok = $false; reason = "contradictory_held_input_evidence" }
+  }
+  if (-not (Test-HasProp $hi "cleanupOk")) {
+    return @{ ok = $false; reason = "missing_held_input_detail" }
+  }
+  $cOk = Get-Prop $hi "cleanupOk" $null
+  if (-not ($cOk -is [bool] -and $cOk -eq $true)) {
+    return @{ ok = $false; reason = "unresolved_input_release_failure" }
+  }
+  if (-not (Test-HasProp $hi "unresolvedCount")) {
+    return @{ ok = $false; reason = "missing_held_input_detail" }
+  }
+  $unres = Get-Prop $hi "unresolvedCount" $null
+  if ((-not (Test-StrictNonNegativeInt $unres)) -or ([long]$unres -ne 0)) {
+    return @{ ok = $false; reason = "unresolved_input_release_failure" }
+  }
+  if (Test-HasProp $hi "failedReleases") {
+    $fRel = Get-RawProp $hi "failedReleases" $null
+    if ((-not (Test-IsListValue $fRel)) -or (@($fRel).Count -gt 0)) {
+      return @{ ok = $false; reason = "unresolved_input_release_failure" }
     }
-    $hiOk = Get-Prop $hi "ok" $null
-    $hiAvail = Get-Prop $hi "available" $null
-    if (-not ($hiOk -is [bool] -and $hiOk -eq $true -and $hiAvail -is [bool] -and $hiAvail -eq $true)) {
-      return @{ ok = $false; reason = "held_input_status_unavailable" }
+  }
+  if ($null -ne $phaseStartMs -and (Test-StrictPositiveInt $phaseStartMs)) {
+    $obsMs = Get-Prop $hi "observedAtMs" $null
+    if (-not (Test-StrictPositiveInt $obsMs)) {
+      return @{ ok = $false; reason = "missing_held_input_timestamp" }
     }
-    $hiCount = Get-Prop $hi "heldCount" $null
-    if ((-not (Test-StrictNonNegativeInt $hiCount)) -or ([long]$hiCount -ne $hc)) {
-      return @{ ok = $false; reason = "contradictory_held_input_evidence" }
-    }
-    if (Test-HasProp $hi "heldInputs") {
-      $hiList = Get-RawProp $hi "heldInputs" $null
-      if ((-not (Test-IsListValue $hiList)) -or (@($hiList).Count -ne $hc)) {
-        return @{ ok = $false; reason = "contradictory_held_input_evidence" }
-      }
-    }
-    if (Test-HasProp $hi "cleanupOk") {
-      $cOk = Get-Prop $hi "cleanupOk" $null
-      if (-not ($cOk -is [bool] -and $cOk -eq $true)) {
-        return @{ ok = $false; reason = "unresolved_input_release_failure" }
-      }
-    }
-    if (Test-HasProp $hi "unresolvedCount") {
-      $unres = Get-Prop $hi "unresolvedCount" $null
-      if ((-not (Test-StrictNonNegativeInt $unres)) -or ([long]$unres -ne 0)) {
-        return @{ ok = $false; reason = "unresolved_input_release_failure" }
-      }
-    }
-    if (Test-HasProp $hi "failedReleases") {
-      $fRel = Get-RawProp $hi "failedReleases" $null
-      if ((-not (Test-IsListValue $fRel)) -or (@($fRel).Count -gt 0)) {
-        return @{ ok = $false; reason = "unresolved_input_release_failure" }
+    if ([long]$obsMs -lt [long]$phaseStartMs) {
+      return @{
+        ok = $false
+        reason = "stale_held_input_observation"
+        observedAtMs = [long]$obsMs
+        phaseStartMs = [long]$phaseStartMs
       }
     }
   }
@@ -632,17 +651,20 @@ function Test-CorrelatedCancellationOutcome($phase, $resp, $stopResp) {
     return @{ ok = $false; verdict = "FAIL"; reason = "operation_id_mismatch" }
   }
 
-  if (Test-HasProp $stopResp "requestedOperationAffected") {
-    $reqAff = Get-Prop $stopResp "requestedOperationAffected" $null
-    if (-not ($reqAff -is [bool] -and $reqAff -eq $true)) {
-      return @{ ok = $false; verdict = "FAIL"; reason = "stop_did_not_affect_target_operation" }
-    }
+  # Require explicit affected-operation correlation fields on stopResponse
+  if (-not (Test-HasProp $stopResp "requestedOperationAffected")) {
+    return @{ ok = $false; verdict = "FAIL"; reason = "missing_stop_affected_operation_fields" }
   }
-  if (Test-HasProp $stopResp "affectedOperationIds") {
-    $affList = Get-RawProp $stopResp "affectedOperationIds" $null
-    if ((-not (Test-IsListValue $affList)) -or (@($affList) -notcontains $expectedOpId)) {
-      return @{ ok = $false; verdict = "FAIL"; reason = "operation_not_in_stop_affected_set" }
-    }
+  $reqAff = Get-Prop $stopResp "requestedOperationAffected" $null
+  if (-not ($reqAff -is [bool] -and $reqAff -eq $true)) {
+    return @{ ok = $false; verdict = "FAIL"; reason = "stop_did_not_affect_target_operation" }
+  }
+  if (-not (Test-HasProp $stopResp "affectedOperationIds")) {
+    return @{ ok = $false; verdict = "FAIL"; reason = "missing_stop_affected_operation_fields" }
+  }
+  $affList = Get-RawProp $stopResp "affectedOperationIds" $null
+  if ((-not (Test-IsListValue $affList)) -or (@($affList) -notcontains $expectedOpId)) {
+    return @{ ok = $false; verdict = "FAIL"; reason = "operation_not_in_stop_affected_set" }
   }
 
   $stopOpId = [string](Get-Prop $stopResp "operationId" "")
@@ -937,8 +959,9 @@ function Evaluate-Phase($phase) {
         return New-PhaseResult $id "FAIL" "unexpected_non_typing_effect_in_A"
       }
 
-      # Require explicit measured zero held input with zero unresolved release failures
-      $heldCheck = Test-VerifiedZeroHeldInput $after $resp $stopResp
+      # Require explicit measured zero held input with full fresh detail and zero unresolved release failures
+      $phaseStartMs = Get-Prop $phase "startMs" $null
+      $heldCheck = Test-VerifiedZeroHeldInput $after $resp $stopResp $phaseStartMs
       if (-not $heldCheck.ok) {
         return New-PhaseResult $id "FAIL" $heldCheck.reason
       }

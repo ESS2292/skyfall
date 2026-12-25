@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
@@ -62,12 +63,15 @@ async function createHarness(t, opts = {}) {
   const display = { id: 1, bounds: { x: 0, y: 0, width: 800, height: 600 } };
   const app = { commandLine: { appendSwitch() {} }, on() {}, whenReady: () => new Promise(() => {}) };
   const screen = { getPrimaryDisplay: () => display, getAllDisplays: () => [display] };
+  const makeWinId = (pid, hwnd) =>
+    crypto.createHash("sha256").update(`${pid}:1:${hwnd}`).digest("hex").slice(0, 32);
   const state = {
     appName: "Notepad",
     hwnd: 11,
     pid: 50,
     windowTitle: "Test Window A",
-    windowId: "11",
+    windowId: makeWinId(50, 11),
+    makeWinId,
     focus: { id: "edit1", elementId: "edit1", isEditable: true },
     closed: false,
     updateWindowStateOnMutate: Boolean(opts.updateWindowStateOnMutate),
@@ -83,6 +87,7 @@ async function createHarness(t, opts = {}) {
     state.pid = 90;
     state.appName = "Other";
     state.windowTitle = "Other";
+    state.windowId = makeWinId(90, 99);
     state.focus = { id: "edit9", elementId: "edit9", isEditable: true };
   };
   const sandbox = {
@@ -131,8 +136,10 @@ async function createHarness(t, opts = {}) {
       typeText: async (text) => { state.effects.push({ kind: "type", text, hwnd: state.hwnd }); return { ok: true, typedChars: text.length }; },
     };
     uia = {
-      snapshot: async () => state.closed ? { ok: false } : ({ ok: true, ...state, elements: [] }),
-      focused: async () => state.closed ? { ok: false } : ({ ok: true, ...state }),
+      snapshot: async () =>
+        state.closed ? { ok: false } : { ok: true, ...state, windowId: state.makeWinId(state.pid, state.hwnd), elements: [] },
+      focused: async () =>
+        state.closed ? { ok: false } : { ok: true, ...state, windowId: state.makeWinId(state.pid, state.hwnd) },
       windows: async () => ({
         ok: true,
         querySucceeded: true,
@@ -183,6 +190,7 @@ async function createHarness(t, opts = {}) {
           state.hwnd = Number(a.hwnd);
           state.pid = state.hwnd === 11 ? 50 : 90;
           state.appName = state.hwnd === 11 ? "Notepad" : "Other";
+          state.windowId = state.makeWinId(state.pid, state.hwnd);
         }
         return { ok: true, hwnd: state.hwnd, appName: state.appName, title: state.windowTitle };
       },

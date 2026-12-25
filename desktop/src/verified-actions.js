@@ -1650,11 +1650,14 @@ async function observeAuthoritativeWindowState({ target, uia, selfPid = process.
 
   if (typeof uia.windowState === "function") {
     let st = null;
+    const rawExpectedWinId =
+      target && target.windowId !== undefined && target.windowId !== null ? String(target.windowId).trim() : "";
+    const expectedWindowId = rawExpectedWinId && rawExpectedWinId !== String(targetHwnd) ? rawExpectedWinId : "";
     try {
       st = await uia.windowState({
         hwnd: targetHwnd,
         expectedPid,
-        expectedWindowId: (target && target.windowId) || "",
+        expectedWindowId,
         selfPid,
       });
     } catch (err) {
@@ -2145,12 +2148,16 @@ async function executeVerifiedWindowManage(
     target = liveTarget;
   }
 
+  const rawTargetWinId =
+    target && target.windowId !== undefined && target.windowId !== null ? String(target.windowId).trim() : "";
+  const cleanTargetWinId =
+    rawTargetWinId && rawTargetWinId !== String(Number(target.hwnd || 0)) ? rawTargetWinId : undefined;
   const targetedWindow = {
     hwnd: Number(target.hwnd || 0),
     pid: Number(target.pid || 0),
     appName: String(target.appName || ""),
     windowTitle: String(target.title || ""),
-    windowId: target.hwnd ? String(target.hwnd) : undefined,
+    ...(cleanTargetWinId ? { windowId: cleanTargetWinId } : {}),
   };
 
   if (action === "minimize") {

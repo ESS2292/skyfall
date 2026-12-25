@@ -319,13 +319,13 @@ class PreInvokeCoordinator {
       readOnly = false,
       shieldPaused = false,
       streamProcessor = null,
+      isRunning = null,
     } = {}
   ) {
     const t0 = performance.now();
     if (!payload || typeof payload !== "object") return {};
     if (payload.hookEventName === "SessionStart") return {};
     if (Number(payload.invocationNum || 0) !== 0) return {};
-    if (shieldPaused) return {};
 
     const selected = selectPreInvokeCommand(payload.lastUserInput, {
       classify,
@@ -335,9 +335,16 @@ class PreInvokeCoordinator {
     });
     if (!selected) return {};
 
+    const isStopRoute = Boolean(selected.route && selected.route.kind === "correction_stop");
+    if (shieldPaused && !isStopRoute) return {};
+    if (isStopRoute && typeof isRunning === "function" && !isRunning()) {
+      // With nothing running in Skyfall, pass bare "stop" / "cancel" straight through to Gemini untouched.
+      return {};
+    }
+
     const convId = String(payload.conversationId || "");
     const initSteps = Number(payload.initialNumSteps || 0);
-    if (this._isDuplicate(convId, initSteps, selected.command)) {
+    if (!isStopRoute && this._isDuplicate(convId, initSteps, selected.command)) {
       return {};
     }
 

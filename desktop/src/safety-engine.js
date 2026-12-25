@@ -521,8 +521,70 @@ class CancellationController {
     this.abortController = new AbortController();
     this.timers = new Set(); // { id, epoch }
     this.retryAborters = new Set();
+    this.activeTokens = new Set();
+    this._tokenSeq = 0;
     this.droppedLateCallbacks = 0;
     this.lastCancel = null;
+  }
+
+  /**
+   * Create a per-operation cancellation token registered in `this.activeTokens`.
+   * A stop cancels every token in `this.activeTokens` at that instant and never
+   * affects tokens created after the stop.
+   */
+  createOperationToken({ operationId = null, source = "" } = {}) {
+    this._tokenSeq += 1;
+    const listeners = new Set();
+    const token = {
+      id: `tok-${this._tokenSeq}`,
+      operationId: operationId ? String(operationId) : null,
+      source: String(source || ""),
+      createdEpoch: this.epoch,
+      cancelled: false,
+      reason: null,
+      cancelledAtEpoch: null,
+      cancel: (reason = "cancelled", cancelEpoch = null) => {
+        if (token.cancelled) return;
+        token.cancelled = true;
+        token.reason = String(reason || "cancelled");
+        token.cancelledAtEpoch = cancelEpoch !== null ? Number(cancelEpoch) : this.epoch;
+        this.activeTokens.delete(token);
+        for (const fn of Array.from(listeners)) {
+          try {
+            fn(token.reason, token.cancelledAtEpoch);
+          } catch {}
+        }
+        listeners.clear();
+      },
+      onCancel: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        if (token.cancelled) {
+          try {
+            fn(token.reason, token.cancelledAtEpoch);
+          } catch {}
+          return () => {};
+        }
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      throwIfCancelled: () => {
+        if (token.cancelled) {
+          const err = new Error(token.reason || "cancelled");
+          err.code = "OPERATION_CANCELLED";
+          err.cancelled = true;
+          throw err;
+        }
+      },
+      unregister: () => {
+        this.activeTokens.delete(token);
+      },
+    };
+    this.activeTokens.add(token);
+    return token;
+  }
+
+  hasActiveTokens() {
+    return this.activeTokens.size > 0;
   }
 
   currentEpoch() {
@@ -603,6 +665,15 @@ class CancellationController {
       prevController.abort(reason);
     } catch {}
 
+    let cancelledTokens = 0;
+    for (const tok of Array.from(this.activeTokens)) {
+      try {
+        tok.cancel(reason, this.epoch);
+        cancelledTokens++;
+      } catch {}
+    }
+    this.activeTokens.clear();
+
     let clearedTimers = 0;
     for (const entry of Array.from(this.timers)) {
       if (entry.timer) clearTimeout(entry.timer);
@@ -645,6 +716,7 @@ class CancellationController {
       reason: String(reason || "cancelled"),
       at: Date.now(),
       elapsedMs,
+      cancelledTokens,
       clearedTimers,
       abortedRetries,
       cancelledQueued,
@@ -660,6 +732,7 @@ class CancellationController {
   stats() {
     return {
       epoch: this.epoch,
+      activeTokens: this.activeTokens.size,
       activeTimers: this.timers.size,
       activeRetries: this.retryAborters.size,
       droppedLateCallbacks: this.droppedLateCallbacks,
@@ -1290,6 +1363,14 @@ class OperationLifecycleTracker {
       if (!isValidOperationId(operationId)) {
         return { ok: false, error: "invalid_operation_id" };
       }
+      const existing = this.records.get(operationId);
+      if (existing && !existing.terminal) {
+        return {
+          ok: false,
+          error: "duplicate_active_operation_id",
+          activeState: existing.state,
+        };
+      }
       id = operationId;
     } else {
       id = this.generateOperationId("op");
@@ -1474,11 +1555,25 @@ class OperationLifecycleTracker {
     };
   }
 
-  finalizeOperation(operationId, { ok = false, cancelled = false, cancelledBeforeExecution = false, currentEpoch = 1 } = {}) {
+  hasActiveOperations() {
+    for (const rec of this.records.values()) {
+      if (!rec.terminal) return true;
+    }
+    return false;
+  }
+
+  finalizeOperation(operationId, { ok = false, cancelled = false, cancelledBeforeExecution = false, completedBeforeStop = false, currentEpoch = 1 } = {}) {
     const rec = this.records.get(String(operationId || ""));
     if (!rec) return null;
     rec.finishedAtMs = Date.now();
     rec.terminal = true;
+    if (completedBeforeStop && ok && !cancelled && !cancelledBeforeExecution) {
+      rec.state = "completed";
+      rec.interrupted = false;
+      rec.completedBeforeStop = true;
+      this._prune();
+      return rec;
+    }
     if (rec.cancelledBeforeExecution || cancelledBeforeExecution) {
       rec.state = "cancelled_before_execution";
       rec.cancelledBeforeExecution = true;
