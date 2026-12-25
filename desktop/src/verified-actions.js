@@ -1360,15 +1360,18 @@ async function executeVerifiedWindowManage(
     action = "close",
     query = "",
     activeWindow = false,
+    expectedHwnd = 0,
+    expectedPid = 0,
     verifyDelayMs = 140,
   },
   {
     uia,
     selfPid = process.pid,
+    getForegroundHwnd = null,
   } = {}
 ) {
   if (!uia || typeof uia.windows !== "function") {
-    return { ok: false, lane: "L0", error: "uia_unavailable", reply: "Window control is unavailable right now." };
+    return { ok: false, lane: "L0", error: "uia_unavailable", reply: "Window control is unavailable right now.", targetedWindow: null };
   }
 
   const winsRes = await uia.windows({ selfPid, includeMinimized: true });
@@ -1376,8 +1379,41 @@ async function executeVerifiedWindowManage(
   let target = null;
 
   if (activeWindow) {
-    const fgHwnd = Number((winsRes && winsRes.foregroundHwnd) || 0);
-    target = wins.find((w) => Number(w.hwnd) === fgHwnd) || wins.find((w) => w.foreground) || wins.find((w) => !w.minimized) || null;
+    const boundHwnd = Number(expectedHwnd || 0);
+    const boundPid = Number(expectedPid || 0);
+    const fgHwnd = Number((typeof getForegroundHwnd === "function" ? getForegroundHwnd() : 0) || (winsRes && winsRes.foregroundHwnd) || 0);
+    if (boundHwnd) {
+      if (fgHwnd && fgHwnd !== boundHwnd) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "destination_window_mismatch",
+          reply: "Foreground window changed before executing window action.",
+          targetedWindow: null,
+        };
+      }
+      target = wins.find((w) => Number(w.hwnd) === boundHwnd) || null;
+      if (!target) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "missing_destination_evidence",
+          reply: "Authorized target window is no longer open.",
+          targetedWindow: null,
+        };
+      }
+      if (boundPid && Number(target.pid || 0) && Number(target.pid) !== boundPid) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "destination_pid_mismatch",
+          reply: "Authorized target window PID changed before executing window action.",
+          targetedWindow: null,
+        };
+      }
+    } else {
+      target = wins.find((w) => Number(w.hwnd) === fgHwnd) || wins.find((w) => w.foreground) || null;
+    }
   } else {
     const targetClass = classifyFocusTarget(query);
     const hits = findMatchingOpenWindows(wins, {
@@ -1393,6 +1429,7 @@ async function executeVerifiedWindowManage(
         error: "ambiguous_target",
         needsClarification: true,
         reply: `Multiple open windows match "${query}". Please clarify which one to ${action}.`,
+        targetedWindow: null,
       };
     }
     target = candidateHits.length === 1 ? candidateHits[0].window : findMatchingOpenWindow(wins, { query, explicitApp: targetClass.isExplicitApp });
@@ -1405,8 +1442,53 @@ async function executeVerifiedWindowManage(
       lane: "L0",
       error: "window_not_open",
       reply: `${name} isn't open right now.`,
+      targetedWindow: null,
     };
   }
+
+  // Re-verify target existence, PID, and (for activeWindow) foreground identity right before mutation.
+  if (activeWindow) {
+    const recheckRes = await uia.windows({ selfPid, includeMinimized: true }).catch(() => null);
+    const recheckWins = (recheckRes && Array.isArray(recheckRes.windows)) ? recheckRes.windows : [];
+    const liveFg = Number((typeof getForegroundHwnd === "function" ? getForegroundHwnd() : 0) || (recheckRes && recheckRes.foregroundHwnd) || 0);
+    const liveTarget = recheckWins.find((w) => Number(w.hwnd) === Number(target.hwnd));
+    if (!liveTarget) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "missing_destination_evidence",
+        reply: "Target window disappeared before executing window action.",
+        targetedWindow: null,
+      };
+    }
+    if (liveFg && liveFg !== Number(target.hwnd)) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "destination_window_mismatch",
+        reply: "Foreground window changed right before executing window action.",
+        targetedWindow: null,
+      };
+    }
+    if (expectedPid && Number(liveTarget.pid || 0) && Number(liveTarget.pid) !== Number(expectedPid)) {
+      return {
+        ok: false,
+        lane: "L0",
+        error: "destination_pid_mismatch",
+        reply: "Target window PID changed right before executing window action.",
+        targetedWindow: null,
+      };
+    }
+    target = liveTarget;
+  }
+
+  const targetedWindow = {
+    hwnd: Number(target.hwnd || 0),
+    pid: Number(target.pid || 0),
+    appName: String(target.appName || ""),
+    windowTitle: String(target.title || ""),
+    windowId: target.hwnd ? String(target.hwnd) : undefined,
+  };
 
   if (action === "minimize") {
     const res = await uia.minimizeWindow({ hwnd: target.hwnd, selfPid });
@@ -1416,6 +1498,8 @@ async function executeVerifiedWindowManage(
       appName: target.appName,
       windowTitle: target.title,
       hwnd: target.hwnd,
+      pid: Number(target.pid || 0),
+      targetedWindow: res && res.ok ? targetedWindow : null,
       error: res && res.ok ? undefined : (res && res.error) || "minimize_failed",
       reply: res && res.ok ? `Minimized ${target.appName} (${target.title})` : `Couldn't minimize ${target.appName}.`,
     };
@@ -1431,6 +1515,8 @@ async function executeVerifiedWindowManage(
       appName: target.appName,
       windowTitle: target.title,
       hwnd: target.hwnd,
+      pid: Number(target.pid || 0),
+      targetedWindow: res && res.ok ? targetedWindow : null,
       error: res && res.ok ? undefined : (res && res.error) || "maximize_failed",
       reply: res && res.ok ? `Maximized ${target.appName} (${target.title})` : `Couldn't maximize ${target.appName}.`,
     };
@@ -1442,6 +1528,7 @@ async function executeVerifiedWindowManage(
     return {
       ok: false,
       lane: "L0",
+      targetedWindow: null,
       error: (closeRes && closeRes.error) || "close_failed",
       reply: `Couldn't close ${target.appName}: ${(closeRes && closeRes.error) || "blocked"}.`,
     };
@@ -1463,6 +1550,8 @@ async function executeVerifiedWindowManage(
       appName: target.appName,
       windowTitle: target.title,
       hwnd: target.hwnd,
+      pid: Number(target.pid || 0),
+      targetedWindow,
       reply: `Asked ${target.appName} to close, but its window is still open (check if it's asking to save changes).`,
     };
   }
@@ -1474,6 +1563,8 @@ async function executeVerifiedWindowManage(
     appName: target.appName,
     windowTitle: target.title,
     hwnd: target.hwnd,
+    pid: Number(target.pid || 0),
+    targetedWindow,
     reply: `Closed ${target.appName} (${target.title})`,
   };
 }

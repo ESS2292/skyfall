@@ -94,6 +94,7 @@ const {
 const {
   isDependentWrite,
   isDestinationEstablishing,
+  routeRequiresTargetBinding,
   compareDestinationBinding,
   authorizeDestinationEffect,
   reconcileDestinationEvidence,
@@ -1096,12 +1097,83 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
   if (!fromWorkflow && workflows) {
     const wfMatch = workflows.match(clean);
     if (wfMatch) {
-      sendBar({ type: "say", text: `Running shortcut "${wfMatch.workflow.name}" (${wfMatch.resolvedSteps.length} step${wfMatch.resolvedSteps.length === 1 ? "" : "s"})…` });
-      for (const step of wfMatch.resolvedSteps) {
-        const r = await dispatchUserCommand(step, { fromWorkflow: true, expectedDestination });
-        if (!r || !r.ok) return r;
+      let currentBinding = expectedDestination || null;
+      const wfNeedsBinding = wfMatch.resolvedSteps.some((step) => routeRequiresTargetBinding(classifyCommand(step)));
+      if (wfNeedsBinding && !currentBinding) {
+        const freshWf = await readFreshDestinationEvidence();
+        if (!freshWf.ok) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: freshWf.error || "missing_destination_evidence",
+            reply: freshWf.reply || "Active target window could not be verified before running workflow.",
+            targetedWindow: null,
+          };
+        }
+        currentBinding = captureDestinationBinding(freshWf.observation || freshWf);
+        if (!currentBinding) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: "missing_destination_evidence",
+            reply: "Could not bind to the active target window before running workflow.",
+            targetedWindow: null,
+          };
+        }
       }
-      return { ok: true, lane: "L0", workflow: wfMatch.workflow.name };
+      sendBar({ type: "say", text: `Running shortcut "${wfMatch.workflow.name}" (${wfMatch.resolvedSteps.length} step${wfMatch.resolvedSteps.length === 1 ? "" : "s"})…` });
+      let lastTargetedWindow = null;
+      for (const step of wfMatch.resolvedSteps) {
+        const stepRoute = classifyCommand(step);
+        if (routeRequiresTargetBinding(stepRoute)) {
+          if (!currentBinding) {
+            return {
+              ok: false,
+              lane: "L0",
+              error: "missing_destination_evidence",
+              reply: "No verified target binding for workflow step.",
+              targetedWindow: null,
+            };
+          }
+          const stepCheck = await authorizeBoundDestination(currentBinding, {
+            routeKind: (stepRoute && stepRoute.kind) || "workflow_step",
+          });
+          if (!stepCheck.ok) {
+            return {
+              ok: false,
+              lane: "L0",
+              error: stepCheck.error || "destination_changed",
+              reply: stepCheck.reply || "Target window changed during workflow replay.",
+              targetedWindow: null,
+            };
+          }
+        }
+        const r = await dispatchUserCommand(step, { fromWorkflow: true, expectedDestination: currentBinding });
+        if (!r || !r.ok) {
+          return {
+            ...(r || { ok: false, lane: "L0", error: "workflow_step_failed" }),
+            targetedWindow: (r && r.targetedWindow) || null,
+          };
+        }
+        if (r.targetedWindow) lastTargetedWindow = r.targetedWindow;
+        if (isDestinationEstablishing(stepRoute)) {
+          const postFresh = await readFreshDestinationEvidence().catch(() => null);
+          currentBinding = postFresh && postFresh.ok
+            ? captureDestinationBinding(postFresh.observation || postFresh)
+            : null;
+          if (currentBinding) lastTargetedWindow = formatTargetedWindow(currentBinding) || lastTargetedWindow;
+        }
+      }
+      return {
+        ok: true,
+        lane: "L0",
+        workflow: wfMatch.workflow.name,
+        hwnd: lastTargetedWindow ? lastTargetedWindow.hwnd : 0,
+        pid: lastTargetedWindow ? lastTargetedWindow.pid : 0,
+        appName: lastTargetedWindow ? lastTargetedWindow.appName : "",
+        windowTitle: lastTargetedWindow ? lastTargetedWindow.windowTitle : "",
+        targetedWindow: lastTargetedWindow,
+      };
     }
   }
 
@@ -1233,9 +1305,39 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           ? "Refused to automatically replay a redacted text or sensitive command — please state it explicitly."
           : "Nothing in short-term memory to repeat yet.";
         sendBar({ type: "say", text: msg });
-        return { ok: false, lane: "L0", error: last ? "sensitive_replay_blocked" : "no_recent_task", reply: msg };
+        return { ok: false, lane: "L0", error: last ? "sensitive_replay_blocked" : "no_recent_task", reply: msg, targetedWindow: null };
       }
-      return dispatchUserCommand(last.replayCommand, { fromWorkflow: true, expectedDestination });
+      const replayRoute = classifyCommand(last.replayCommand);
+      let repeatBinding = expectedDestination || null;
+      if (routeRequiresTargetBinding(replayRoute)) {
+        if (!repeatBinding) {
+          const freshRep = await readFreshDestinationEvidence();
+          if (!freshRep.ok) {
+            return {
+              ok: false,
+              lane: "L0",
+              error: freshRep.error || "missing_destination_evidence",
+              reply: freshRep.reply || "Active target window could not be verified before repeating.",
+              targetedWindow: null,
+            };
+          }
+          repeatBinding = captureDestinationBinding(freshRep.observation || freshRep);
+        } else {
+          const checkRep = await authorizeBoundDestination(repeatBinding, {
+            routeKind: (replayRoute && replayRoute.kind) || "followup_repeat",
+          });
+          if (!checkRep.ok) {
+            return {
+              ok: false,
+              lane: "L0",
+              error: checkRep.error || "destination_changed",
+              reply: checkRep.reply || "Target window changed before repeating.",
+              targetedWindow: null,
+            };
+          }
+        }
+      }
+      return dispatchUserCommand(last.replayCommand, { fromWorkflow: true, expectedDestination: repeatBinding });
     }
 
     if (route.kind === "followup_return" || route.kind === "followup_check") {
@@ -1523,11 +1625,21 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       if (compRes.ok && workflows && !containsSensitiveText(route.text)) {
         workflows.recordRecentAction(redactActionSummary(clean), { lane: "L0", ok: true });
       }
+      const targetedWindow = compRes.ok ? formatTargetedWindow(destCheck) : null;
       return {
         ok: Boolean(compRes.ok),
         lane: "L0",
         insertedChars: compRes.insertedChars,
         partialProgress: compRes.partialProgress,
+        ...(compRes.ok && targetedWindow
+          ? {
+              hwnd: targetedWindow.hwnd,
+              pid: targetedWindow.pid,
+              appName: targetedWindow.appName,
+              windowTitle: targetedWindow.windowTitle,
+              targetedWindow,
+            }
+          : { targetedWindow: null }),
         ...(compRes.error ? { error: compRes.error } : {}),
         reply: msg,
       };
@@ -1587,7 +1699,20 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
       });
       sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
       recordAndPushMetric({ lane: "L0", action: redactActionSummary(clean), ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: route.mode });
-      return { ...compRes, lane: "L0" };
+      const targetedWindow = compRes.ok ? formatTargetedWindow(destCheck) : null;
+      return {
+        ...compRes,
+        lane: "L0",
+        ...(compRes.ok && targetedWindow
+          ? {
+              hwnd: targetedWindow.hwnd,
+              pid: targetedWindow.pid,
+              appName: targetedWindow.appName,
+              windowTitle: targetedWindow.windowTitle,
+              targetedWindow,
+            }
+          : { targetedWindow: null }),
+      };
     }
 
     if (route.kind === "key_hold" || route.kind === "key_release") {
@@ -1860,8 +1985,14 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           action: route.action,
           query: route.query || "",
           activeWindow: Boolean(route.activeWindow),
+          expectedHwnd: route.activeWindow && expectedDestination ? Number(expectedDestination.hwnd || 0) : 0,
+          expectedPid: route.activeWindow && expectedDestination ? Number(expectedDestination.pid || 0) : 0,
         },
-        { uia, selfPid: process.pid }
+        {
+          uia,
+          selfPid: process.pid,
+          getForegroundHwnd: win32 && typeof win32.getForegroundHwnd === "function" ? () => win32.getForegroundHwnd() : null,
+        }
       );
       const msg = `${res.reply} (${Date.now() - t0} ms)`;
       sendBar({ type: "say", text: res.ok ? msg : res.reply });
@@ -2386,6 +2517,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         if (!beforeAct.ok) {
           return { ok: false, lane: "L1", error: beforeAct.error || "destination_changed", reply: beforeAct.reply };
         }
+        let actualActAuth = beforeAct;
         bindExecutorDestination(beforeAct, expectedDestination);
         let res;
         if ((route.button && route.button !== "left") || (route.count && route.count > 1)) {
@@ -2415,6 +2547,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
               return { ok: false, lane: "L1", error: retryAuth.error || "destination_changed", reply: retryAuth.reply };
             }
             bindExecutorDestination(retryAuth, expectedDestination);
+            actualActAuth = retryAuth;
             top = retop;
             found = refound;
             res = await executor.executeOne({ cmd_id: `uia_${Date.now()}`, line: `press #${top.n}` }, activeMode);
@@ -2468,7 +2601,21 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             alternatives: alts,
           });
         }
-        return { ok: res.ok, lane: "L1", stateId: preStateId };
+        const targetedWindow = res.ok ? formatTargetedWindow(actualActAuth) : null;
+        return {
+          ok: res.ok,
+          lane: "L1",
+          stateId: preStateId,
+          ...(res.ok && targetedWindow
+            ? {
+                hwnd: targetedWindow.hwnd,
+                pid: targetedWindow.pid,
+                appName: targetedWindow.appName,
+                windowTitle: targetedWindow.windowTitle,
+                targetedWindow,
+              }
+            : { targetedWindow: null }),
+        };
       }
 
       // 6-Tier Semantic Target Resolver fallback (DOM -> UIA -> OCR -> Fresh Prior Target -> Local Patch -> Budgeted Vision)
@@ -3338,9 +3485,8 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
     command,
   });
   sessionManager.updateGoal(command);
-  const requiresBinding =
-    !isDestinationEstablishing(route) &&
-    !(route && (route.kind === "correction_stop" || route.kind === "browser_tabs_list" || route.kind === "followup_list"));
+  const isWorkflowReplay = Boolean(workflows && workflows.match(command));
+  const requiresBinding = isWorkflowReplay || routeRequiresTargetBinding(route);
 
   if (requiresBinding) {
     if (expectedDestination) {
@@ -3356,7 +3502,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           elapsedMs: Date.now() - t0,
         };
       }
-    } else if (isDependentWrite(route)) {
+    } else {
       const arrivalFresh = await readFreshDestinationEvidence();
       if (!arrivalFresh.ok) {
         return {
@@ -3495,22 +3641,22 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
             armRes && armRes.ok ? armRes.baselineSeq : null
           );
         }
-        if (requiresBinding && expectedDestination && isDependentWrite(route)) {
-          const queuedCheck = await authorizeBoundDestination(expectedDestination, {
-            routeKind: (route && route.kind) || "bridge_do",
-          });
-          if (!queuedCheck.ok) {
-            return {
-              ok: false,
-              error: queuedCheck.error || "destination_changed",
-              reply: queuedCheck.reply || "Target window changed or closed while queued.",
-              targetedWindow: null,
-              elapsedMs: Date.now() - t0,
-            };
-          }
-        }
         let res;
         try {
+          if (requiresBinding && expectedDestination) {
+            const queuedCheck = await authorizeBoundDestination(expectedDestination, {
+              routeKind: (route && route.kind) || "bridge_do",
+            });
+            if (!queuedCheck.ok) {
+              return {
+                ok: false,
+                error: queuedCheck.error || "destination_changed",
+                reply: queuedCheck.reply || "Target window changed or closed while queued.",
+                targetedWindow: null,
+                elapsedMs: Date.now() - t0,
+              };
+            }
+          }
           res = await dispatchUserCommand(command, { onBrainStart, expectedDestination });
         } finally {
           if (injectingRoute && uia && typeof uia.takeover === "function" && !brainTaskActive) {
@@ -3663,18 +3809,16 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
         actionCompletedInSession = true;
         const targetedWindow = actionSucceeded
           ? (res && res.targetedWindow) ||
-            formatTargetedWindow(
-              res && (res.hwnd || res.pid)
-                ? {
-                    hwnd: res.hwnd || (expectedDestination && expectedDestination.hwnd) || 0,
-                    pid: res.pid || (expectedDestination && expectedDestination.pid) || 0,
-                    appName: res.appName || (expectedDestination && expectedDestination.appName) || "",
-                    windowTitle: res.windowTitle || (expectedDestination && expectedDestination.windowTitle) || "",
-                    tabId: res.tabId !== undefined ? res.tabId : expectedDestination && expectedDestination.tabId,
-                    documentId: res.documentId || (expectedDestination && expectedDestination.documentId) || "",
-                  }
-                : expectedDestination || afterSnap
-            )
+            (res && (res.hwnd || res.pid)
+              ? formatTargetedWindow({
+                  hwnd: res.hwnd || 0,
+                  pid: res.pid || 0,
+                  appName: res.appName || "",
+                  windowTitle: res.windowTitle || "",
+                  tabId: res.tabId,
+                  documentId: res.documentId || "",
+                })
+              : null)
           : null;
         return {
           ...res,
@@ -4211,6 +4355,7 @@ async function handleBridgeBatch({ commands = [], mode = null, expectedDestinati
     activeMode = mode;
   }
   try {
+    const batchNeedsBinding = Array.isArray(commands) && commands.some((cmd) => routeRequiresTargetBinding(classifyCommand(cmd)));
     let batchDestination = null;
     if (expectedDestination !== undefined && expectedDestination !== null) {
       const validated = validateExpectedTarget(expectedDestination, { allowEmptyOptionals: true });
@@ -4227,21 +4372,67 @@ async function handleBridgeBatch({ commands = [], mode = null, expectedDestinati
           targetedWindow: null,
         };
       }
-    } else {
+    } else if (batchNeedsBinding) {
       const batchFresh = await readFreshDestinationEvidence();
-      batchDestination = batchFresh && batchFresh.ok ? captureDestinationBinding(batchFresh.observation || batchFresh) : null;
+      if (!batchFresh || !batchFresh.ok) {
+        return {
+          ok: false,
+          error: (batchFresh && batchFresh.error) || "missing_destination_evidence",
+          reply: (batchFresh && batchFresh.reply) || "Active target window could not be verified before running batch.",
+          targetedWindow: null,
+        };
+      }
+      batchDestination = captureDestinationBinding(batchFresh.observation || batchFresh);
+      if (!batchDestination) {
+        return {
+          ok: false,
+          error: "missing_destination_evidence",
+          reply: "Could not bind to the active target window before running batch.",
+          targetedWindow: null,
+        };
+      }
     }
     const result = await runParallelBatch(commands, {
       classify: classifyCommand,
-      executeOne: (cmd) => dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: batchDestination }),
+      executeOne: async (cmd) => {
+        const subRoute = classifyCommand(cmd);
+        if (routeRequiresTargetBinding(subRoute)) {
+          if (!batchDestination) {
+            return {
+              ok: false,
+              lane: (subRoute && subRoute.lane) || "L0",
+              error: "missing_destination_evidence",
+              reply: "No verified target binding for batch step.",
+              targetedWindow: null,
+            };
+          }
+          const check = await authorizeBoundDestination(batchDestination, {
+            routeKind: (subRoute && subRoute.kind) || "batch_step",
+          });
+          if (!check.ok) {
+            return {
+              ok: false,
+              lane: (subRoute && subRoute.lane) || "L0",
+              error: check.error || "destination_changed",
+              reply: check.reply || "Target window changed before executing batch step.",
+              targetedWindow: null,
+            };
+          }
+        }
+        return dispatchUserCommand(cmd, { isBatchChild: true, expectedDestination: batchDestination });
+      },
       mode: activeMode,
       taskQueue: appTaskQueue,
       activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
     });
     const fb = commandFeedback(commands, result, result.elapsedMs, { mode: activeMode });
+    const actualTargeted =
+      result && Array.isArray(result.results)
+        ? result.results.map((r) => r && r.targetedWindow).filter(Boolean).pop() || null
+        : null;
     return {
       ...fb,
-      targetedWindow: fb && fb.ok ? formatTargetedWindow(batchDestination) : null,
+      targetedWindow: fb && fb.ok ? actualTargeted : null,
     };
   } finally {
     if (mode && prevMode !== activeMode) activeMode = prevMode;

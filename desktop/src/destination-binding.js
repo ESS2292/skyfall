@@ -15,6 +15,7 @@ const DEPENDENT_WRITE_KINDS = new Set([
   "uia_click",
   "uia_click_named",
   "uia_hover",
+  "uia_point",
   "cursor_point",
   "dom_act",
   "cdp_act",
@@ -24,7 +25,35 @@ const DEPENDENT_WRITE_KINDS = new Set([
   "uia_number",
   "uia_drag",
   "key_hold",
+  "key_release",
   "media_key",
+]);
+
+const READ_ONLY_KINDS = new Set([
+  "browser_tabs_list",
+  "followup_list",
+  "followup_check",
+  "workspace_list",
+  "audio_list",
+  "cdp_tabs",
+  "cdp_inspect",
+  "cdp_read",
+  "show_numbers",
+  "clear_overlay",
+  "showcase_demo",
+]);
+
+const TARGET_INDEPENDENT_KINDS = new Set([
+  "audio_volume",
+  "audio_mute",
+  "audio_switch",
+  "media_key",
+  "clipboard_op",
+  "routine_op",
+  "atlas_sync",
+  "workspace_save",
+  "correction_stop",
+  "save_shortcut",
 ]);
 
 const DESTINATION_ESTABLISHING_KINDS = new Set([
@@ -34,7 +63,48 @@ const DESTINATION_ESTABLISHING_KINDS = new Set([
   "browser_tabs_select",
   "spatial_window",
   "monitor_window_focus",
+  "monitor_window_move",
+  "workspace_apply",
+  "followup_return",
+  "followup_other",
 ]);
+
+const BOUND_MUTATION_KINDS = new Set([
+  ...DEPENDENT_WRITE_KINDS,
+  "window_manage",
+  "followup_repeat",
+  "browser_tabs_close",
+  "ext_close_duplicates",
+  "ext_group_tabs",
+  "ext_mute_tab",
+  "shell",
+]);
+
+const ALL_CLASSIFIED_ROUTE_KINDS = new Set([
+  ...READ_ONLY_KINDS,
+  ...TARGET_INDEPENDENT_KINDS,
+  ...DESTINATION_ESTABLISHING_KINDS,
+  ...BOUND_MUTATION_KINDS,
+]);
+
+/**
+ * Inverted fail-closed binding policy:
+ * Every route that can change state MUST be bound to a verified target window
+ * unless it is explicitly classified as read-only, target-independent,
+ * destination-establishing, or a named-app window_manage command (e.g. "close notepad").
+ * Unknown / null routes MUST be bound.
+ */
+function routeRequiresTargetBinding(route) {
+  if (!route || !route.kind) return true;
+  const kind = String(route.kind);
+  if (kind === "window_manage") {
+    return Boolean(route.activeWindow || !String(route.query || "").trim());
+  }
+  if (READ_ONLY_KINDS.has(kind)) return false;
+  if (TARGET_INDEPENDENT_KINDS.has(kind)) return false;
+  if (DESTINATION_ESTABLISHING_KINDS.has(kind)) return false;
+  return true;
+}
 
 const PROCESS_ALIASES = Object.freeze({
   chrome: "chrome",
@@ -429,9 +499,14 @@ function formatTargetedWindow(obs) {
 
 module.exports = {
   DEPENDENT_WRITE_KINDS,
+  READ_ONLY_KINDS,
+  TARGET_INDEPENDENT_KINDS,
   DESTINATION_ESTABLISHING_KINDS,
+  BOUND_MUTATION_KINDS,
+  ALL_CLASSIFIED_ROUTE_KINDS,
   isDependentWrite,
   isDestinationEstablishing,
+  routeRequiresTargetBinding,
   normalizeDestinationObservation,
   reconcileDestinationEvidence,
   authorizeDestinationEffect,
