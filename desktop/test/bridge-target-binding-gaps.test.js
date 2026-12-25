@@ -142,10 +142,13 @@ async function createGapHarness(t, opts = {}) {
       },
       windows: async () => {
         if (state.windowsList) {
-          return { ok: true, foregroundHwnd: state.hwnd, windows: state.windowsList };
+          return { ok: true, querySucceeded: true, complete: true, truncated: false, foregroundHwnd: state.hwnd, windows: state.windowsList };
         }
         return {
           ok: true,
+          querySucceeded: true,
+          complete: true,
+          truncated: false,
           foregroundHwnd: state.hwnd,
           windows: [
             { hwnd: 11, pid: 50, appName: "Notepad", title: "Window A", foreground: state.hwnd === 11 },

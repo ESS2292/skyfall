@@ -1001,6 +1001,32 @@ function createWin32Driver(koffiModule) {
         ...[...heldKeys].map((k) => `vk:${k}`),
       ],
     }),
+    getHeldInputState: () => {
+      const heldInputs = [
+        ...(heldMouseButton ? [`mouse:${heldMouseButton}`] : []),
+        ...[...heldKeys].map((k) => `vk:${k}`),
+      ];
+      const failed = Array.isArray(lastCleanupReport && lastCleanupReport.failed)
+        ? [...lastCleanupReport.failed]
+        : [];
+      const unresolvedInputs = Array.from(new Set([...heldInputs, ...failed]));
+      const cleanupOk = Boolean((!lastCleanupReport || lastCleanupReport.ok !== false) && failed.length === 0);
+      return {
+        ok: true,
+        available: true,
+        heldCount: heldInputs.length,
+        heldInputs,
+        cleanupOk,
+        cleanupStatus: (lastCleanupReport && lastCleanupReport.status) || "clean",
+        failedReleases: failed,
+        unresolvedCount: unresolvedInputs.length,
+        unresolvedInputs,
+        retryAttempts: Number((lastCleanupReport && lastCleanupReport.retryAttempts) || 0),
+        observedAt: new Date().toISOString(),
+        observedAtMs: Date.now(),
+        source: "win32",
+      };
+    },
     stopHeldRecovery,
     isKeyDown,
     isEscapeDown,

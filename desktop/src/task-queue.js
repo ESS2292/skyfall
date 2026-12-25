@@ -229,6 +229,7 @@ class AppTaskQueue {
     lockKey = "foreground",
     lockKeys = null,
     command = "",
+    operationId = null,
     timeoutMs = null,
     deadlineAt = null,
     deadlineMs = null,
@@ -332,6 +333,7 @@ class AppTaskQueue {
     const runPromise = new Promise((resolve, reject) => {
       const task = {
         id: taskId,
+        operationId: operationId ? String(operationId) : null,
         lockKey: primaryKey,
         lockKeys: keys,
         command: String(command || "").slice(0, 140),
@@ -703,6 +705,10 @@ class AppTaskQueue {
       const pending = bucket.pending.splice(0, bucket.pending.length);
       for (const task of pending) {
         task.cancelled = true;
+        if (task.deadlineTimer) {
+          clearTimeout(task.deadlineTimer);
+          task.deadlineTimer = null;
+        }
         if (task.unsubscribeToken) {
           try { task.unsubscribeToken(); } catch {}
           task.unsubscribeToken = null;
@@ -713,6 +719,8 @@ class AppTaskQueue {
           ok: false,
           error: "cancelled_by_stop",
           cancelled: true,
+          cancelledBeforeExecution: true,
+          ...(task.operationId ? { operationId: task.operationId } : {}),
           lockKey: k,
           reply: `Cancelled queued command "${task.command}".`,
         });
@@ -725,6 +733,10 @@ class AppTaskQueue {
       const multi = this.pendingMulti.splice(0, this.pendingMulti.length);
       for (const task of multi) {
         task.cancelled = true;
+        if (task.deadlineTimer) {
+          clearTimeout(task.deadlineTimer);
+          task.deadlineTimer = null;
+        }
         if (task.unsubscribeToken) {
           try { task.unsubscribeToken(); } catch {}
           task.unsubscribeToken = null;
@@ -735,6 +747,8 @@ class AppTaskQueue {
           ok: false,
           error: "cancelled_by_stop",
           cancelled: true,
+          cancelledBeforeExecution: true,
+          ...(task.operationId ? { operationId: task.operationId } : {}),
           lockKey: task.lockKey,
           reply: `Cancelled queued command "${task.command}".`,
         });
@@ -745,6 +759,10 @@ class AppTaskQueue {
         if (task.lockKeys.includes(String(lockKey))) {
           this.pendingMulti.splice(i, 1);
           task.cancelled = true;
+          if (task.deadlineTimer) {
+            clearTimeout(task.deadlineTimer);
+            task.deadlineTimer = null;
+          }
           if (task.unsubscribeToken) {
             try { task.unsubscribeToken(); } catch {}
             task.unsubscribeToken = null;
@@ -755,6 +773,8 @@ class AppTaskQueue {
             ok: false,
             error: "cancelled_by_stop",
             cancelled: true,
+            cancelledBeforeExecution: true,
+            ...(task.operationId ? { operationId: task.operationId } : {}),
             lockKey: task.lockKey,
             reply: `Cancelled queued command "${task.command}".`,
           });
@@ -771,6 +791,7 @@ class AppTaskQueue {
       if (bucket.active && !activeById.has(bucket.active.id)) {
         activeById.set(bucket.active.id, {
           id: bucket.active.id,
+          ...(bucket.active.operationId ? { operationId: bucket.active.operationId } : {}),
           lockKey: bucket.active.lockKey,
           lockKeys: bucket.active.lockKeys,
           command: bucket.active.command,
@@ -780,6 +801,7 @@ class AppTaskQueue {
       for (const item of bucket.pending) {
         queued.push({
           id: item.id,
+          ...(item.operationId ? { operationId: item.operationId } : {}),
           lockKey: item.lockKey,
           lockKeys: item.lockKeys,
           command: item.command,
@@ -790,6 +812,7 @@ class AppTaskQueue {
     for (const item of this.pendingMulti) {
       queued.push({
         id: item.id,
+        ...(item.operationId ? { operationId: item.operationId } : {}),
         lockKey: item.lockKey,
         lockKeys: item.lockKeys,
         command: item.command,

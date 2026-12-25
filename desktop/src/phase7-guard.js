@@ -66,7 +66,16 @@ function verifyStateId(expectedStateId, currentSnapshot) {
   const expected = String(expectedStateId || "").trim();
   if (!expected) return { ok: true, currentStateId: computeStateId(currentSnapshot), stale: false };
   const current = computeStateId(currentSnapshot);
-  if (!current || expected === current) {
+  if (!current) {
+    return {
+      ok: false,
+      stale: true,
+      expectedStateId: expected,
+      currentStateId: "",
+      reason: "missing_state_observation",
+    };
+  }
+  if (expected === current) {
     return { ok: true, currentStateId: current, stale: false };
   }
   return {
@@ -118,12 +127,16 @@ function verifyActionOutcome(kind, before = {}, after = {}, target = {}) {
     return { verified: matched, matched };
   }
   if (k === "dom_fill") {
+    if (!after || typeof after !== "object" || typeof after.observedValue !== "string") {
+      return { verified: false, matched: false, reason: "missing_observed_value" };
+    }
     const expected = String(target && target.expectedValue !== undefined ? target.expectedValue : "");
-    const observed = String(after && after.observedValue !== undefined ? after.observedValue : "");
+    const observed = after.observedValue;
     const matched = expected.length === 0 ? observed.length === 0 : observed === expected || observed.includes(expected);
     return { verified: matched, matched };
   }
-  return { verified: Boolean(after && after.ok !== false), matched: Boolean(after && after.ok !== false) };
+  const explicitOk = Boolean(after && typeof after === "object" && after.ok === true);
+  return { verified: explicitOk, matched: explicitOk };
 }
 
 /**

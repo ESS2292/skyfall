@@ -13,10 +13,11 @@ const EVALUATOR_PS1 = path.join(SCRIPTS_DIR, "evaluate-live-target-binding.ps1")
 
 function findPwsh() {
   const candidates = [
+    path.join(process.env.LOCALAPPDATA || "", "Microsoft", "WindowsApps", "pwsh.exe"),
     "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
     "pwsh",
     "powershell.exe",
-  ];
+  ].filter(Boolean);
   for (const bin of candidates) {
     try {
       const r = spawnSync(bin, ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], {
@@ -54,15 +55,30 @@ test("Issue 5: Cancellation evaluator rejects unrelated errors and requires corr
         fixtureA = [ordered]@{ exists = $true; hwnd = 111; pid = 5000; isForeground = $true; controlExists = $true; editableFocused = $true }
         fixtureB = [ordered]@{ exists = $true; hwnd = 222; pid = 5000; isForeground = $false; controlExists = $true; editableFocused = $false }
         pointer = [ordered]@{ hwnd = 111; rootHwnd = 111; x = 140; y = 140 }
-        before = [ordered]@{ textA = 'hello'; textB = ''; clicksA = 2; clicksB = 0; scrollY_A = 120; scrollY_B = 0; heldCount = 0 }
-        after = [ordered]@{ textA = '01234567890123'; textB = ''; clicksA = 2; clicksB = 0; scrollY_A = 120; scrollY_B = 0; heldCount = 0 }
+        before = [ordered]@{ textA = 'hello'; textB = ''; clicksA = 2; clicksB = 0; scrollY_A = 120; scrollY_B = 0; heldCount = 0; heldInput = [ordered]@{ ok = $true; available = $true; heldCount = 0; heldInputs = @(); cleanupOk = $true; unresolvedCount = 0; observedAtMs = 1000; source = 'win32' } }
+        after = [ordered]@{ textA = '01234567890123'; textB = ''; clicksA = 2; clicksB = 0; scrollY_A = 120; scrollY_B = 0; heldCount = 0; heldInput = [ordered]@{ ok = $true; available = $true; heldCount = 0; heldInputs = @(); cleanupOk = $true; unresolvedCount = 0; observedAtMs = 2000; source = 'win32' } }
         eventsA = @([ordered]@{ tsMs = 1200; text = 'TEXT value=01234567890123' })
         eventsB = @()
         payload = ('0123456789' * 8)
         preStopTextA = '0123456789'
+        afterObserveTsMs = 2000
+        afterObservationId = 'after-cancel-1'
+        postCancelObserveTsMs = 2120
+        settledObservation = [ordered]@{
+          observedAtMs = 2120
+          requestId = 'settle-cancel-1'
+          textA = '01234567890123'
+          textB = ''
+          clicksA = 2
+          clicksB = 0
+          scrollY_A = 120
+          scrollY_B = 0
+          eventsCollected = $true
+        }
         postCancelTextA = '01234567890123'
         postCancelEventsA = @()
-        stopResponse = [ordered]@{ ok = $true; cancelEpoch = 7 }
+        postCancelEventsB = @()
+        stopResponse = [ordered]@{ ok = $true; operationId = 'op-cancel-1'; requestedOperationId = 'op-cancel-1'; requestedOperationAffected = $true; affectedOperationIds = @('op-cancel-1'); cancelEpoch = 7 }
         response = [ordered]@{ ok = $false; cancelled = $true; error = 'cancelled'; operationId = 'op-cancel-1'; cancelEpoch = 7; targetedWindow = $null }
       }
     }
@@ -170,6 +186,11 @@ test("Blocker 1: Production live-target-binding runner pipeline integration test
   assert.equal(report.faultRuns.heldInputRemaining.overall, "FAIL");
   assert.equal(report.faultRuns.wrongForegroundForRejection.overall, "FAIL");
   assert.equal(report.faultRuns.staleSnapshotRejected.aborted, true);
+  assert.equal(report.faultRuns.statusUnavailable.overall, "FAIL");
+  assert.equal(report.faultRuns.driverUnavailable.overall, "FAIL");
+  assert.equal(report.faultRuns.unresolvedRelease.overall, "FAIL");
+  assert.equal(report.faultRuns.missingCorrelationIds.overall, "FAIL");
+  assert.equal(report.faultRuns.stopDidNotAffect.overall, "FAIL");
   assert.equal(report.faultRuns.legacyEmptyEvidence.overall, "FAIL");
 });
 

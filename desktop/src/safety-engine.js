@@ -1237,14 +1237,294 @@ class HumanTakeoverDetector {
   }
 }
 
+const OPERATION_ID_RX = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function isValidOperationId(raw) {
+  return typeof raw === "string" && raw === raw.trim() && OPERATION_ID_RX.test(raw);
+}
+
+/**
+ * Authoritative bounded server-side operation lifecycle & cancellation correlation registry.
+ * Separates global emergency-stop execution authority from operation-specific cancellation proof:
+ *  - Tracks queued -> executing -> completed | failed | cancelled_before_execution | cancelled_during_execution
+ *  - Records the exact cancelEpoch that interrupted or dequeued each operation
+ *  - Never echoes an unverified caller-supplied operationId as cancelled
+ *  - Prunes terminal records FIFO so memory stays strictly bounded.
+ */
+class OperationLifecycleTracker {
+  constructor({ maxCompletedRecords = 128 } = {}) {
+    this.maxCompletedRecords = Math.max(16, Math.min(1024, Number(maxCompletedRecords) || 128));
+    this.seq = 0;
+    this.records = new Map();
+    this.stopEpochs = new Map(); // cancelEpoch -> { interruptedIds, cancelledQueuedIds, affectedIds, reason, atMs }
+  }
+
+  generateOperationId(prefix = "op") {
+    this.seq += 1;
+    const ts = Date.now().toString(36);
+    const rnd = crypto.randomBytes(3).toString("hex");
+    return `${prefix}-${ts}-${this.seq.toString(36)}-${rnd}`;
+  }
+
+  _prune() {
+    if (this.records.size > this.maxCompletedRecords) {
+      for (const [id, rec] of this.records.entries()) {
+        if (this.records.size <= this.maxCompletedRecords) break;
+        if (rec.terminal) {
+          this.records.delete(id);
+        }
+      }
+    }
+    if (this.stopEpochs.size > 64) {
+      for (const ep of this.stopEpochs.keys()) {
+        if (this.stopEpochs.size <= 64) break;
+        this.stopEpochs.delete(ep);
+      }
+    }
+  }
+
+  beginOperation({ operationId = null, commandSummary = "", arrivalEpoch = 1 } = {}) {
+    let id = null;
+    let generated = false;
+    if (operationId !== null && operationId !== undefined) {
+      if (!isValidOperationId(operationId)) {
+        return { ok: false, error: "invalid_operation_id" };
+      }
+      id = operationId;
+    } else {
+      id = this.generateOperationId("op");
+      generated = true;
+    }
+    const now = Date.now();
+    const rec = {
+      operationId: id,
+      generated,
+      commandSummary: String(commandSummary || "").slice(0, 120),
+      state: "queued",
+      terminal: false,
+      arrivalEpoch: Number(arrivalEpoch) || 1,
+      execEpoch: null,
+      affectedByEpoch: null,
+      cancelReason: null,
+      interrupted: false,
+      cancelledBeforeExecution: false,
+      createdAtMs: now,
+      startedAtMs: null,
+      finishedAtMs: null,
+      cleanup: null,
+    };
+    this.records.set(id, rec);
+    this._prune();
+    return { ok: true, operationId: id, generated, record: rec };
+  }
+
+  markExecuting(operationId, execEpoch = 1) {
+    const rec = this.records.get(String(operationId || ""));
+    if (!rec) return null;
+    if (rec.state === "cancelled_before_execution" || rec.affectedByEpoch !== null) {
+      return rec;
+    }
+    rec.state = "executing";
+    rec.execEpoch = Number(execEpoch) || rec.arrivalEpoch;
+    rec.startedAtMs = Date.now();
+    return rec;
+  }
+
+  isCancelled(operationId) {
+    const rec = this.records.get(String(operationId || ""));
+    return Boolean(
+      rec &&
+        (rec.affectedByEpoch !== null ||
+          rec.state === "cancelled_before_execution" ||
+          rec.state === "cancelled_during_execution")
+    );
+  }
+
+  getRecord(operationId) {
+    return this.records.get(String(operationId || "")) || null;
+  }
+
+  /**
+   * Atomically record which queued and executing operations were affected by `cancelEpoch`.
+   * Must be invoked inside `triggerHardStop` right as cancellation occurs.
+   */
+  noteEpochCancel({ cancelEpoch, reason = "cancelled", cleanup = null } = {}) {
+    const epoch = Number(cancelEpoch) || 0;
+    const now = Date.now();
+    const interruptedIds = [];
+    const cancelledQueuedIds = [];
+    for (const rec of this.records.values()) {
+      if (rec.terminal || rec.affectedByEpoch !== null) continue;
+      if (rec.state === "executing") {
+        rec.affectedByEpoch = epoch;
+        rec.cancelReason = String(reason || "cancelled");
+        rec.interrupted = true;
+        rec.cleanup = cleanup;
+        interruptedIds.push(rec.operationId);
+      } else if (rec.state === "queued") {
+        rec.state = "cancelled_before_execution";
+        rec.terminal = true;
+        rec.affectedByEpoch = epoch;
+        rec.cancelReason = String(reason || "cancelled");
+        rec.cancelledBeforeExecution = true;
+        rec.interrupted = false;
+        rec.finishedAtMs = now;
+        rec.cleanup = cleanup;
+        cancelledQueuedIds.push(rec.operationId);
+      }
+    }
+    const affectedIds = [...interruptedIds, ...cancelledQueuedIds];
+    const summary = {
+      cancelEpoch: epoch,
+      reason: String(reason || "cancelled"),
+      atMs: now,
+      interruptedIds,
+      cancelledQueuedIds,
+      affectedIds,
+    };
+    this.stopEpochs.set(epoch, summary);
+    this._prune();
+    return summary;
+  }
+
+  /**
+   * Compute authoritative stop correlation for `/v1/stop` purely from server-side state.
+   * Never echoes an unmatched, invalid, or already-completed `requestedOperationId` as `operationId`.
+   */
+  correlateStopReport({ cancelEpoch, requestedOperationId = null, rawOperationIdInvalid = false } = {}) {
+    const epoch = Number(cancelEpoch) || 0;
+    const epInfo = this.stopEpochs.get(epoch) || {
+      interruptedIds: [],
+      cancelledQueuedIds: [],
+      affectedIds: [],
+    };
+    if (rawOperationIdInvalid) {
+      return {
+        correlatedOperationId: null,
+        requestedOperationId: null,
+        requestedOperationAffected: false,
+        requestedOperationInterrupted: false,
+        requestedOperationState: "invalid_operation_id",
+        affectedOperationIds: [...epInfo.affectedIds],
+        interruptedOperationIds: [...epInfo.interruptedIds],
+        cancelledQueuedOperationIds: [...epInfo.cancelledQueuedIds],
+      };
+    }
+    const hasReqId = typeof requestedOperationId === "string" && requestedOperationId.length > 0;
+    if (!hasReqId) {
+      const singleActive = epInfo.interruptedIds.length === 1 ? epInfo.interruptedIds[0] : null;
+      return {
+        correlatedOperationId: singleActive,
+        requestedOperationId: null,
+        requestedOperationAffected: null,
+        requestedOperationInterrupted: null,
+        requestedOperationState: null,
+        affectedOperationIds: [...epInfo.affectedIds],
+        interruptedOperationIds: [...epInfo.interruptedIds],
+        cancelledQueuedOperationIds: [...epInfo.cancelledQueuedIds],
+      };
+    }
+
+    const reqId = requestedOperationId;
+    if (epInfo.interruptedIds.includes(reqId)) {
+      return {
+        correlatedOperationId: reqId,
+        requestedOperationId: reqId,
+        requestedOperationAffected: true,
+        requestedOperationInterrupted: true,
+        requestedOperationState: "interrupted_active",
+        affectedOperationIds: [...epInfo.affectedIds],
+        interruptedOperationIds: [...epInfo.interruptedIds],
+        cancelledQueuedOperationIds: [...epInfo.cancelledQueuedIds],
+      };
+    }
+    if (epInfo.cancelledQueuedIds.includes(reqId)) {
+      return {
+        correlatedOperationId: reqId,
+        requestedOperationId: reqId,
+        requestedOperationAffected: true,
+        requestedOperationInterrupted: false,
+        requestedOperationState: "cancelled_before_execution",
+        affectedOperationIds: [...epInfo.affectedIds],
+        interruptedOperationIds: [...epInfo.interruptedIds],
+        cancelledQueuedOperationIds: [...epInfo.cancelledQueuedIds],
+      };
+    }
+
+    const rec = this.records.get(reqId);
+    let reqState = "unknown_operation";
+    if (rec) {
+      if (rec.state === "completed" || rec.state === "failed") {
+        reqState = "already_completed";
+      } else if (rec.affectedByEpoch !== null && rec.affectedByEpoch !== epoch) {
+        reqState = "already_cancelled_earlier_epoch";
+      } else {
+        reqState = rec.state;
+      }
+    }
+    return {
+      correlatedOperationId: null,
+      requestedOperationId: reqId,
+      requestedOperationAffected: false,
+      requestedOperationInterrupted: false,
+      requestedOperationState: reqState,
+      affectedOperationIds: [...epInfo.affectedIds],
+      interruptedOperationIds: [...epInfo.interruptedIds],
+      cancelledQueuedOperationIds: [...epInfo.cancelledQueuedIds],
+    };
+  }
+
+  finalizeOperation(operationId, { ok = false, cancelled = false, cancelledBeforeExecution = false, currentEpoch = 1 } = {}) {
+    const rec = this.records.get(String(operationId || ""));
+    if (!rec) return null;
+    rec.finishedAtMs = Date.now();
+    rec.terminal = true;
+    if (rec.cancelledBeforeExecution || cancelledBeforeExecution) {
+      rec.state = "cancelled_before_execution";
+      rec.cancelledBeforeExecution = true;
+      rec.interrupted = false;
+      if (rec.affectedByEpoch === null) rec.affectedByEpoch = Number(currentEpoch) || 1;
+    } else if (cancelled || rec.affectedByEpoch !== null) {
+      rec.state = "cancelled_during_execution";
+      rec.interrupted = rec.startedAtMs !== null;
+      if (rec.affectedByEpoch === null) rec.affectedByEpoch = Number(currentEpoch) || 1;
+    } else {
+      rec.state = ok ? "completed" : "failed";
+      rec.interrupted = false;
+    }
+    this._prune();
+    return rec;
+  }
+
+  stats() {
+    let activeCount = 0;
+    let queuedCount = 0;
+    for (const r of this.records.values()) {
+      if (!r.terminal) {
+        if (r.state === "executing") activeCount += 1;
+        else if (r.state === "queued") queuedCount += 1;
+      }
+    }
+    return {
+      totalRecords: this.records.size,
+      maxCompletedRecords: this.maxCompletedRecords,
+      activeCount,
+      queuedCount,
+    };
+  }
+}
+
 module.exports = {
   RISK_CLASSES,
   MANDATORY_GATE_RULES,
+  OPERATION_ID_RX,
+  isValidOperationId,
   redactActionSummary,
   CentralActionAuthorizer,
   ObservationBindingGuard,
   computeTargetFingerprint,
   CancellationController,
+  OperationLifecycleTracker,
   LocalResultVerifier,
   HumanTakeoverDetector,
 };

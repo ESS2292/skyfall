@@ -152,7 +152,11 @@ class UiaClient {
   }
 
   windowState({ hwnd, expectedPid = 0, expectedWindowId = "", selfPid = process.pid } = {}) {
-    const payload = { hwnd: Number(hwnd) || 0, selfPid };
+    const parsedHwnd = Number(hwnd);
+    if (!Number.isSafeInteger(parsedHwnd) || parsedHwnd <= 0) {
+      return Promise.resolve({ ok: false, querySucceeded: false, error: "invalid_hwnd" });
+    }
+    const payload = { hwnd: parsedHwnd, selfPid };
     if (expectedPid) payload.expectedPid = Number(expectedPid);
     if (expectedWindowId) payload.expectedWindowId = String(expectedWindowId);
     return this.request("window_state", payload, 1000);

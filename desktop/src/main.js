@@ -60,6 +60,8 @@ const {
   CentralActionAuthorizer,
   ObservationBindingGuard,
   CancellationController,
+  OperationLifecycleTracker,
+  isValidOperationId,
   LocalResultVerifier,
   HumanTakeoverDetector,
   redactActionSummary,
@@ -239,6 +241,7 @@ const yoloMode = new YoloMode();
 const actionAuthorizer = new CentralActionAuthorizer({ yoloMode });
 const observationGuard = new ObservationBindingGuard();
 const cancellationController = new CancellationController();
+const operationTracker = new OperationLifecycleTracker({ maxCompletedRecords: 128 });
 const resultVerifier = new LocalResultVerifier();
 const takeoverDetector = new HumanTakeoverDetector();
 const proposalAccumulator = new StreamedProposalAccumulator();
@@ -764,6 +767,11 @@ function triggerHardStop(source = "escape") {
     },
     invalidateStreams: (r) => (instructionStream ? instructionStream.invalidateAll(r) : 0),
     cancelSession: (r) => (sessionManager ? sessionManager.cancelPendingActions(r) : 0),
+  });
+  operationTracker.noteEpochCancel({
+    cancelEpoch: cancelInfo.epoch,
+    reason: source,
+    cleanup: cancelInfo.cleanup,
   });
   const released = cancelInfo.releasedInputs;
   const cancelledQueued = cancelInfo.cancelledQueued;
@@ -1839,7 +1847,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         expectedDocumentId: (expectedDestination && expectedDestination.documentId) || destCheck.documentId || "",
         expectedElementId: (expectedDestination && (expectedDestination.runtimeId || expectedDestination.elementId)) || destCheck.runtimeId || destCheck.elementId || "",
         expectedRuntimeId: (expectedDestination && expectedDestination.runtimeId) || destCheck.runtimeId || "",
-        shouldStop: () => Boolean(executor && executor.aborted),
+        shouldStop: () => Boolean((executor && executor.aborted) || !cancellationController.isEpochCurrent(activeExecutionEpoch)),
       });
       const msg = compRes.ok
         ? `Typed ${compRes.insertedChars} character(s) (${Date.now() - t0} ms)`
@@ -1919,7 +1927,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         expectedDocumentId: (expectedDestination && expectedDestination.documentId) || destCheck.documentId || "",
         expectedElementId: (expectedDestination && (expectedDestination.runtimeId || expectedDestination.elementId)) || destCheck.runtimeId || destCheck.elementId || "",
         expectedRuntimeId: (expectedDestination && expectedDestination.runtimeId) || destCheck.runtimeId || "",
-        shouldStop: () => Boolean(executor && executor.aborted),
+        shouldStop: () => Boolean((executor && executor.aborted) || !cancellationController.isEpochCurrent(activeExecutionEpoch)),
       });
       sendBar({ type: "say", text: compRes.reply || (compRes.ok ? "Text updated" : compRes.error) });
       recordAndPushMetric({ lane: "L0", action: redactActionSummary(clean), ok: Boolean(compRes.ok), elapsedMs: Date.now() - t0, detail: route.mode });
@@ -3660,7 +3668,243 @@ async function executeLiveUndo({ onlyIfRecentMs = 0 } = {}) {
   };
 }
 
-async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate = false, expectedDestination = null, operationId = null }) {
+let activeExecutionEpoch = 1;
+
+function getAuthoritativeHeldInputState() {
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  if (!win32 || (typeof win32.getHeldInputState !== "function" && typeof win32.heldNames !== "function")) {
+    return {
+      ok: false,
+      available: false,
+      heldCount: null,
+      heldInputs: null,
+      cleanupOk: false,
+      unresolvedCount: null,
+      unresolvedInputs: null,
+      observedAt: nowIso,
+      observedAtMs: nowMs,
+      source: "unavailable",
+      error: "native_input_driver_unavailable",
+    };
+  }
+  if (typeof win32.getHeldInputState === "function") {
+    try {
+      const st = win32.getHeldInputState();
+      if (
+        !st ||
+        typeof st !== "object" ||
+        st.ok !== true ||
+        st.available !== true ||
+        !Number.isInteger(st.heldCount) ||
+        st.heldCount < 0 ||
+        !Array.isArray(st.heldInputs) ||
+        st.heldInputs.length !== st.heldCount
+      ) {
+        return {
+          ok: false,
+          available: false,
+          heldCount: null,
+          heldInputs: null,
+          cleanupOk: false,
+          unresolvedCount: null,
+          unresolvedInputs: null,
+          observedAt: nowIso,
+          observedAtMs: nowMs,
+          source: "win32",
+          error: (st && st.error) || "invalid_held_input_observation",
+        };
+      }
+      return {
+        ...st,
+        observedAt: st.observedAt || nowIso,
+        observedAtMs: Number(st.observedAtMs) > 0 ? Number(st.observedAtMs) : nowMs,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        available: false,
+        heldCount: null,
+        heldInputs: null,
+        cleanupOk: false,
+        unresolvedCount: null,
+        unresolvedInputs: null,
+        observedAt: nowIso,
+        observedAtMs: nowMs,
+        source: "win32",
+        error: String((err && err.message) || "held_input_query_failed"),
+      };
+    }
+  }
+  try {
+    const names = win32.heldNames();
+    if (!Array.isArray(names)) {
+      return {
+        ok: false,
+        available: false,
+        heldCount: null,
+        heldInputs: null,
+        cleanupOk: false,
+        unresolvedCount: null,
+        unresolvedInputs: null,
+        observedAt: nowIso,
+        observedAtMs: nowMs,
+        source: "win32",
+        error: "invalid_held_names_array",
+      };
+    }
+    const cleanup = typeof win32.cleanupStatus === "function" ? win32.cleanupStatus() : null;
+    const failed = cleanup && Array.isArray(cleanup.failed) ? [...cleanup.failed] : [];
+    const unresolved = Array.from(new Set([...names, ...failed]));
+    const cleanupOk = Boolean((!cleanup || cleanup.ok !== false) && failed.length === 0);
+    return {
+      ok: true,
+      available: true,
+      heldCount: names.length,
+      heldInputs: [...names],
+      cleanupOk,
+      cleanupStatus: (cleanup && cleanup.status) || "clean",
+      failedReleases: failed,
+      unresolvedCount: unresolved.length,
+      unresolvedInputs: unresolved,
+      retryAttempts: Number((cleanup && cleanup.retryAttempts) || 0),
+      observedAt: nowIso,
+      observedAtMs: nowMs,
+      source: "win32",
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      available: false,
+      heldCount: null,
+      heldInputs: null,
+      cleanupOk: false,
+      unresolvedCount: null,
+      unresolvedInputs: null,
+      observedAt: nowIso,
+      observedAtMs: nowMs,
+      source: "win32",
+      error: String((err && err.message) || "held_names_query_failed"),
+    };
+  }
+}
+
+function handleBridgeStop(body = {}) {
+  const released = triggerHardStop("mcp");
+  const cancelEpoch = cancellationController.currentEpoch();
+  const cleanup = (released && released.cleanup) || {
+    ok: !(released && released.ok === false),
+    status: (released && released.status) || "clean",
+    released: Array.isArray(released) ? [...released] : [],
+    alreadyReleased: (released && released.alreadyReleased) || [],
+    failed: (released && released.failed) || [],
+    remaining: (released && released.remaining) || [],
+    retryAttempts: (released && released.retryAttempts) || 0,
+  };
+  const rawInvalid = Boolean(
+    (body && body.rawOperationIdInvalid) ||
+      (body &&
+        body.operationId !== undefined &&
+        body.operationId !== null &&
+        !isValidOperationId(body.operationId))
+  );
+  const reqOpId = !rawInvalid && body && typeof body.operationId === "string" ? body.operationId : null;
+  const corr = operationTracker.correlateStopReport({
+    cancelEpoch,
+    requestedOperationId: reqOpId,
+    rawOperationIdInvalid: rawInvalid,
+  });
+  const heldInput = getAuthoritativeHeldInputState();
+  return {
+    ok: cleanup.ok !== false,
+    stopped: true,
+    ...(corr.correlatedOperationId ? { operationId: corr.correlatedOperationId } : {}),
+    ...(corr.requestedOperationId !== null ? { requestedOperationId: corr.requestedOperationId } : {}),
+    ...(corr.requestedOperationAffected !== null ? { requestedOperationAffected: corr.requestedOperationAffected } : {}),
+    ...(corr.requestedOperationInterrupted !== null
+      ? { requestedOperationInterrupted: corr.requestedOperationInterrupted }
+      : {}),
+    ...(corr.requestedOperationState !== null ? { requestedOperationState: corr.requestedOperationState } : {}),
+    affectedOperationIds: corr.affectedOperationIds,
+    interruptedOperationIds: corr.interruptedOperationIds,
+    cancelledQueuedOperationIds: corr.cancelledQueuedOperationIds,
+    ...(cleanup.ok === false ? { error: "input_release_failed" } : {}),
+    released: Array.isArray(released) ? [...released] : [],
+    cleanup,
+    heldInput,
+    cancelEpoch,
+  };
+}
+
+async function handleBridgeDo(opts = {}) {
+  const rawOperationId = opts && Object.prototype.hasOwnProperty.call(opts, "operationId") ? opts.operationId : null;
+  const opBegin = operationTracker.beginOperation({
+    operationId: rawOperationId,
+    commandSummary: redactActionSummary(opts && opts.command),
+    arrivalEpoch: cancellationController.currentEpoch(),
+  });
+  if (!opBegin.ok) {
+    return {
+      ok: false,
+      error: "invalid_operation_id",
+      reply: "operationId must be a 1..128 character string matching [A-Za-z0-9._:-].",
+      targetedWindow: null,
+    };
+  }
+  const opId = opBegin.operationId;
+  const out = await handleBridgeDoInner({ ...opts, operationId: opId });
+  const isQueuedCancel = Boolean(
+    (out && out.cancelledBeforeExecution === true) ||
+      (out && out.error === "cancelled_by_stop") ||
+      (opBegin.record && opBegin.record.cancelledBeforeExecution === true)
+  );
+  const isCancelled = Boolean(
+    isQueuedCancel ||
+      (out &&
+        (out.cancelled === true ||
+          out.error === "cancelled" ||
+          out.error === "interrupted" ||
+          out.error === "interrupted_while_composing" ||
+          out.error === "aborted")) ||
+      operationTracker.isCancelled(opId)
+  );
+  const finalRec = operationTracker.finalizeOperation(opId, {
+    ok: Boolean(out && out.ok && !isCancelled),
+    cancelled: isCancelled,
+    cancelledBeforeExecution: isQueuedCancel,
+    currentEpoch: cancellationController.currentEpoch(),
+  });
+  if (!isCancelled) {
+    return {
+      ...out,
+      operationId: opId,
+    };
+  }
+  const heldInput = getAuthoritativeHeldInputState();
+  const effectiveEpoch = (finalRec && finalRec.affectedByEpoch) || (out && out.cancelEpoch) || cancellationController.currentEpoch();
+  const insertedChars = Number((out && out.insertedChars) || 0);
+  return {
+    ...out,
+    ok: false,
+    cancelled: true,
+    interrupted: Boolean(!isQueuedCancel && finalRec && finalRec.interrupted),
+    cancelledBeforeExecution: isQueuedCancel,
+    cancellationState: isQueuedCancel ? "cancelled_before_execution" : "cancelled_during_execution",
+    error: isQueuedCancel ? "cancelled_by_stop" : (out && out.error && out.error !== "Done" ? out.error : "cancelled"),
+    cancelReason: (finalRec && finalRec.cancelReason) || "cancelled",
+    cancelEpoch: effectiveEpoch,
+    operationId: opId,
+    partialProgress: {
+      started: !isQueuedCancel && (insertedChars > 0 || Boolean(out && out.partialProgress)),
+      insertedChars,
+    },
+    ...(finalRec && finalRec.cleanup ? { cleanup: finalRec.cleanup } : {}),
+    heldInput,
+    targetedWindow: null,
+  };
+}
+
+async function handleBridgeDoInner({ command, mode, fromHook = false, allowDuplicate = false, expectedDestination = null, operationId = null }) {
   const t0 = Date.now();
   const cfg = store.getAll();
   const route = classifyCommand(command);
@@ -3868,6 +4112,39 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
   const sessionActionId = sessionManager.enqueuePendingAction({ command, lockKeys });
 
   const runCore = async () => {
+    if (operationId && operationTracker.isCancelled(operationId)) {
+      const rec = operationTracker.getRecord(operationId);
+      sessionManager.completeAction({
+        actionId: sessionActionId,
+        command,
+        lane: (route && route.lane) || "L0",
+        ok: false,
+        elapsedMs: Date.now() - t0,
+        verified: false,
+        verifyStatus: "cancelled",
+        verifySignal: "cancelled_before_execution",
+        verifyDetail: "Cancelled while queued before execution",
+      });
+      return {
+        ok: false,
+        cancelled: true,
+        cancelledBeforeExecution: true,
+        interrupted: false,
+        error: "cancelled_by_stop",
+        cancelEpoch: (rec && rec.affectedByEpoch) || cancellationController.currentEpoch(),
+        operationId: String(operationId),
+        targetedWindow: null,
+        elapsedMs: Date.now() - t0,
+      };
+    }
+    const execEpochNow = cancellationController.currentEpoch();
+    activeExecutionEpoch = execEpochNow;
+    if (operationId) {
+      operationTracker.markExecuting(operationId, execEpochNow);
+    }
+    if (executor && typeof executor.resetAbort === "function") {
+      executor.resetAbort();
+    }
     const prevMode = activeMode;
     const looksLikePointOrGuide = /^(?:point\b|highlight\b|show me\b|demo\b|showcase\b)/i.test(command);
     // When Antigravity calls /v1/do without an explicit mode, execute immediately in "drive"
@@ -4075,8 +4352,15 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
           });
         }
         const wasCancelled = Boolean(
-          (res && (res.cancelled || res.error === "cancelled" || res.error === "interrupted" || res.error === "interrupted_while_composing" || res.error === "aborted")) ||
-            !cancellationController.isEpochCurrent(startEpoch)
+          (res &&
+            (res.cancelled ||
+              res.error === "cancelled" ||
+              res.error === "cancelled_by_stop" ||
+              res.error === "interrupted" ||
+              res.error === "interrupted_while_composing" ||
+              res.error === "aborted")) ||
+            !cancellationController.isEpochCurrent(startEpoch) ||
+            (operationId && operationTracker.isCancelled(operationId))
         );
         const verification = wasCancelled
           ? { verified: false, status: "cancelled", signal: "cancelled", detail: "Cancelled during execution" }
@@ -4160,6 +4444,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
                 })
               : null)
           : null;
+        const opRecordAtReturn = operationId ? operationTracker.getRecord(operationId) : null;
         return {
           ...res,
           ok: actionSucceeded,
@@ -4167,7 +4452,7 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
             ? {
                 cancelled: true,
                 error: (res && res.error) || "cancelled",
-                cancelEpoch: cancellationController.currentEpoch(),
+                cancelEpoch: (opRecordAtReturn && opRecordAtReturn.affectedByEpoch) || cancellationController.currentEpoch(),
               }
             : {}),
           ...(operationId ? { operationId: String(operationId) } : {}),
@@ -4212,7 +4497,21 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
 
   // Compound steps acquire their own locks. Holding an outer lock can deadlock a child.
   if (appTaskQueue && splitCompoundCommand(command).length === 1) {
-    return appTaskQueue.enqueue({ lockKey, lockKeys, command, fn: runCore });
+    const queuedOut = await appTaskQueue.enqueue({ lockKey, lockKeys, command, operationId, fn: runCore });
+    if (queuedOut && queuedOut.cancelledBeforeExecution) {
+      sessionManager.completeAction({
+        actionId: sessionActionId,
+        command,
+        lane: (route && route.lane) || "L0",
+        ok: false,
+        elapsedMs: Date.now() - t0,
+        verified: false,
+        verifyStatus: "cancelled",
+        verifySignal: "cancelled_before_execution",
+        verifyDetail: "Cancelled while queued before execution",
+      });
+    }
+    return queuedOut;
   }
   return runCore();
 }
@@ -4258,7 +4557,9 @@ async function handleBridgeWindows() {
 
 function handleBridgeStatus() {
   const cfg = store.getAll();
+  const heldState = getAuthoritativeHeldInputState();
   return {
+    ok: true,
     running: true,
     pid: process.pid,
     incognitoShield: cfg.incognitoShield !== false,
@@ -4273,9 +4574,13 @@ function handleBridgeStatus() {
     shield: getEffectiveShieldState(),
     activeApp: (lastUiaSnapshot && lastUiaSnapshot.appName) || "",
     windowTitle: (lastUiaSnapshot && lastUiaSnapshot.windowTitle) || "",
-    heldInputs: win32 && typeof win32.heldNames === "function" ? win32.heldNames() : [],
-    heldCount: win32 && typeof win32.heldNames === "function" ? win32.heldNames().length : 0,
+    heldAvailable: heldState.available,
+    heldInput: heldState,
+    heldInputState: heldState,
+    heldInputs: heldState.available ? heldState.heldInputs : null,
+    heldCount: heldState.available ? heldState.heldCount : null,
     inputCleanup: win32 && typeof win32.cleanupStatus === "function" ? win32.cleanupStatus() : null,
+    operations: operationTracker.stats(),
     driveConsent: Boolean(cfg.driveConsent),
     numbersVisible: Boolean(numbersVisible),
     visuals: getVisualConfig(cfg),
@@ -7565,27 +7870,7 @@ app.whenReady().then(async () => {
     onDo: handleBridgeDo,
     onWindows: handleBridgeWindows,
     onStatus: handleBridgeStatus,
-    onStop: (body = {}) => {
-      const released = triggerHardStop("mcp");
-      const cleanup = (released && released.cleanup) || {
-        ok: !(released && released.ok === false),
-        status: (released && released.status) || "clean",
-        released: Array.isArray(released) ? [...released] : [],
-        alreadyReleased: (released && released.alreadyReleased) || [],
-        failed: (released && released.failed) || [],
-        remaining: (released && released.remaining) || [],
-        retryAttempts: (released && released.retryAttempts) || 0,
-      };
-      return {
-        ok: cleanup.ok !== false,
-        stopped: true,
-        ...(body && body.operationId ? { operationId: String(body.operationId) } : {}),
-        ...(cleanup.ok === false ? { error: "input_release_failed" } : {}),
-        released: Array.isArray(released) ? [...released] : [],
-        cleanup,
-        cancelEpoch: cancellationController.currentEpoch(),
-      };
-    },
+    onStop: handleBridgeStop,
     onSetMode: handleBridgeSetMode,
     onTabs: handleBridgeTabs,
     onCloseTabs: handleBridgeCloseTabs,

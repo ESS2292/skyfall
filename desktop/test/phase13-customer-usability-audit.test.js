@@ -242,12 +242,12 @@ test("executeVerifiedWindowManage verifies close completion and warns honestly w
   assert.match(notOpen.reply, /Photoshop isn't open/i);
 
   // 2) Window closes cleanly -> ok: true
-  let openList = [{ hwnd: 555, appName: "chrome", title: "YouTube - Google Chrome", minimized: false }];
+  let openList = [{ hwnd: 555, pid: 400, appName: "chrome", title: "YouTube - Google Chrome", minimized: false }];
   const closedOk = await executeVerifiedWindowManage(
     { action: "close", query: "Chrome", verifyDelayMs: 0 },
     {
       uia: {
-        windows: async () => ({ ok: true, windows: openList }),
+        windows: async () => ({ ok: true, querySucceeded: true, complete: true, truncated: false, windows: openList }),
         closeWindow: async ({ hwnd }) => {
           openList = openList.filter((w) => w.hwnd !== hwnd);
           return { ok: true };

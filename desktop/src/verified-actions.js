@@ -1391,16 +1391,261 @@ function isRectOnTargetDisplay(rect, display, destRect = null) {
 }
 
 /**
- * Authoritatively observe a single target window via native `windowState` when available,
- * falling back to validated, non-truncated `windows({ includeMinimized: true })`.
- * Never treats `{ ok: false }`, empty failed reads, timeouts, or truncated lists as absence.
+ * Strictly validate a targeted `windowState` observation for `target`.
+ * Never uses truthiness, falsy defaults, or mismatched HWNDs to establish closure or postconditions.
  */
-async function observeAuthoritativeWindowState({ target, uia, selfPid = process.pid } = {}) {
-  const targetHwnd = Number((target && target.hwnd) || 0);
+function validateWindowStateObservation(st, target) {
+  const rawTargetHwnd = target && target.hwnd;
+  const targetHwnd = typeof rawTargetHwnd === "number" ? rawTargetHwnd : Number(rawTargetHwnd);
   const expectedPid = Number((target && target.pid) || 0);
   const expectedApp = normalizeProcName((target && target.appName) || "");
-  if (!targetHwnd || !uia) {
-    return { status: "verification_unavailable", detail: "uia_or_hwnd_unavailable" };
+  const rawExpectedWinId = target && target.windowId !== undefined && target.windowId !== null ? String(target.windowId).trim() : "";
+  const expectedWindowId = rawExpectedWinId && rawExpectedWinId !== String(targetHwnd) ? rawExpectedWinId : "";
+
+  if (!Number.isSafeInteger(targetHwnd) || targetHwnd <= 0) {
+    return {
+      valid: false,
+      status: "verification_unavailable",
+      closeState: "verification_unavailable",
+      detail: "invalid_target_hwnd",
+      window: null,
+    };
+  }
+  if (!st || typeof st !== "object" || Array.isArray(st)) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "missing_window_state_response",
+      window: null,
+    };
+  }
+  if (st.ok === false) {
+    const timedOut = isTimeoutError(st.error);
+    return {
+      valid: false,
+      status: timedOut ? "verification_timeout" : "verification_unavailable",
+      closeState: timedOut ? "verification_timeout" : "verification_unavailable",
+      detail: String(st.error || "window_state_failed"),
+      window: null,
+    };
+  }
+  if (st.ok !== true) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "missing_or_nonboolean_ok",
+      window: null,
+    };
+  }
+  if (st.querySucceeded === false) {
+    const timedOut = isTimeoutError(st.error);
+    return {
+      valid: false,
+      status: timedOut ? "verification_timeout" : "verification_unavailable",
+      closeState: timedOut ? "verification_timeout" : "verification_unavailable",
+      detail: String(st.error || "window_state_query_failed"),
+      window: null,
+    };
+  }
+  if (st.querySucceeded !== true) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "missing_or_nonboolean_querySucceeded",
+      window: null,
+    };
+  }
+  if (typeof st.hwnd !== "number" || !Number.isSafeInteger(st.hwnd) || st.hwnd <= 0) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "missing_or_invalid_hwnd",
+      window: null,
+    };
+  }
+  if (st.hwnd !== targetHwnd) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: `observed_hwnd_mismatch:expected_${targetHwnd}_got_${st.hwnd}`,
+      window: null,
+    };
+  }
+  if (typeof st.exists !== "boolean") {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "missing_or_nonboolean_exists",
+      window: null,
+    };
+  }
+
+  if (st.exists === false) {
+    const hasContradiction =
+      st.visible === true ||
+      st.minimized === true ||
+      st.maximized === true ||
+      st.restored === true ||
+      st.normal === true ||
+      st.hasModalDialog === true ||
+      st.handleReused === true ||
+      (st.pid !== undefined && st.pid !== null && st.pid !== 0) ||
+      (typeof st.appName === "string" && st.appName.trim().length > 0) ||
+      (typeof st.windowId === "string" && st.windowId.trim().length > 0) ||
+      (typeof st.state === "string" && st.state !== "closed" && st.state !== "absent");
+    if (hasContradiction) {
+      return {
+        valid: false,
+        status: "invalid_observation",
+        closeState: "invalid_observation",
+        detail: "contradictory_absence_observation",
+        window: null,
+      };
+    }
+    return {
+      valid: true,
+      status: "confirmed_closed",
+      closeState: "confirmed_closed",
+      window: null,
+    };
+  }
+
+  // st.exists === true
+  if (st.handleReused === true) {
+    return {
+      valid: true,
+      status: "target_replaced",
+      closeState: "target_replaced",
+      detail: "hwnd_reused",
+      window: st,
+    };
+  }
+  if (st.pid !== undefined && st.pid !== null && (typeof st.pid !== "number" || !Number.isSafeInteger(st.pid) || st.pid <= 0)) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "invalid_existing_window_pid",
+      window: null,
+    };
+  }
+  if (expectedPid > 0) {
+    if (typeof st.pid !== "number" || !Number.isSafeInteger(st.pid) || st.pid <= 0) {
+      return {
+        valid: false,
+        status: "invalid_observation",
+        closeState: "invalid_observation",
+        detail: "missing_pid_for_bound_target",
+        window: null,
+      };
+    }
+    if (st.pid !== expectedPid) {
+      return {
+        valid: true,
+        status: "target_replaced",
+        closeState: "target_replaced",
+        detail: "pid_changed",
+        window: st,
+      };
+    }
+  }
+  if (expectedWindowId) {
+    if (typeof st.windowId !== "string" || !st.windowId.trim()) {
+      return {
+        valid: false,
+        status: "invalid_observation",
+        closeState: "invalid_observation",
+        detail: "missing_window_id_for_bound_target",
+        window: null,
+      };
+    }
+    if (st.windowId !== expectedWindowId) {
+      return {
+        valid: true,
+        status: "target_replaced",
+        closeState: "target_replaced",
+        detail: "window_id_changed",
+        window: st,
+      };
+    }
+  }
+  if (expectedApp && typeof st.appName === "string" && st.appName.trim()) {
+    const observedApp = normalizeProcName(st.appName);
+    if (observedApp && observedApp !== expectedApp) {
+      return {
+        valid: true,
+        status: "target_replaced",
+        closeState: "target_replaced",
+        detail: "process_identity_changed",
+        window: st,
+      };
+    }
+  }
+  if (st.minimized === true && st.maximized === true) {
+    return {
+      valid: false,
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "contradictory_minimized_and_maximized",
+      window: null,
+    };
+  }
+  if (st.hasModalDialog === true) {
+    return {
+      valid: true,
+      status: "pending_confirmation",
+      closeState: "pending_confirmation",
+      window: st,
+    };
+  }
+  if (st.visible === false) {
+    return {
+      valid: true,
+      status: "hidden_but_existing",
+      closeState: "hidden_but_existing",
+      window: st,
+    };
+  }
+  if (st.minimized === true) {
+    return {
+      valid: true,
+      status: "minimized",
+      closeState: "minimized",
+      window: st,
+    };
+  }
+  return {
+    valid: true,
+    status: "still_open",
+    closeState: "still_open",
+    window: st,
+  };
+}
+
+/**
+ * Authoritatively observe a single target window via native `windowState` when available,
+ * falling back to validated, complete, non-truncated `windows({ includeMinimized: true })`.
+ * Never treats `{ ok: false }`, missing existence/completeness fields, hidden windows,
+ * mismatched HWNDs, timeouts, or truncated/incomplete lists as absence.
+ */
+async function observeAuthoritativeWindowState({ target, uia, selfPid = process.pid } = {}) {
+  const rawTargetHwnd = target && target.hwnd;
+  const targetHwnd = typeof rawTargetHwnd === "number" ? rawTargetHwnd : Number(rawTargetHwnd);
+  const expectedPid = Number((target && target.pid) || 0);
+  const expectedApp = normalizeProcName((target && target.appName) || "");
+  if (!Number.isSafeInteger(targetHwnd) || targetHwnd <= 0 || !uia) {
+    return {
+      status: "verification_unavailable",
+      closeState: "verification_unavailable",
+      detail: "uia_or_hwnd_unavailable",
+      window: null,
+    };
   }
 
   if (typeof uia.windowState === "function") {
@@ -1413,89 +1658,159 @@ async function observeAuthoritativeWindowState({ target, uia, selfPid = process.
         selfPid,
       });
     } catch (err) {
+      const timedOut = isTimeoutError(err);
       return {
-        status: isTimeoutError(err) ? "verification_timeout" : "verification_unavailable",
+        status: timedOut ? "verification_timeout" : "verification_unavailable",
+        closeState: timedOut ? "verification_timeout" : "verification_unavailable",
         detail: String((err && err.message) || err || "window_state_failed"),
+        window: null,
       };
     }
-    if (!st || st.ok !== true || st.querySucceeded === false) {
-      return {
-        status: st && isTimeoutError(st.error) ? "verification_timeout" : "verification_unavailable",
-        detail: (st && st.error) || "window_state_unconfirmed",
-      };
-    }
-    if (!st.exists) {
-      return { status: "absent", window: null };
-    }
-    if (st.handleReused === true || (expectedPid > 0 && Number(st.pid || 0) > 0 && Number(st.pid) !== expectedPid)) {
-      return { status: "target_replaced", window: st };
-    }
-    const observedApp = normalizeProcName(st.appName || "");
-    if (expectedApp && observedApp && observedApp !== expectedApp) {
-      return { status: "target_replaced", window: st };
-    }
-    if (st.visible === false && !st.hasModalDialog) {
-      return { status: "absent", window: null };
-    }
-    return { status: "present", window: st };
+    return validateWindowStateObservation(st, target);
   }
 
   if (typeof uia.windows !== "function") {
-    return { status: "verification_unavailable", detail: "windows_enumeration_unavailable" };
+    return {
+      status: "verification_unavailable",
+      closeState: "verification_unavailable",
+      detail: "windows_enumeration_unavailable",
+      window: null,
+    };
   }
 
   let res = null;
   try {
     res = await uia.windows({ selfPid, includeMinimized: true });
   } catch (err) {
+    const timedOut = isTimeoutError(err);
     return {
-      status: isTimeoutError(err) ? "verification_timeout" : "verification_unavailable",
+      status: timedOut ? "verification_timeout" : "verification_unavailable",
+      closeState: timedOut ? "verification_timeout" : "verification_unavailable",
       detail: String((err && err.message) || err || "windows_query_failed"),
+      window: null,
     };
   }
-  if (!res || res.ok !== true || res.querySucceeded === false || !Array.isArray(res.windows)) {
+  if (!res || typeof res !== "object") {
     return {
-      status: res && isTimeoutError(res.error) ? "verification_timeout" : "verification_unavailable",
-      detail: (res && res.error) || "windows_enumeration_failed",
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "missing_windows_enumeration_response",
+      window: null,
+    };
+  }
+  if (res.ok === false || res.querySucceeded === false) {
+    const timedOut = isTimeoutError(res.error);
+    return {
+      status: timedOut ? "verification_timeout" : "verification_unavailable",
+      closeState: timedOut ? "verification_timeout" : "verification_unavailable",
+      detail: String(res.error || "windows_enumeration_failed"),
+      window: null,
+    };
+  }
+  if (res.ok !== true || !Array.isArray(res.windows)) {
+    return {
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "malformed_windows_enumeration_response",
+      window: null,
     };
   }
 
-  const found = res.windows.find((w) => w && Number(w.hwnd) === targetHwnd);
+  const hasMalformedEntry = res.windows.some(
+    (w) => !w || typeof w !== "object" || typeof w.hwnd !== "number" || !Number.isSafeInteger(w.hwnd) || w.hwnd <= 0
+  );
+  const found = res.windows.find(
+    (w) => w && typeof w === "object" && typeof w.hwnd === "number" && Number.isSafeInteger(w.hwnd) && w.hwnd === targetHwnd
+  );
+
   if (found) {
-    if (expectedPid > 0 && Number(found.pid || 0) > 0 && Number(found.pid) !== expectedPid) {
-      return { status: "target_replaced", window: found };
+    if (found.handleReused === true) {
+      return { status: "target_replaced", closeState: "target_replaced", detail: "hwnd_reused", window: found };
+    }
+    if (expectedPid > 0) {
+      if (typeof found.pid !== "number" || !Number.isSafeInteger(found.pid) || found.pid <= 0) {
+        return {
+          status: "invalid_observation",
+          closeState: "invalid_observation",
+          detail: "malformed_target_entry_pid",
+          window: null,
+        };
+      }
+      if (found.pid !== expectedPid) {
+        return { status: "target_replaced", closeState: "target_replaced", detail: "pid_changed", window: found };
+      }
     }
     const observedApp = normalizeProcName(found.appName || "");
     if (expectedApp && observedApp && observedApp !== expectedApp) {
-      return { status: "target_replaced", window: found };
+      return {
+        status: "target_replaced",
+        closeState: "target_replaced",
+        detail: "process_identity_changed",
+        window: found,
+      };
+    }
+    if (found.minimized === true && found.maximized === true) {
+      return {
+        status: "invalid_observation",
+        closeState: "invalid_observation",
+        detail: "contradictory_minimized_and_maximized",
+        window: null,
+      };
     }
     const hasOwnedConfirm =
-      Boolean(found.hasModalDialog) ||
+      found.hasModalDialog === true ||
       res.windows.some(
         (other) =>
           other &&
-          Number(other.hwnd) !== targetHwnd &&
+          typeof other === "object" &&
+          typeof other.hwnd === "number" &&
+          other.hwnd !== targetHwnd &&
           expectedPid > 0 &&
-          Number(other.pid) === expectedPid &&
+          other.pid === expectedPid &&
           (Number(other.ownerHwnd || 0) === targetHwnd || /\b(?:save|confirm|unsaved|close|exit)\b/i.test(String(other.title || "")))
       );
-    return {
-      status: "present",
-      window: hasOwnedConfirm ? { ...found, hasModalDialog: true } : found,
-    };
+    const enriched = hasOwnedConfirm ? { ...found, hasModalDialog: true } : found;
+    if (hasOwnedConfirm) {
+      return { status: "pending_confirmation", closeState: "pending_confirmation", window: enriched };
+    }
+    if (enriched.visible === false) {
+      return { status: "hidden_but_existing", closeState: "hidden_but_existing", window: enriched };
+    }
+    if (enriched.minimized === true) {
+      return { status: "minimized", closeState: "minimized", window: enriched };
+    }
+    return { status: "still_open", closeState: "still_open", window: enriched };
   }
 
-  // Absent from enumeration: reject truncated, partial, filtered, or legacy 48-cap lists!
-  const isTruncated =
-    res.truncated === true ||
-    res.complete === false ||
-    res.partial === true ||
-    res.filtered === true ||
-    (res.truncated === undefined && res.windows.length >= 48);
-  if (isTruncated) {
-    return { status: "verification_unavailable", detail: "truncated_or_partial_window_enumeration" };
+  // Absent from enumeration: reject malformed entries, truncated/partial/filtered lists,
+  // legacy 48-cap lists, AND any list lacking explicit completeness evidence!
+  if (hasMalformedEntry) {
+    return {
+      status: "invalid_observation",
+      closeState: "invalid_observation",
+      detail: "malformed_window_entry_in_enumeration",
+      window: null,
+    };
   }
-  return { status: "absent", window: null };
+  const hasExplicitCompleteness =
+    res.querySucceeded === true &&
+    res.complete === true &&
+    res.truncated === false &&
+    res.partial !== true &&
+    res.filtered !== true &&
+    res.includeMinimized !== false;
+  if (!hasExplicitCompleteness) {
+    return {
+      status: "verification_unavailable",
+      closeState: "verification_unavailable",
+      detail:
+        res.truncated === true || res.complete === false || res.partial === true || res.filtered === true || res.windows.length >= 48
+          ? "truncated_or_partial_window_enumeration"
+          : "missing_enumeration_completeness_evidence",
+      window: null,
+    };
+  }
+  return { status: "confirmed_closed", closeState: "confirmed_closed", window: null };
 }
 
 /**
@@ -1515,84 +1830,94 @@ async function verifyWindowPostcondition({
   const attempts = Math.max(1, Math.min(8, Number(pollAttempts) || 4));
   const waitMs = Math.max(0, Math.min(250, Number(pollIntervalMs) || 45));
   const normAction = String(action || "").trim().toLowerCase();
+  const targetHwnd = Number((target && target.hwnd) || 0);
   let lastObs = null;
 
   for (let i = 0; i < attempts; i++) {
     lastObs = await observeAuthoritativeWindowState({ target, uia, selfPid });
 
-    if (lastObs.status === "verification_timeout") {
+    if (
+      lastObs.status === "verification_timeout" ||
+      lastObs.status === "verification_unavailable" ||
+      lastObs.status === "invalid_observation" ||
+      lastObs.status === "target_replaced"
+    ) {
       return {
         ok: false,
         verified: false,
-        error: "verification_timeout",
-        closeState: "verification_timeout",
-        detail: lastObs.detail,
-      };
-    }
-    if (lastObs.status === "verification_unavailable") {
-      return {
-        ok: false,
-        verified: false,
-        error: "verification_unavailable",
-        closeState: "verification_unavailable",
-        detail: lastObs.detail,
-      };
-    }
-    if (lastObs.status === "target_replaced") {
-      return {
-        ok: false,
-        verified: false,
-        error: "target_replaced",
-        closeState: "target_replaced",
-        window: lastObs.window || null,
+        error: lastObs.status,
+        closeState: lastObs.closeState || lastObs.status,
+        ...(lastObs.detail ? { detail: lastObs.detail } : {}),
+        ...(lastObs.status === "target_replaced" ? { window: lastObs.window || null } : {}),
       };
     }
 
+    const obsWin = lastObs.window;
+    const exactTargetWindow = Boolean(
+      obsWin && typeof obsWin.hwnd === "number" && Number.isSafeInteger(obsWin.hwnd) && obsWin.hwnd === targetHwnd
+    );
+
     if (normAction === "close") {
-      if (lastObs.status === "absent") {
+      if (lastObs.status === "confirmed_closed") {
         return {
           ok: true,
           verified: true,
           closeState: "confirmed_closed",
         };
       }
-      if (lastObs.window && lastObs.window.hasModalDialog) {
+      if (lastObs.status === "pending_confirmation") {
         return {
           ok: false,
           verified: false,
           error: "close_pending_confirmation",
-          closeState: "pending_confirmation_dialog",
+          closeState: "pending_confirmation",
           hasConfirmationDialog: true,
-          window: lastObs.window,
+          window: obsWin || null,
         };
       }
     } else if (normAction === "minimize") {
-      if (lastObs.status === "present" && typeof lastObs.window.minimized === "boolean" && lastObs.window.minimized === true) {
-        return { ok: true, verified: true, state: "minimized", window: lastObs.window };
+      if (
+        exactTargetWindow &&
+        (lastObs.status === "minimized" || lastObs.status === "still_open" || lastObs.status === "hidden_but_existing") &&
+        typeof obsWin.minimized === "boolean" &&
+        obsWin.minimized === true &&
+        obsWin.maximized !== true
+      ) {
+        return { ok: true, verified: true, state: "minimized", window: obsWin };
       }
     } else if (normAction === "maximize") {
-      if (lastObs.status === "present") {
-        // Never infer maximization from `!minimized` — require explicit boolean `maximized: true`.
-        if (typeof lastObs.window.maximized === "boolean" && lastObs.window.maximized === true && lastObs.window.minimized !== true) {
-          return { ok: true, verified: true, state: "maximized", window: lastObs.window };
-        }
+      if (
+        exactTargetWindow &&
+        lastObs.status === "still_open" &&
+        obsWin.visible !== false &&
+        typeof obsWin.maximized === "boolean" &&
+        obsWin.maximized === true &&
+        obsWin.minimized !== true
+      ) {
+        return { ok: true, verified: true, state: "maximized", window: obsWin };
       }
     } else if (normAction === "restore") {
-      if (lastObs.status === "present") {
-        // Never infer restoration merely from visibility — require explicit boolean minimized=false & maximized=false.
-        if (
-          typeof lastObs.window.minimized === "boolean" &&
-          typeof lastObs.window.maximized === "boolean" &&
-          lastObs.window.minimized === false &&
-          lastObs.window.maximized === false &&
-          (lastObs.window.restored === undefined || lastObs.window.restored === true)
-        ) {
-          return { ok: true, verified: true, state: "restored", window: lastObs.window };
-        }
+      if (
+        exactTargetWindow &&
+        lastObs.status === "still_open" &&
+        obsWin.visible !== false &&
+        typeof obsWin.minimized === "boolean" &&
+        typeof obsWin.maximized === "boolean" &&
+        obsWin.minimized === false &&
+        obsWin.maximized === false &&
+        (obsWin.restored === undefined || obsWin.restored === true)
+      ) {
+        return { ok: true, verified: true, state: "restored", window: obsWin };
       }
     } else if (normAction === "move_monitor") {
-      if (lastObs.status === "present" && isRectOnTargetDisplay(lastObs.window.rect, destDisplay, destRect)) {
-        return { ok: true, verified: true, state: "moved", rect: lastObs.window.rect, window: lastObs.window };
+      if (
+        exactTargetWindow &&
+        lastObs.status === "still_open" &&
+        obsWin.visible !== false &&
+        obsWin.minimized !== true &&
+        isRectOnTargetDisplay(obsWin.rect, destDisplay, destRect)
+      ) {
+        return { ok: true, verified: true, state: "moved", rect: obsWin.rect, window: obsWin };
       }
     }
 
@@ -1602,12 +1927,33 @@ async function verifyWindowPostcondition({
   }
 
   if (normAction === "close") {
-    const hasDialog = Boolean(lastObs && lastObs.window && lastObs.window.hasModalDialog);
+    const obsStatus = (lastObs && lastObs.status) || "still_open";
+    if (obsStatus === "hidden_but_existing") {
+      return {
+        ok: false,
+        verified: false,
+        error: "window_hidden_not_closed",
+        closeState: "hidden_but_existing",
+        hasConfirmationDialog: false,
+        window: (lastObs && lastObs.window) || null,
+      };
+    }
+    if (obsStatus === "minimized") {
+      return {
+        ok: false,
+        verified: false,
+        error: "window_minimized_not_closed",
+        closeState: "minimized",
+        hasConfirmationDialog: false,
+        window: (lastObs && lastObs.window) || null,
+      };
+    }
+    const hasDialog = Boolean(lastObs && lastObs.window && lastObs.window.hasModalDialog === true);
     return {
       ok: false,
       verified: false,
       error: "close_pending_confirmation",
-      closeState: hasDialog ? "pending_confirmation_dialog" : "close_still_in_progress",
+      closeState: hasDialog ? "pending_confirmation" : attempts > 1 ? "close_in_progress" : "still_open",
       hasConfirmationDialog: hasDialog,
       window: (lastObs && lastObs.window) || null,
     };
@@ -2144,6 +2490,7 @@ module.exports = {
   findMatchingOpenWindows,
   waitForMatchingWindow,
   isRectOnTargetDisplay,
+  validateWindowStateObservation,
   observeAuthoritativeWindowState,
   verifyWindowPostcondition,
   executeVerifiedOpen,

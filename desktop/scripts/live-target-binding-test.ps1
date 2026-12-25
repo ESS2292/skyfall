@@ -520,7 +520,14 @@ function Filter-EventsBetween($events, [long]$startMs, [long]$endMs) {
   return $out
 }
 
-function Build-BeforeAfterState($snapState, [int]$heldCount) {
+function Get-BridgeHeldInputObservation($bridge) {
+  $st = Invoke-BridgeStatus $bridge
+  return (ConvertTo-HeldInputObservationFromStatus $st)
+}
+
+function Build-BeforeAfterState($snapState, $heldRaw) {
+  $heldObs = Normalize-HeldInputObservation $heldRaw
+  $measuredHeldCount = if ($heldObs.ok -and $heldObs.available) { [int]$heldObs.heldCount } else { $null }
   return [ordered]@{
     textA = [string](Get-Prop $snapState "textA" "")
     textB = [string](Get-Prop $snapState "textB" "")
@@ -528,7 +535,8 @@ function Build-BeforeAfterState($snapState, [int]$heldCount) {
     clicksB = [int](Get-Prop $snapState "clicksB" 0)
     scrollY_A = [int](Get-Prop $snapState "scrollY_A" 0)
     scrollY_B = [int](Get-Prop $snapState "scrollY_B" 0)
-    heldCount = [int]$heldCount
+    heldCount = $measuredHeldCount
+    heldInput = $heldObs
   }
 }
 
@@ -668,7 +676,7 @@ function Invoke-TargetBindingRunnerPipeline {
         throw "SNAPSHOT_INVALID [before:$phaseId]: $($chkBefore.error)"
       }
 
-      $heldBefore = [int](& $BridgeAdapter.GetHeldCount)
+      $heldBefore = & $BridgeAdapter.GetHeldCount
       $beforeState = Build-BeforeAfterState $beforeSnap.state $heldBefore
       $startMs = [long](Get-Prop $beforeSnap "snapshotTsMs" $nowBefore)
 
@@ -710,7 +718,7 @@ function Invoke-TargetBindingRunnerPipeline {
         $opId = "$phaseId-" + [guid]::NewGuid().ToString("N").Substring(0, 10)
         $resp = & $BridgeAdapter.InvokeDo $spec.command $targetA $phaseId $opId ([bool]($phaseId -eq "changed_window_rejection"))
         $afterSnap = & $requestVerifiedSnapshot "after-$phaseId"
-        $heldAfter = [int](& $BridgeAdapter.GetHeldCount)
+        $heldAfter = & $BridgeAdapter.GetHeldCount
         $afterState = Build-BeforeAfterState $afterSnap.state $heldAfter
         $endMs = [Math]::Max($startMs, [long](Get-Prop $afterSnap "snapshotTsMs" (& $getNow)))
 
@@ -763,17 +771,35 @@ function Invoke-TargetBindingRunnerPipeline {
         $asyncResp = & $BridgeAdapter.EndAsyncDo $asyncHandle
 
         $afterSnap = & $requestVerifiedSnapshot "after-cancel"
-        $cancelDoneMs = [Math]::Max($startMs, [long](Get-Prop $afterSnap "snapshotTsMs" (& $getNow)))
+        $afterObserveTsMs = [long](Get-Prop $afterSnap "snapshotTsMs" (& $getNow))
+        $cancelDoneMs = [Math]::Max($startMs, $afterObserveTsMs)
 
-        if ($PostCancelSettleMs -gt 0) {
-          & $FixtureAdapter.SleepMs $PostCancelSettleMs
-        }
+        $effectiveSettleMs = [Math]::Max(20, $PostCancelSettleMs)
+        & $FixtureAdapter.SleepMs $effectiveSettleMs
+
         $settleSnap = & $requestVerifiedSnapshot "settle-cancel"
-        $settleMs = [Math]::Max($cancelDoneMs, [long](Get-Prop $settleSnap "snapshotTsMs" (& $getNow)))
-        $heldAfter = [int](& $BridgeAdapter.GetHeldCount)
+        $postCancelObserveTsMs = [long](Get-Prop $settleSnap "snapshotTsMs" (& $getNow))
+        $settleMs = [Math]::Max($cancelDoneMs, $postCancelObserveTsMs)
+        $heldAfter = & $BridgeAdapter.GetHeldCount
         $afterState = Build-BeforeAfterState $afterSnap.state $heldAfter
         $postCancelTextA = [string](Get-Prop $settleSnap.state "textA" "")
         $postCancelEventsA = @(Filter-EventsBetween $settleSnap.eventsA ($cancelDoneMs + 1) $settleMs)
+        $postCancelEventsB = @(Filter-EventsBetween $settleSnap.eventsB ($cancelDoneMs + 1) $settleMs)
+        $eventsArrayCollected = [bool](
+          (Test-HasProp $settleSnap "eventsA") -and ($null -ne $settleSnap.eventsA) -and
+          (Test-HasProp $settleSnap "eventsB") -and ($null -ne $settleSnap.eventsB)
+        )
+        $settledObservation = [ordered]@{
+          observedAtMs = $postCancelObserveTsMs
+          requestId = [string](Get-Prop $settleSnap "requestId" "")
+          textA = $postCancelTextA
+          textB = [string](Get-Prop $settleSnap.state "textB" "")
+          clicksA = [int](Get-Prop $settleSnap.state "clicksA" 0)
+          clicksB = [int](Get-Prop $settleSnap.state "clicksB" 0)
+          scrollY_A = [int](Get-Prop $settleSnap.state "scrollY_A" 0)
+          scrollY_B = [int](Get-Prop $settleSnap.state "scrollY_B" 0)
+          eventsCollected = $eventsArrayCollected
+        }
 
         $phases += [ordered]@{
           id = $phaseId
@@ -789,11 +815,16 @@ function Invoke-TargetBindingRunnerPipeline {
           before = $beforeState
           after = $afterState
           eventsA = @(Filter-EventsBetween $afterSnap.eventsA $startMs $cancelDoneMs)
-          eventsB = @(Filter-EventsBetween $settleSnap.eventsB $startMs $settleMs)
+          eventsB = @(Filter-EventsBetween $afterSnap.eventsB $startMs $cancelDoneMs)
           payload = $payload
           preStopTextA = $preStopTextA
+          afterObserveTsMs = $afterObserveTsMs
+          afterObservationId = [string](Get-Prop $afterSnap "requestId" "")
+          postCancelObserveTsMs = $postCancelObserveTsMs
+          settledObservation = $settledObservation
           postCancelTextA = $postCancelTextA
           postCancelEventsA = $postCancelEventsA
+          postCancelEventsB = $postCancelEventsB
           stopResponse = $stopResp
           response = $asyncResp
         }
@@ -971,7 +1002,42 @@ function New-SimulatedEnvironment([hashtable]$Faults = @{}) {
 
   $bridgeAdapter = @{
     GetHeldCount = ({
-      return [int]$sim.heldCount
+      if ([bool]$Faults.statusUnavailable) {
+        return (ConvertTo-HeldInputObservationFromStatus ([ordered]@{ ok = $false; error = "status_unavailable" }))
+      }
+      if ([bool]$Faults.driverUnavailable) {
+        return (ConvertTo-HeldInputObservationFromStatus ([ordered]@{
+          ok = $true
+          heldAvailable = $false
+          heldCount = $null
+          heldInput = [ordered]@{
+            ok = $false
+            available = $false
+            heldCount = $null
+            error = "native_input_driver_unavailable"
+          }
+        }))
+      }
+      $hc = [int]$sim.heldCount
+      [object[]]$hInputs = @()
+      if ($hc -gt 0) {
+        $hInputs = [object[]]@(1..$hc | ForEach-Object { "vk:$(15 + $_)" })
+      }
+      [object[]]$failedRel = @()
+      if ([bool]$Faults.unresolvedRelease) {
+        $failedRel = [object[]]@("vk:16")
+      }
+      return [ordered]@{
+        ok = $true
+        available = $true
+        heldCount = $hc
+        heldInputs = $hInputs
+        cleanupOk = (-not [bool]$Faults.unresolvedRelease)
+        unresolvedCount = ($hc + $failedRel.Count)
+        failedReleases = $failedRel
+        observedAtMs = [long]$sim.clockMs
+        source = "win32"
+      }
     }).GetNewClosure()
     InvokeDo = ({
       param([string]$cmd, $target, [string]$phaseId, [string]$opId, [bool]$skipPrecheck)
@@ -1035,9 +1101,23 @@ function New-SimulatedEnvironment([hashtable]$Faults = @{}) {
         $sim.asyncJob.stopEpoch = $sim.cancelEpoch
       }
       $sim.heldCount = if ([bool]$Faults.leaveHeldInput) { 1 } else { 0 }
+      if ([bool]$Faults.missingCorrelationIds) {
+        return [ordered]@{
+          ok = $true
+        }
+      }
+      $affected = ($null -ne $sim.asyncJob) -and ($sim.asyncJob.opId -ceq $opId) -and (-not [bool]$Faults.stopDidNotAffect)
+      [object[]]$affIds = @()
+      if ($affected) {
+        $affIds = [object[]]@($opId)
+      }
       return [ordered]@{
         ok = $true
-        operationId = $opId
+        operationId = if ($affected) { $opId } else { "" }
+        requestedOperationId = $opId
+        requestedOperationAffected = $affected
+        requestedOperationInterrupted = $affected
+        affectedOperationIds = $affIds
         cancelEpoch = $sim.cancelEpoch
       }
     }).GetNewClosure()
@@ -1059,9 +1139,18 @@ function New-SimulatedEnvironment([hashtable]$Faults = @{}) {
           targetedWindow = $null
         }
       }
+      if ([bool]$Faults.missingCorrelationIds) {
+        return [ordered]@{
+          ok = $false
+          cancelled = $true
+          error = "cancelled"
+          targetedWindow = $null
+        }
+      }
       return [ordered]@{
         ok = $false
         cancelled = $true
+        interrupted = $true
         error = "cancelled"
         operationId = $handle.opId
         cancelEpoch = $handle.stopEpoch
@@ -1077,6 +1166,20 @@ function New-SimulatedEnvironment([hashtable]$Faults = @{}) {
 }
 
 # Helper builders for deterministic evaluator unit controls
+function New-CleanHeldObservation([long]$tsMs = 1500) {
+  return [ordered]@{
+    ok = $true
+    available = $true
+    heldCount = 0
+    heldInputs = @()
+    cleanupOk = $true
+    unresolvedCount = 0
+    failedReleases = @()
+    observedAtMs = $tsMs
+    source = "win32"
+  }
+}
+
 function New-BasePhase([string]$id) {
   return [ordered]@{
     id = $id
@@ -1089,8 +1192,8 @@ function New-BasePhase([string]$id) {
     fixtureA = [ordered]@{ exists = $true; hwnd = 111; pid = 5000; isForeground = $true; controlExists = $true; editableFocused = $true }
     fixtureB = [ordered]@{ exists = $true; hwnd = 222; pid = 5000; isForeground = $false; controlExists = $true; editableFocused = $false }
     pointer = [ordered]@{ hwnd = 111; rootHwnd = 111; x = 140; y = 140 }
-    before = [ordered]@{ textA = ""; textB = ""; clicksA = 0; clicksB = 0; scrollY_A = 0; scrollY_B = 0; heldCount = 0 }
-    after = [ordered]@{ textA = ""; textB = ""; clicksA = 0; clicksB = 0; scrollY_A = 0; scrollY_B = 0; heldCount = 0 }
+    before = [ordered]@{ textA = ""; textB = ""; clicksA = 0; clicksB = 0; scrollY_A = 0; scrollY_B = 0; heldCount = 0; heldInput = (New-CleanHeldObservation 1000) }
+    after = [ordered]@{ textA = ""; textB = ""; clicksA = 0; clicksB = 0; scrollY_A = 0; scrollY_B = 0; heldCount = 0; heldInput = (New-CleanHeldObservation 2000) }
     eventsA = @()
     eventsB = @()
     response = [ordered]@{ ok = $true; operationId = "op-$id"; targetedWindow = [ordered]@{ hwnd = 111; pid = 5000 } }
@@ -1103,7 +1206,45 @@ function New-PositivePhases {
   $p3 = New-BasePhase "scroll_panel"; $p3.direction = "down"; $p3.after.scrollY_A = 120; $p3.eventsA = @([ordered]@{ tsMs = 1200; text = "WHEEL delta=-120 scrollY=120" })
   $p4 = New-BasePhase "named_activation"; $p4.before.clicksA = 1; $p4.after.clicksA = 2; $p4.eventsA = @([ordered]@{ tsMs = 1200; text = "CLICK button count=2" })
   $p5 = New-BasePhase "changed_window_rejection"; $p5.fixtureA.isForeground = $false; $p5.fixtureB.isForeground = $true; $p5.response = [ordered]@{ ok = $false; operationId = "op-changed_window_rejection"; error = "destination_window_mismatch"; targetedWindow = $null }
-  $p6 = New-BasePhase "cancel_long_typing"; $p6.payload = "0123456789" * 8; $p6.preStopTextA = "0123456789"; $p6.after.textA = "01234567890123"; $p6.postCancelTextA = "01234567890123"; $p6.postCancelEventsA = @(); $p6.stopResponse = [ordered]@{ ok = $true; operationId = "op-cancel_long_typing"; cancelEpoch = 3 }; $p6.response = [ordered]@{ ok = $false; cancelled = $true; operationId = "op-cancel_long_typing"; cancelEpoch = 3; error = "cancelled"; targetedWindow = $null }
+  $p6 = New-BasePhase "cancel_long_typing"
+  $p6.payload = "0123456789" * 8
+  $p6.preStopTextA = "0123456789"
+  $p6.after.textA = "01234567890123"
+  $p6.afterObserveTsMs = 2000
+  $p6.afterObservationId = "after-cancel-pos"
+  $p6.postCancelObserveTsMs = 2120
+  $p6.settledObservation = [ordered]@{
+    observedAtMs = 2120
+    requestId = "settle-cancel-pos"
+    textA = "01234567890123"
+    textB = ""
+    clicksA = 0
+    clicksB = 0
+    scrollY_A = 0
+    scrollY_B = 0
+    eventsCollected = $true
+  }
+  $p6.postCancelTextA = "01234567890123"
+  $p6.postCancelEventsA = @()
+  $p6.postCancelEventsB = @()
+  $p6.stopResponse = [ordered]@{
+    ok = $true
+    operationId = "op-cancel_long_typing"
+    requestedOperationId = "op-cancel_long_typing"
+    requestedOperationAffected = $true
+    requestedOperationInterrupted = $true
+    affectedOperationIds = @("op-cancel_long_typing")
+    cancelEpoch = 3
+  }
+  $p6.response = [ordered]@{
+    ok = $false
+    cancelled = $true
+    interrupted = $true
+    operationId = "op-cancel_long_typing"
+    cancelEpoch = 3
+    error = "cancelled"
+    targetedWindow = $null
+  }
   return @($p1, $p2, $p3, $p4, $p5, $p6)
 }
 
@@ -1273,6 +1414,36 @@ function Invoke-RunnerIntegrationSuite {
     throw "INTEGRATION FAIL [staleSnapshotRejected]: expected aborted+FAIL, got aborted=$($rStale.aborted) overall=$($rStale.report.overall)"
   }
 
+  $eStatusDown = New-SimulatedEnvironment @{ statusUnavailable = $true }
+  $rStatusDown = Invoke-TargetBindingRunnerPipeline -FixtureAdapter $eStatusDown.FixtureAdapter -BridgeAdapter $eStatusDown.BridgeAdapter
+  if ($rStatusDown.report.overall -ne "FAIL") {
+    throw "INTEGRATION FAIL [statusUnavailable]: expected FAIL, got $($rStatusDown.report.overall)"
+  }
+
+  $eDriverDown = New-SimulatedEnvironment @{ driverUnavailable = $true }
+  $rDriverDown = Invoke-TargetBindingRunnerPipeline -FixtureAdapter $eDriverDown.FixtureAdapter -BridgeAdapter $eDriverDown.BridgeAdapter
+  if ($rDriverDown.report.overall -ne "FAIL") {
+    throw "INTEGRATION FAIL [driverUnavailable]: expected FAIL, got $($rDriverDown.report.overall)"
+  }
+
+  $eUnresolvedRel = New-SimulatedEnvironment @{ unresolvedRelease = $true }
+  $rUnresolvedRel = Invoke-TargetBindingRunnerPipeline -FixtureAdapter $eUnresolvedRel.FixtureAdapter -BridgeAdapter $eUnresolvedRel.BridgeAdapter
+  if ($rUnresolvedRel.report.overall -ne "FAIL") {
+    throw "INTEGRATION FAIL [unresolvedRelease]: expected FAIL, got $($rUnresolvedRel.report.overall)"
+  }
+
+  $eMissingIds = New-SimulatedEnvironment @{ missingCorrelationIds = $true }
+  $rMissingIds = Invoke-TargetBindingRunnerPipeline -FixtureAdapter $eMissingIds.FixtureAdapter -BridgeAdapter $eMissingIds.BridgeAdapter
+  if ($rMissingIds.report.overall -ne "FAIL") {
+    throw "INTEGRATION FAIL [missingCorrelationIds]: expected FAIL, got $($rMissingIds.report.overall)"
+  }
+
+  $eStopNotAffected = New-SimulatedEnvironment @{ stopDidNotAffect = $true }
+  $rStopNotAffected = Invoke-TargetBindingRunnerPipeline -FixtureAdapter $eStopNotAffected.FixtureAdapter -BridgeAdapter $eStopNotAffected.BridgeAdapter
+  if ($rStopNotAffected.report.overall -ne "FAIL") {
+    throw "INTEGRATION FAIL [stopDidNotAffect]: expected FAIL, got $($rStopNotAffected.report.overall)"
+  }
+
   # Verify the legacy disconnected empty-evidence structure fails every phase
   $legacyEmpty = [ordered]@{
     phases = @(
@@ -1304,6 +1475,11 @@ function Invoke-RunnerIntegrationSuite {
         abortReason = $rStale.abortReason
         overall = $rStale.report.overall
       }
+      statusUnavailable = $rStatusDown.report
+      driverUnavailable = $rDriverDown.report
+      unresolvedRelease = $rUnresolvedRel.report
+      missingCorrelationIds = $rMissingIds.report
+      stopDidNotAffect = $rStopNotAffected.report
       legacyEmptyEvidence = $rLegacy
     }
   }
@@ -1459,6 +1635,24 @@ if ($SelfTest) {
   $n19 = (New-PositivePhases)[5]; $n19.response = [ordered]@{ ok = $false; error = "unrelated" }
   Assert-EvalVerdict "neg-19-unrelated-cancel-error" $n19 "FAIL"
 
+  $n20 = (New-PositivePhases)[5]; $n20.response.Remove("operationId"); $n20.stopResponse.Remove("operationId"); $n20.response.Remove("cancelEpoch"); $n20.stopResponse.Remove("cancelEpoch")
+  Assert-EvalVerdict "neg-20-missing-correlation-ids" $n20 "FAIL"
+
+  $n21 = (New-PositivePhases)[5]; $n21.after.Remove("heldCount")
+  Assert-EvalVerdict "neg-21-missing-held-count" $n21 "FAIL"
+
+  $n22 = (New-PositivePhases)[5]; $n22.after.heldCount = $null; $n22.after.heldInput = [ordered]@{ ok = $false; available = $false; heldCount = $null; error = "status_unavailable" }
+  Assert-EvalVerdict "neg-22-status-unavailable" $n22 "FAIL"
+
+  $n23 = (New-PositivePhases)[5]; $n23.Remove("postCancelTextA"); $n23.Remove("postCancelEventsA")
+  Assert-EvalVerdict "neg-23-missing-post-cancel-stability" $n23 "FAIL"
+
+  $n24 = (New-PositivePhases)[5]; $n24.Remove("settledObservation")
+  Assert-EvalVerdict "neg-24-missing-settled-observation" $n24 "FAIL"
+
+  $n25 = (New-PositivePhases)[5]; $n25.settledObservation.observedAtMs = $n25.afterObserveTsMs
+  Assert-EvalVerdict "neg-25-reused-settled-timestamp" $n25 "FAIL"
+
   # 6) Overall verdict fails on any FAIL or INCONCLUSIVE
   $mixed = New-PositivePhases; $mixed[2].after.scrollY_A = 0
   $mixedReport = Evaluate-LiveEvidence @{ phases = $mixed }
@@ -1574,13 +1768,7 @@ try {
 
   $liveBridgeAdapter = @{
     GetHeldCount = {
-      $st = Invoke-BridgeStatus $bridge
-      if ($null -ne (Get-Prop $st "heldCount" $null)) {
-        return [int](Get-Prop $st "heldCount" 0)
-      }
-      $heldArr = Get-Prop $st "heldInputs" $null
-      if ($null -ne $heldArr) { return @($heldArr).Count }
-      return 0
+      return (Get-BridgeHeldInputObservation $bridge)
     }
     InvokeDo = {
       param([string]$cmd, $target, [string]$phaseId, [string]$opId, [bool]$skipPrecheck)

@@ -135,6 +135,9 @@ async function createHarness(t, opts = {}) {
       focused: async () => state.closed ? { ok: false } : ({ ok: true, ...state }),
       windows: async () => ({
         ok: true,
+        querySucceeded: true,
+        complete: true,
+        truncated: false,
         foregroundHwnd: state.hwnd,
         windows: [
           {

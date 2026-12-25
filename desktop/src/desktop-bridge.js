@@ -30,6 +30,33 @@ const { validateExpectedTarget } = require("./destination-binding");
 
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_BRIDGE_FILE = path.join(os.homedir(), ".freefall", "skyfall-desktop-bridge.json");
+const OPERATION_ID_RX = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function parseOperationIdFromBody(body) {
+  if (!body || !Object.prototype.hasOwnProperty.call(body, "operationId") || body.operationId === undefined || body.operationId === null) {
+    return { ok: true, provided: false, operationId: null };
+  }
+  if (typeof body.operationId !== "string") {
+    return {
+      ok: false,
+      provided: true,
+      operationId: null,
+      error: "invalid_operation_id",
+      reply: "operationId must be a 1..128 character string matching [A-Za-z0-9._:-].",
+    };
+  }
+  const trimmed = body.operationId.trim();
+  if (!trimmed || trimmed !== body.operationId || !OPERATION_ID_RX.test(trimmed)) {
+    return {
+      ok: false,
+      provided: true,
+      operationId: null,
+      error: "invalid_operation_id",
+      reply: "operationId must be a 1..128 character string matching [A-Za-z0-9._:-] with no surrounding whitespace.",
+    };
+  }
+  return { ok: true, provided: true, operationId: trimmed };
+}
 
 function parseTargetFromBody(body) {
   const hasTarget = body && Object.prototype.hasOwnProperty.call(body, "target") && body.target !== undefined && body.target !== null;
@@ -386,6 +413,10 @@ class DesktopBridge {
           if (!command || command.length > 2000) {
             return send(400, { ok: false, error: "command must be 1..2000 characters" });
           }
+          const opCheck = parseOperationIdFromBody(body);
+          if (!opCheck.ok) {
+            return send(400, { ok: false, error: opCheck.error, reply: opCheck.reply, targetedWindow: null });
+          }
           const targetCheck = parseTargetFromBody(body);
           if (!targetCheck.ok) {
             return send(400, { ok: false, error: targetCheck.error, reply: targetCheck.reply, targetedWindow: null });
@@ -395,13 +426,23 @@ class DesktopBridge {
             ? await this.handlers.onDo({
                 command,
                 mode,
+                ...(opCheck.provided ? { operationId: opCheck.operationId } : {}),
                 ...(targetCheck.target ? { expectedDestination: targetCheck.target } : {}),
               })
             : { ok: false, error: "unhandled" };
           return send(200, out);
         }
         if (pathname === "/v1/stop") {
-          const out = this.handlers.onStop ? await this.handlers.onStop(body) : { ok: true, stopped: true };
+          const opCheck = parseOperationIdFromBody(body);
+          // Never reject /v1/stop with HTTP 400 — global emergency stop MUST execute even if operationId is invalid.
+          const stopPayload = opCheck.ok
+            ? body
+            : {
+                ...body,
+                operationId: null,
+                rawOperationIdInvalid: true,
+              };
+          const out = this.handlers.onStop ? await this.handlers.onStop(stopPayload) : { ok: true, stopped: true };
           return send(200, out);
         }
         if (pathname === "/v1/mode") {
@@ -684,4 +725,10 @@ class DesktopBridge {
   }
 }
 
-module.exports = { DesktopBridge, DEFAULT_BRIDGE_FILE, constantTimeBearerMatch };
+module.exports = {
+  DesktopBridge,
+  DEFAULT_BRIDGE_FILE,
+  OPERATION_ID_RX,
+  parseOperationIdFromBody,
+  constantTimeBearerMatch,
+};

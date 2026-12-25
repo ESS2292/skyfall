@@ -361,7 +361,7 @@ test("Blocker 3 (Cases 1-10): Window close requires authoritative postcondition 
     const r = await httpJson("POST", h.port, "/v1/do", { command: "close Notepad", mode: "drive" }, h.token);
     assert.equal(r.json.ok, false);
     assert.equal(r.json.error, "close_pending_confirmation");
-    assert.equal(r.json.closeState, "pending_confirmation_dialog");
+    assert.equal(r.json.closeState, "pending_confirmation");
   }
 
   // 7) Capped / truncated enumeration omitting the target
