@@ -540,8 +540,13 @@ function createWin32Driver(koffiModule) {
       clearTimeout(keyHoldTimers.get(vkCode));
       keyHoldTimers.delete(vkCode);
     }
-    key(vkCode, false);
-    return { ok: true, key: norm, vk: vkCode };
+    // Only emit keyup for keys owned by Skyfall's held-key registry so cleanup
+    // never releases unrelated physical input held by the user.
+    const wasHeld = heldKeys.has(vkCode);
+    if (wasHeld) {
+      key(vkCode, false);
+    }
+    return { ok: true, key: norm, vk: vkCode, released: wasHeld };
   }
 
   async function typeText(text, { charDelayMs = 16, shouldStop = null } = {}) {

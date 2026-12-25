@@ -93,6 +93,8 @@ const {
 } = require("./verified-actions");
 const {
   isDependentWrite,
+  isReleaseOnly,
+  isSpatialMutation,
   isDestinationEstablishing,
   routeRequiresTargetBinding,
   compareDestinationBinding,
@@ -1177,10 +1179,10 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
     }
   }
 
-  // Fail-closed when user paused desktop actions via Privacy Shield (except read-only tab list / memory list).
+  // Fail-closed when user paused desktop actions via Privacy Shield (except read-only tab/memory list and emergency release/stop).
   if (
     manualShieldPaused &&
-    !(route && (route.kind === "browser_tabs_list" || route.kind === "followup_list"))
+    !(route && (route.kind === "browser_tabs_list" || route.kind === "followup_list" || route.kind === "correction_stop" || isReleaseOnly(route)))
   ) {
     const msg = "Skyfall is paused by Privacy Shield. Resume Privacy Shield to run desktop actions.";
     sendBar({ type: "say", text: msg });
@@ -1485,14 +1487,70 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         sendBar({ type: "say", text: msg });
         return { ok: true, lane: "L0", plan, reply: msg };
       }
-      const mv = await uia.moveWindow({ hwnd: plan.window.hwnd, ...plan.destRect, activate: true });
+      if (expectedDestination && expectedDestination.hwnd && Number(plan.window.hwnd) !== Number(expectedDestination.hwnd)) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "destination_window_mismatch",
+          reply: "Monitor move target conflicts with the authorized window.",
+          targetedWindow: null,
+        };
+      }
+      if (expectedDestination && expectedDestination.pid && Number(plan.window.pid || 0) && Number(plan.window.pid) !== Number(expectedDestination.pid)) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "destination_pid_mismatch",
+          reply: "Monitor move target PID conflicts with the authorized window.",
+          targetedWindow: null,
+        };
+      }
+      const preMoveWins = await uia.windows({ selfPid: process.pid, includeMinimized: true }).catch(() => null);
+      const liveMoveWin = ((preMoveWins && preMoveWins.windows) || []).find((w) => Number(w.hwnd) === Number(plan.window.hwnd));
+      if (!liveMoveWin) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "missing_destination_evidence",
+          reply: "Target window disappeared before moving.",
+          targetedWindow: null,
+        };
+      }
+      if (plan.window.pid && Number(liveMoveWin.pid || 0) && Number(liveMoveWin.pid) !== Number(plan.window.pid)) {
+        return {
+          ok: false,
+          lane: "L0",
+          error: "destination_pid_mismatch",
+          reply: "Target window PID changed before moving.",
+          targetedWindow: null,
+        };
+      }
+      const mv = await uia.moveWindow({ hwnd: liveMoveWin.hwnd, ...plan.destRect, activate: true });
       if (perceptionEngine) perceptionEngine.notifyActionVerification({ includeVisualGrid: false });
+      const actualMoveTarget = formatTargetedWindow({
+        hwnd: liveMoveWin.hwnd,
+        pid: liveMoveWin.pid,
+        appName: liveMoveWin.appName,
+        windowTitle: liveMoveWin.title,
+      });
       const msg = mv && mv.ok
-        ? `Moved ${plan.window.appName} to ${plan.targetDisplay.label}`
-        : `Couldn't move ${plan.window.appName} to ${plan.targetDisplay.label}`;
+        ? `Moved ${liveMoveWin.appName} to ${plan.targetDisplay.label}`
+        : `Couldn't move ${liveMoveWin.appName} to ${plan.targetDisplay.label}`;
       sendBar({ type: "say", text: msg });
       recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(mv && mv.ok), elapsedMs: Date.now() - t0, detail: msg });
-      return { ok: Boolean(mv && mv.ok), lane: "L0", window: plan.window, display: plan.targetDisplay, rect: (mv && mv.rect) || plan.destRect, reply: msg };
+      return {
+        ok: Boolean(mv && mv.ok),
+        lane: "L0",
+        window: liveMoveWin,
+        display: plan.targetDisplay,
+        rect: (mv && mv.rect) || plan.destRect,
+        hwnd: actualMoveTarget ? actualMoveTarget.hwnd : 0,
+        pid: actualMoveTarget ? actualMoveTarget.pid : 0,
+        appName: actualMoveTarget ? actualMoveTarget.appName : "",
+        windowTitle: actualMoveTarget ? actualMoveTarget.windowTitle : "",
+        targetedWindow: mv && mv.ok ? actualMoveTarget : null,
+        reply: msg,
+      };
     }
 
     // Spatial Window Targeting ("switch to the window on the left", "close the app above Chrome")
@@ -1509,9 +1567,30 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           : `Couldn't find an open window ${route.direction}.`;
         sendBar({ type: "say", text: msg });
         recordAndPushMetric({ lane: "L0", action: clean, ok: false, elapsedMs: Date.now() - t0, detail: resolved.error || "no_match" });
-        return { ok: false, lane: "L0", error: resolved.error || "no_match" };
+        return { ok: false, lane: "L0", error: resolved.error || "no_match", targetedWindow: null };
       }
-      const target = resolved.target;
+      const isMutation = isSpatialMutation(route);
+      let target = resolved.target;
+      if (isMutation && expectedDestination) {
+        if (expectedDestination.hwnd && Number(target.hwnd) !== Number(expectedDestination.hwnd)) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: "destination_window_mismatch",
+            reply: "Spatially resolved window conflicts with the authorized target window.",
+            targetedWindow: null,
+          };
+        }
+        if (expectedDestination.pid && Number(target.pid || 0) && Number(target.pid) !== Number(expectedDestination.pid)) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: "destination_pid_mismatch",
+            reply: "Spatially resolved window PID conflicts with the authorized target window.",
+            targetedWindow: null,
+          };
+        }
+      }
       if (activeMode === "guide" || activeMode === "dry-run") {
         const r = target.rect || { x: 0, y: 0, w: 200, h: 120 };
         sendOverlay({ kind: "spotlight", rect: r, label: `${route.action}: ${target.appName}` });
@@ -1520,6 +1599,47 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         recordAndPushMetric({ lane: "L0", action: clean, ok: true, elapsedMs: Date.now() - t0, detail: msg });
         return { ok: true, lane: "L0", target, candidatesCount: resolved.candidates.length };
       }
+      if (isMutation) {
+        // Revalidate immediately before mutation against fresh window list and live foreground.
+        const preRes = await uia.windows({ selfPid: process.pid, includeMinimized: true }).catch(() => null);
+        const preWins = (preRes && Array.isArray(preRes.windows)) ? preRes.windows : [];
+        const liveTarget = preWins.find((w) => Number(w.hwnd) === Number(target.hwnd));
+        if (!liveTarget) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: "missing_destination_evidence",
+            reply: "Spatial target window disappeared before executing action.",
+            targetedWindow: null,
+          };
+        }
+        if (target.pid && Number(liveTarget.pid || 0) && Number(liveTarget.pid) !== Number(target.pid)) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: "destination_pid_mismatch",
+            reply: "Spatial target window PID changed before executing action.",
+            targetedWindow: null,
+          };
+        }
+        const liveFg = Number((win32 && typeof win32.getForegroundHwnd === "function" ? win32.getForegroundHwnd() : 0) || (preRes && preRes.foregroundHwnd) || 0);
+        if (expectedDestination && expectedDestination.hwnd && liveFg && liveFg !== Number(expectedDestination.hwnd)) {
+          return {
+            ok: false,
+            lane: "L0",
+            error: "destination_window_mismatch",
+            reply: "Foreground window changed before executing spatial mutation.",
+            targetedWindow: null,
+          };
+        }
+        target = liveTarget;
+      }
+      const actualTarget = formatTargetedWindow({
+        hwnd: target.hwnd,
+        pid: target.pid,
+        appName: target.appName,
+        windowTitle: target.title,
+      });
       let actRes;
       if (route.action === "close") {
         actRes = await uia.closeWindow({ hwnd: target.hwnd, selfPid: process.pid });
@@ -1527,8 +1647,46 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         actRes = await uia.minimizeWindow({ hwnd: target.hwnd, selfPid: process.pid });
       } else if (route.action === "maximize") {
         actRes = await uia.maximizeWindow({ hwnd: target.hwnd, selfPid: process.pid });
+      } else if (route.action === "restore") {
+        actRes = typeof uia.restoreWindow === "function"
+          ? await uia.restoreWindow({ hwnd: target.hwnd, selfPid: process.pid })
+          : await uia.focusApp({ hwnd: target.hwnd, selfPid: process.pid });
       } else {
         actRes = await uia.focusApp({ hwnd: target.hwnd, selfPid: process.pid });
+      }
+      let finalOk = Boolean(actRes && actRes.ok);
+      let finalError = finalOk ? undefined : (actRes && actRes.error) || `${route.action}_failed`;
+      if (finalOk && isMutation) {
+        // Independently verify postcondition; adapter acknowledgement alone is insufficient.
+        const postRes = await uia.windows({ selfPid: process.pid, includeMinimized: true }).catch(() => null);
+        const postWins = (postRes && Array.isArray(postRes.windows)) ? postRes.windows : null;
+        if (!postWins) {
+          finalOk = false;
+          finalError = `${route.action}_unconfirmed`;
+        } else {
+          const postWin = postWins.find((w) => Number(w.hwnd) === Number(target.hwnd));
+          if (route.action === "close") {
+            if (postWin) {
+              finalOk = false;
+              finalError = "close_pending_confirmation";
+            }
+          } else if (route.action === "minimize") {
+            if (!postWin || !postWin.minimized) {
+              finalOk = false;
+              finalError = "minimize_unconfirmed";
+            }
+          } else if (route.action === "maximize") {
+            if (!postWin || !postWin.maximized) {
+              finalOk = false;
+              finalError = "maximize_unconfirmed";
+            }
+          } else if (route.action === "restore") {
+            if (!postWin || postWin.minimized) {
+              finalOk = false;
+              finalError = "restore_unconfirmed";
+            }
+          }
+        }
       }
       const verb =
         route.action === "close"
@@ -1537,13 +1695,17 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
             ? "Minimized"
             : route.action === "maximize"
               ? "Maximized"
-              : "Switched to";
-      const msg = actRes && actRes.ok
+              : route.action === "restore"
+                ? "Restored"
+                : "Switched to";
+      const msg = finalOk
         ? `${verb} ${target.appName} (${target.title}) (${Date.now() - t0} ms)`
-        : `Couldn't ${route.action} ${target.appName}: ${(actRes && actRes.error) || "failed"}`;
+        : finalError === "close_pending_confirmation"
+          ? `Asked ${target.appName} to close, but its window is still open (check if it's asking to save changes).`
+          : `Couldn't ${route.action} ${target.appName}: ${finalError || "failed"}`;
       sendBar({ type: "say", text: msg });
-      recordAndPushMetric({ lane: "L0", action: clean, ok: Boolean(actRes && actRes.ok), elapsedMs: Date.now() - t0, detail: msg });
-      if (followUpMemory && actRes && actRes.ok) {
+      recordAndPushMetric({ lane: "L0", action: clean, ok: finalOk, elapsedMs: Date.now() - t0, detail: msg });
+      if (followUpMemory && finalOk) {
         followUpMemory.record({
           command: clean,
           lane: "L0",
@@ -1563,7 +1725,19 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
           })),
         });
       }
-      return { ok: Boolean(actRes && actRes.ok), lane: "L0", target, candidatesCount: resolved.candidates.length };
+      return {
+        ok: finalOk,
+        lane: "L0",
+        ...(finalError ? { error: finalError } : {}),
+        reply: msg,
+        target,
+        hwnd: actualTarget ? actualTarget.hwnd : 0,
+        pid: actualTarget ? actualTarget.pid : 0,
+        appName: actualTarget ? actualTarget.appName : "",
+        windowTitle: actualTarget ? actualTarget.windowTitle : "",
+        targetedWindow: actRes && actRes.ok ? actualTarget : null,
+        candidatesCount: resolved.candidates.length,
+      };
     }
 
     if (route.kind === "type_text") {
@@ -1728,7 +1902,12 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         }
       }
       const verb = route.kind === "key_hold" ? `hold ${route.key}` : `release ${route.key}`;
-      const res = await executor.executeOne({ cmd_id: `kh_${Date.now()}`, line: verb }, activeMode);
+      let res;
+      try {
+        res = await executor.executeOne({ cmd_id: `kh_${Date.now()}`, line: verb }, activeMode);
+      } catch (err) {
+        res = { ok: false, error: (err && err.message) || "release_failed" };
+      }
       const msg = res.ok
         ? route.kind === "key_hold"
           ? `Holding "${route.key}" (auto-releases safely)`
@@ -1736,7 +1915,7 @@ async function dispatchUserCommandCore(rawText, { fromWorkflow = false, isBatchC
         : `Key control failed: ${res.error}`;
       sendBar({ type: "say", text: msg });
       recordAndPushMetric({ lane: "L0", action: clean, ok: res.ok, elapsedMs: Date.now() - t0, detail: verb });
-      return { ok: res.ok, lane: "L0", reply: msg };
+      return { ok: res.ok, lane: "L0", reply: msg, ...(res.error ? { error: res.error } : {}) };
     }
 
     if (route.kind === "workspace_list" || route.kind === "workspace_save" || route.kind === "workspace_apply") {
@@ -3456,7 +3635,10 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
       }
     }
   }
-  if (manualShieldPaused && !(route && (route.kind === "browser_tabs_list" || route.kind === "followup_list"))) {
+  if (
+    manualShieldPaused &&
+    !(route && (route.kind === "browser_tabs_list" || route.kind === "followup_list" || route.kind === "correction_stop" || isReleaseOnly(route)))
+  ) {
     return {
       ok: false,
       error: "privacy_shield_paused",
@@ -3486,9 +3668,56 @@ async function handleBridgeDo({ command, mode, fromHook = false, allowDuplicate 
   });
   sessionManager.updateGoal(command);
   const isWorkflowReplay = Boolean(workflows && workflows.match(command));
-  const requiresBinding = isWorkflowReplay || routeRequiresTargetBinding(route);
+  const requiresBinding = !isReleaseOnly(route) && (isWorkflowReplay || routeRequiresTargetBinding(route));
 
-  if (requiresBinding) {
+  if (requiresBinding && route && route.kind === "spatial_window" && isSpatialMutation(route)) {
+    const winsRes = uia && typeof uia.windows === "function" ? await uia.windows({ selfPid: process.pid }).catch(() => null) : null;
+    const resolved = resolveSpatialWindow((winsRes && winsRes.windows) || [], {
+      direction: route.direction,
+      anchorQuery: route.anchorQuery,
+      foregroundHwnd: (winsRes && winsRes.foregroundHwnd) || 0,
+    });
+    if (!resolved.ok || !resolved.target) {
+      return {
+        ok: false,
+        error: resolved.error || "no_match",
+        reply: route.anchorQuery
+          ? `Couldn't find an open window ${route.direction} ${route.anchorQuery}.`
+          : `Couldn't find an open window ${route.direction}.`,
+        targetedWindow: null,
+        elapsedMs: Date.now() - t0,
+      };
+    }
+    const spatialTarget = resolved.target;
+    if (expectedDestination) {
+      if (expectedDestination.hwnd && Number(spatialTarget.hwnd) !== Number(expectedDestination.hwnd)) {
+        return {
+          ok: false,
+          error: "destination_window_mismatch",
+          reply: "Spatially resolved window conflicts with the authorized target window.",
+          targetedWindow: null,
+          elapsedMs: Date.now() - t0,
+        };
+      }
+      if (expectedDestination.pid && Number(spatialTarget.pid || 0) && Number(spatialTarget.pid) !== Number(expectedDestination.pid)) {
+        return {
+          ok: false,
+          error: "destination_pid_mismatch",
+          reply: "Spatially resolved window PID conflicts with the authorized target window.",
+          targetedWindow: null,
+          elapsedMs: Date.now() - t0,
+        };
+      }
+    }
+    expectedDestination = {
+      hwnd: Number(spatialTarget.hwnd || 0),
+      pid: Number(spatialTarget.pid || 0),
+      appName: String(spatialTarget.appName || ""),
+      processName: String(spatialTarget.appName || "").toLowerCase(),
+      windowTitle: String(spatialTarget.title || ""),
+      windowId: spatialTarget.hwnd ? String(spatialTarget.hwnd) : "",
+    };
+  } else if (requiresBinding) {
     if (expectedDestination) {
       const arrivalCheck = await authorizeBoundDestination(expectedDestination, {
         routeKind: (route && route.kind) || "bridge_do",

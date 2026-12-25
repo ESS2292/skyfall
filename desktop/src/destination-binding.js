@@ -25,8 +25,11 @@ const DEPENDENT_WRITE_KINDS = new Set([
   "uia_number",
   "uia_drag",
   "key_hold",
-  "key_release",
   "media_key",
+]);
+
+const RELEASE_ONLY_KINDS = new Set([
+  "key_release",
 ]);
 
 const READ_ONLY_KINDS = new Set([
@@ -61,17 +64,27 @@ const DESTINATION_ESTABLISHING_KINDS = new Set([
   "focus_app",
   "switch_window",
   "browser_tabs_select",
-  "spatial_window",
   "monitor_window_focus",
-  "monitor_window_move",
   "workspace_apply",
   "followup_return",
   "followup_other",
 ]);
 
+const SPATIAL_MUTATION_ACTIONS = new Set([
+  "close",
+  "quit",
+  "minimize",
+  "maximize",
+  "restore",
+  "move",
+  "resize",
+]);
+
 const BOUND_MUTATION_KINDS = new Set([
   ...DEPENDENT_WRITE_KINDS,
   "window_manage",
+  "spatial_window",
+  "monitor_window_move",
   "followup_repeat",
   "browser_tabs_close",
   "ext_close_duplicates",
@@ -81,22 +94,51 @@ const BOUND_MUTATION_KINDS = new Set([
 ]);
 
 const ALL_CLASSIFIED_ROUTE_KINDS = new Set([
+  ...RELEASE_ONLY_KINDS,
   ...READ_ONLY_KINDS,
   ...TARGET_INDEPENDENT_KINDS,
   ...DESTINATION_ESTABLISHING_KINDS,
   ...BOUND_MUTATION_KINDS,
 ]);
 
+function isReleaseOnly(route) {
+  return Boolean(route && RELEASE_ONLY_KINDS.has(String(route.kind || "")));
+}
+
+function isSpatialMutation(route) {
+  if (!route) return false;
+  const kind = String(route.kind || "");
+  if (kind === "monitor_window_move") return true;
+  if (kind !== "spatial_window") return false;
+  const action = String(route.action || "focus").trim().toLowerCase();
+  return SPATIAL_MUTATION_ACTIONS.has(action) || action !== "focus";
+}
+
+function isDestinationEstablishing(route) {
+  if (!route) return false;
+  const kind = String(route.kind || "");
+  if (kind === "spatial_window") {
+    return !isSpatialMutation(route);
+  }
+  return DESTINATION_ESTABLISHING_KINDS.has(kind);
+}
+
 /**
  * Inverted fail-closed binding policy:
  * Every route that can change state MUST be bound to a verified target window
- * unless it is explicitly classified as read-only, target-independent,
- * destination-establishing, or a named-app window_manage command (e.g. "close notepad").
+ * unless it is explicitly classified as release-only cleanup, read-only,
+ * target-independent, destination-establishing (pure navigation), or a
+ * named-app window_manage command (e.g. "close notepad").
  * Unknown / null routes MUST be bound.
  */
 function routeRequiresTargetBinding(route) {
   if (!route || !route.kind) return true;
   const kind = String(route.kind);
+  if (RELEASE_ONLY_KINDS.has(kind)) return false;
+  if (kind === "spatial_window") {
+    return isSpatialMutation(route);
+  }
+  if (kind === "monitor_window_move") return true;
   if (kind === "window_manage") {
     return Boolean(route.activeWindow || !String(route.query || "").trim());
   }
@@ -119,10 +161,6 @@ const PROCESS_ALIASES = Object.freeze({
 
 function isDependentWrite(route) {
   return Boolean(route && DEPENDENT_WRITE_KINDS.has(String(route.kind || "")));
-}
-
-function isDestinationEstablishing(route) {
-  return Boolean(route && DESTINATION_ESTABLISHING_KINDS.has(String(route.kind || "")));
 }
 
 function normalizeProcName(raw) {
@@ -499,12 +537,15 @@ function formatTargetedWindow(obs) {
 
 module.exports = {
   DEPENDENT_WRITE_KINDS,
+  RELEASE_ONLY_KINDS,
   READ_ONLY_KINDS,
   TARGET_INDEPENDENT_KINDS,
   DESTINATION_ESTABLISHING_KINDS,
   BOUND_MUTATION_KINDS,
   ALL_CLASSIFIED_ROUTE_KINDS,
   isDependentWrite,
+  isReleaseOnly,
+  isSpatialMutation,
   isDestinationEstablishing,
   routeRequiresTargetBinding,
   normalizeDestinationObservation,
