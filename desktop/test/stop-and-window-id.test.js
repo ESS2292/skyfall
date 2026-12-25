@@ -42,7 +42,7 @@ const { createRequire } = require("node:module");
 
 const SCRIPTS_DIR = path.resolve(__dirname, "../scripts");
 const EVALUATOR_PS1 = path.join(SCRIPTS_DIR, "evaluate-live-target-binding.ps1");
-const PIPE_PS1 = "C:\\Users\\emili\\.t3\\scratch\\2026-12-23-https-chatgpt-com-share-6b2b708c-7602bbd5\\stop-review\\pipe.ps1";
+const RUNNER_PS1 = path.join(SCRIPTS_DIR, "live-target-binding-test.ps1");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1672,7 +1672,21 @@ test("10a. Live-test 6-phase pipeline passes against real handlers with realisti
 test("10b. Live-test evaluator fails on stale held-input timestamp, missing stop affected-operation fields, and bare heldCount without detail", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "skyfall-eval-10b-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const baselinePath = "C:\\Users\\emili\\.t3\\scratch\\2026-12-23-https-chatgpt-com-share-6b2b708c-7602bbd5\\six-review\\baseline.json";
+  const baselinePath = path.join(dir, "generated-baseline.json");
+  const genLogDir = path.join(dir, "gen-logs");
+  fs.mkdirSync(genLogDir, { recursive: true });
+  const genRes = realSpawnSync(
+    PWSH,
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      `$ErrorActionPreference='Stop'; . '${RUNNER_PS1.replace(/'/g, "''")}' -DotSourceOnly -LogDir '${genLogDir.replace(/'/g, "''")}'; $ev = @{ phases = (New-PositivePhases) }; $utf8 = New-Object System.Text.UTF8Encoding($false); [System.IO.File]::WriteAllText('${baselinePath.replace(/'/g, "''")}', ($ev | ConvertTo-Json -Depth 12), $utf8)`,
+    ],
+    { encoding: "utf8", timeout: 20000 }
+  );
+  assert.equal(genRes.status, 0, `Failed generating baseline evidence: ${genRes.stderr}`);
   const rawBaseline = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
   const baselineEvidence = rawBaseline.evidence || rawBaseline;
   // Ensure baseline carries full valid correlation + settledObservation + fresh heldInput so only the targeted mutation is under test
